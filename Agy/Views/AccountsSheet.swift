@@ -9,6 +9,7 @@ struct AccountsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var embedded: Bool = false
+    var dismissOnSwitch: Bool = false
     var onClose: (() -> Void)? = nil
 
     @State private var showOAuthSheet = false
@@ -263,8 +264,11 @@ struct AccountsSheet: View {
     private func performSwitch(_ acct: AgyAccountItem) async {
         guard !acct.active, !state.isSwitchingAccount else { return }
         switchingId = acct.id
-        _ = await state.switchAccount(to: acct)
+        let ok = await state.switchAccount(to: acct)
         switchingId = nil
+        if ok && dismissOnSwitch {
+            closeSelf()
+        }
     }
 
     private func accountRow(_ acct: AgyAccountItem) -> some View {

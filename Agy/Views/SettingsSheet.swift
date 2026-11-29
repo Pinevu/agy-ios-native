@@ -99,21 +99,6 @@ struct SettingsSheet: View {
                             badge: state.lastQuotaSnapshot?.plan
                         )
                     }
-
-                    Button {
-                        Task {
-                            await state.syncSessionMeta()
-                            await state.refreshSessions()
-                            state.showToast("已刷新对话列表")
-                        }
-                    } label: {
-                        settingsRow(
-                            title: "刷新对话列表",
-                            icon: "arrow.clockwise",
-                            tint: .blue
-                        )
-                    }
-                    .buttonStyle(.borderless)
                 }
 
                 // 2. AI Agent 扩展功能

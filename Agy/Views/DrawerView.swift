@@ -125,7 +125,7 @@ struct DrawerView: View {
 
     @State private var activeSubpage: FullScreenSubpage? = nil
     @State private var settingsNested = false
-    @State private var showInstances = false
+    @State private var showAccounts = false
     @State private var showNewGroup = false
     @State private var newGroupName = ""
     @State private var renaming: Session?
@@ -313,8 +313,8 @@ struct DrawerView: View {
         .onDisappear {
             subpageOpen = false
         }
-        .sheet(isPresented: $showInstances) {
-            InstancesSheet()
+        .sheet(isPresented: $showAccounts) {
+            AccountsSheet(dismissOnSwitch: true)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -803,14 +803,18 @@ struct DrawerView: View {
         .background(Color(.systemBackground))
     }
 
-    // MARK: - 底部实例与设置入口
+    // MARK: - 底部账户切换与设置入口
 
     private var footer: some View {
-        VStack(spacing: 0) {
+        let acctTitle = state.activeAccount?.displayLabel ?? state.currentInstance.name
+        let acctSubtitle = state.activeAccount?.email
+            ?? state.currentInstance.url.replacingOccurrences(of: "https://", with: "")
+
+        return VStack(spacing: 0) {
             Divider().opacity(0.35)
             HStack(spacing: 12) {
                 Button {
-                    showInstances = true
+                    showAccounts = true
                 } label: {
                     HStack(spacing: 12) {
                         Image("AppLogo")
@@ -821,16 +825,22 @@ struct DrawerView: View {
                             .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
 
                         VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 4) {
-                                Text(state.currentInstance.name)
+                            HStack(spacing: 5) {
+                                Text(acctTitle)
                                     .font(.system(size: 16, weight: .medium))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(.tertiary)
+                                if state.isSwitchingAccount {
+                                    ProgressView()
+                                        .scaleEffect(0.65)
+                                        .frame(width: 12, height: 12)
+                                } else {
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
                             }
-                            Text(state.currentInstance.url.replacingOccurrences(of: "https://", with: ""))
+                            Text(acctSubtitle)
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -839,6 +849,27 @@ struct DrawerView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contextMenu {
+                    if !state.accounts.isEmpty {
+                        ForEach(state.accounts) { acct in
+                            Button {
+                                guard !acct.active else { return }
+                                Task { _ = await state.switchAccount(to: acct) }
+                            } label: {
+                                Label(
+                                    acct.email.isEmpty ? acct.displayLabel : "\(acct.displayLabel) · \(acct.email)",
+                                    systemImage: acct.active ? "checkmark.circle.fill" : "person.crop.circle"
+                                )
+                            }
+                        }
+                        Divider()
+                    }
+                    Button {
+                        showAccounts = true
+                    } label: {
+                        Label("管理与添加账号…", systemImage: "person.badge.plus")
+                    }
+                }
 
                 Spacer(minLength: 0)
 
