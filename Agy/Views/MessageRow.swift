@@ -318,7 +318,7 @@ struct MessageRow: View {
             }
             if !remotePaths.isEmpty {
                 ForEach(remotePaths, id: \.self) { p in
-                    AuthImage(path: p, maxWidth: 196, maxHeight: 260, corner: 16)
+                    AuthImage(path: p, maxWidth: 196, maxHeight: 260, corner: 16, enableContextMenu: false)
                 }
             }
 
@@ -341,27 +341,29 @@ struct MessageRow: View {
                             RoundedRectangle(cornerRadius: 20, style: .continuous)
                                 .stroke(Color.accentColor.opacity(0.16), lineWidth: 0.5)
                         )
-                        .contextMenu {
-                            Button {
-                                UIPasteboard.general.string = text
-                            } label: { Label("复制", systemImage: "doc.on.doc") }
-
-                            if let e = actions.edit {
-                                Button { e(item) } label: { Label("编辑", systemImage: "square.and.pencil") }
-                            }
-                            if let r = actions.retry {
-                                Button { r(item) } label: { Label("重试", systemImage: "arrow.clockwise") }
-                            }
-                            if let d = actions.deleteFrom {
-                                Button(role: .destructive) { d(item) } label: {
-                                    Label("从此处删除", systemImage: "trash")
-                                }
-                            }
-                        }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
+        .contextMenu {
+            if !text.isEmpty {
+                Button {
+                    UIPasteboard.general.string = text
+                } label: { Label("复制", systemImage: "doc.on.doc") }
+            }
+
+            if let e = actions.edit {
+                Button { e(item) } label: { Label("编辑", systemImage: "square.and.pencil") }
+            }
+            if let r = actions.retry {
+                Button { r(item) } label: { Label("重试", systemImage: "arrow.clockwise") }
+            }
+            if let d = actions.deleteFrom {
+                Button(role: .destructive) { d(item) } label: {
+                    Label("从此处删除", systemImage: "trash")
+                }
+            }
+        }
     }
 }
 

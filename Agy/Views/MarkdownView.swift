@@ -388,33 +388,45 @@ struct AuthImage: View {
     var maxHeight: CGFloat = 460
     var corner: CGFloat = 12
     /// 列表里用缩略图，点开才拉原图
-    var thumbWidth: Int = 600
+    var thumbWidth: Int = 720
+    /// 是否启用图片自身的长按菜单（嵌套在含气泡菜单的 List 行内时需关闭，避免抢占整行上下文菜单）
+    var enableContextMenu: Bool = true
 
     @State private var image: UIImage?
     @State private var loading = true
     @State private var showFull = false
 
+    @ViewBuilder
+    private func imagePreview(_ img: UIImage) -> some View {
+        let base = Image(uiImage: img)
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .frame(maxWidth: maxWidth, maxHeight: maxHeight, alignment: .leading)
+            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: corner, style: .continuous)
+                    .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
+            .contentShape(Rectangle())
+            .onTapGesture { showFull = true }
+
+        if enableContextMenu {
+            base.contextMenu {
+                Button {
+                    UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                } label: {
+                    Label("保存到相册", systemImage: "square.and.arrow.down")
+                }
+            }
+        } else {
+            base
+        }
+    }
+
     var body: some View {
         Group {
             if let img = image {
-                Image(uiImage: img)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: maxWidth, maxHeight: maxHeight, alignment: .leading)
-                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: corner, style: .continuous)
-                            .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture { showFull = true }
-                    .contextMenu {
-                        Button {
-                            UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
-                        } label: {
-                            Label("保存到相册", systemImage: "square.and.arrow.down")
-                        }
-                    }
+                imagePreview(img)
             } else if loading {
                 RoundedRectangle(cornerRadius: corner, style: .continuous)
                     .fill(Color(.secondarySystemBackground))
@@ -451,7 +463,7 @@ struct AuthImage: View {
             if isBareName, let tid = taskId {
                 img = await APIClient.shared.loadTaskImage(taskId: tid, name: path, width: thumbWidth)
             } else {
-                img = await APIClient.shared.loadImage(path: path)
+                img = await APIClient.shared.loadImage(path: path, width: thumbWidth)
             }
             if let img { ImageCache.shared.set(img, for: path, taskId: taskId, base: currentBase) }
             await MainActor.run {
@@ -476,8 +488,11 @@ struct AuthImage: View {
                             Image(systemName: "square.and.arrow.down")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .padding(10)
+                                .frame(width: 34, height: 34)
+                                .background(.ultraThinMaterial, in: Circle())
                         }
+                        .padding(.leading, 16)
+                        .padding(.top, 10)
                         Spacer()
                         Button { showFull = false } label: {
                             Image(systemName: "xmark")
