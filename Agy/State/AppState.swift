@@ -13,6 +13,7 @@ struct RunningTask {
     var startedAt: Date = Date()
     var latestTool: String? = nil
     var subagentCount: Int = 0
+    var accountEmail: String? = nil
 }
 
 struct DraftTransferUndo {
@@ -109,6 +110,7 @@ final class AppState: ObservableObject {
     @Published var modelOptions: [ModelOption] = AppState.models
     /// 按实例隔离的「会话 ID -> 所选模型 ID」记忆表（持久化到 UserDefaults）
     var sessionModels: [String: String] = [:]
+    var hasLoadedRemoteModels = false
     @Published var toast: String?
     @Published var loadingSession: String?
 
@@ -417,6 +419,7 @@ final class AppState: ObservableObject {
         isLoadingAccounts = false
         isSwitchingAccount = false
         modelOptions = AppState.models
+        hasLoadedRemoteModels = false
         sessionModels = [:]
 
         endBackgroundGraceTask()
@@ -621,6 +624,31 @@ final class AppState: ObservableObject {
         if model != target {
             model = target
         }
+        resolveAvailableModelIfNeeded(silent: true)
+    }
+
+    /// 若当前所选模型（含旧历史会话记住的已下线模型）不在服务端可用列表中，自动匹配同家族可用模型避免报 invalid model
+    @discardableResult
+    func resolveAvailableModelIfNeeded(silent: Bool = false) -> String? {
+        guard hasLoadedRemoteModels, !modelOptions.isEmpty else { return nil }
+        guard !modelOptions.contains(where: { $0.id == model }) else { return nil }
+        let low = model.lowercased()
+        let fallback: ModelOption
+        if low.contains("claude") {
+            let wantOpus = low.contains("opus")
+            fallback = modelOptions.first(where: { wantOpus ? $0.id.lowercased().contains("claude-opus") : $0.id.lowercased().contains("claude-sonnet") })
+                ?? modelOptions.first(where: { $0.id.lowercased().contains("claude") })
+                ?? modelOptions[0]
+        } else if low.contains("gpt") {
+            fallback = modelOptions.first(where: { $0.id.lowercased().contains("gpt") }) ?? modelOptions[0]
+        } else {
+            fallback = modelOptions.first(where: { $0.id.lowercased().contains("gemini") }) ?? modelOptions[0]
+        }
+        setModel(fallback.id)
+        if !silent {
+            showToast("原模型已下线，已自动匹配 \(fallback.short)")
+        }
+        return fallback.short
     }
 
     func restoreDefaultModelForNewSession() {
@@ -671,10 +699,9 @@ final class AppState: ObservableObject {
             ModelOption(id: m.id, name: Self.prettyName(m.name), short: Self.shortName(m.name))
         }
         modelOptions = opts
-        // 若新实例的默认模型不在可用列表内，仅当处于新对话时回退到首个可用模型，不覆盖已有会话记忆的模型
-        if currentSession == nil && !opts.contains(where: { $0.id == model }) {
-            setModel(opts[0].id)
-        }
+        hasLoadedRemoteModels = true
+        // 若当前模型不在服务端可用列表内（含新实例默认模型或已下线历史模型），自动回退到同家族可用模型
+        resolveAvailableModelIfNeeded(silent: true)
     }
 
     private static func prettyName(_ raw: String) -> String {

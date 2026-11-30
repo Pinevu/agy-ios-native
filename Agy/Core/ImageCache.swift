@@ -118,6 +118,30 @@ final class ImageCache {
         }
     }
 
+    func diskCacheSizeBytes() -> Int {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: diskDir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: .skipsHiddenFiles
+        ) else { return 0 }
+        return urls.reduce(0) { acc, u in
+            acc + ((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
+    func clearAll() {
+        memCache.removeAllObjects()
+        blobCache.removeAllObjects()
+        let dir = diskDir
+        diskQueue.async {
+            let fm = FileManager.default
+            if let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for u in urls { try? fm.removeItem(at: u) }
+            }
+        }
+    }
+
     // MARK: - 本地附件解码缓存
 
     private func blobKey(_ data: Data) -> NSString {

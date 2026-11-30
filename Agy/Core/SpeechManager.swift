@@ -680,6 +680,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 if self.ttsEpoch == myEpoch {
                     self.loadingTTSItemId = nil
                     self.speakingItemId = nil
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 }
             } catch {
                 guard !Task.isCancelled, self.ttsEpoch == myEpoch else { return }
@@ -813,6 +814,9 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
         loadingTTSItemId = nil
         speakingItemId = nil
+        if !isRecording {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -838,11 +842,21 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.speakingItemId = nil }
+        Task { @MainActor in
+            self.speakingItemId = nil
+            if !self.isRecording {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.speakingItemId = nil }
+        Task { @MainActor in
+            self.speakingItemId = nil
+            if !self.isRecording {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
     }
 
     // MARK: - 文本清洗、句级切片与错误提取

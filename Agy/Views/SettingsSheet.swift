@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private enum SettingsRoute: Hashable {
     case accounts
@@ -26,6 +27,24 @@ struct SettingsSheet: View {
 
     @State private var path: [SettingsRoute] = []
     @State private var showInstances = false
+    @State private var cacheSizeText = ""
+
+    private var appVersionText: String {
+        let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.5.0"
+        let bld = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
+        return bld.isEmpty ? "v\(ver)" : "v\(ver) (\(bld))"
+    }
+
+    private func refreshCacheSize() {
+        let bytes = ImageCache.shared.diskCacheSizeBytes()
+        if bytes < 1024 {
+            cacheSizeText = "0 KB"
+        } else {
+            let fmt = ByteCountFormatter()
+            fmt.countStyle = .file
+            cacheSizeText = fmt.string(fromByteCount: Int64(bytes))
+        }
+    }
 
     private func closeSelf() {
         if let onClose { onClose() } else { dismiss() }
@@ -234,9 +253,37 @@ struct SettingsSheet: View {
                     }
                 }
 
-                // 5. 签名证书与权限状态诊断
-                Section("签名与证书状态") {
+                // 5. 版本、缓存与签名诊断
+                Section("版本与签名状态") {
                     let info = AgySharedStore.provisioningInfo
+                    HStack {
+                        Text("应用版本")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(appVersionText)
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(.primary)
+                    }
+
+                    Button {
+                        ImageCache.shared.clearAll()
+                        cacheSizeText = "0 KB"
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        state.showToast("已清理本地图片缓存")
+                    } label: {
+                        HStack {
+                            Text("清理图片缓存")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(cacheSizeText.isEmpty ? "计算中…" : cacheSizeText)
+                                .font(.system(size: 13, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+
                     HStack {
                         Text("Bundle ID")
                             .font(.system(size: 14))
@@ -355,6 +402,9 @@ struct SettingsSheet: View {
             }
             .onChange(of: path.isEmpty) { empty in
                 onNestedChanged?(!empty)
+            }
+            .onAppear {
+                refreshCacheSize()
             }
             .onDisappear {
                 onNestedChanged?(false)

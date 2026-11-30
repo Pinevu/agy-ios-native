@@ -242,6 +242,19 @@ struct DrawerView: View {
                 .padding(.bottom, 20)
             }
             .scrollDismissesKeyboard(.interactively)
+            .refreshable {
+                async let s: Void = state.refreshSessions()
+                async let m: Void = state.syncSessionMeta()
+                async let r: Void = state.syncRunning()
+                async let a: Void = state.refreshAccounts(withQuota: false, force: false)
+                _ = await (s, m, r, a)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            .task {
+                if state.accounts.isEmpty {
+                    await state.refreshAccounts(withQuota: false, force: false)
+                }
+            }
 
             if batchMode {
                 batchToolbar
@@ -926,6 +939,7 @@ struct QuotaSheet: View {
     @State private var loading = false
     @State private var refreshing = false
     @State private var loadError: String?
+    @State private var showAccountSwitcher = false
 
     private var displayedQuota: QuotaResponse? {
         quota ?? state.lastQuotaSnapshot
@@ -982,6 +996,19 @@ struct QuotaSheet: View {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                 Spacer()
+                                if state.accounts.count > 1 {
+                                    Button {
+                                        showAccountSwitcher = true
+                                    } label: {
+                                        Text("切换账号")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(Color.accentColor)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                             .padding(.horizontal, 2)
                             .padding(.top, -8)
@@ -1125,14 +1152,19 @@ struct QuotaSheet: View {
                     .disabled(refreshing)
                 }
             }
-            .task(id: state.currentInstanceId) {
+            .task(id: "\(state.currentInstanceId)|\(state.activeAccountId ?? "")") {
                 quota = nil
                 loadError = nil
-                if state.lastQuotaSnapshot != nil {
+                if state.lastQuotaSnapshot?.accountId == state.activeAccountId && state.lastQuotaSnapshot != nil {
                     try? await Task.sleep(nanoseconds: 360_000_000)
                     guard !Task.isCancelled else { return }
                 }
                 await load(force: false)
+            }
+            .sheet(isPresented: $showAccountSwitcher) {
+                AccountsSheet(dismissOnSwitch: true)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
             }
             .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
                 Task { await load(force: false) }

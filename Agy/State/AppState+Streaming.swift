@@ -53,6 +53,9 @@ extension AppState {
                 if let sc = sr.subagentCount {
                     out[idx].subagentCount = max(out[idx].subagentCount, sc)
                 }
+                if let em = sr.accountEmail, !em.isEmpty {
+                    out[idx].accountEmail = em
+                }
             } else {
                 let start = sr.started.map { Date(timeIntervalSince1970: $0) }
                     ?? Date().addingTimeInterval(-Double(sr.elapsed ?? 0))
@@ -63,7 +66,8 @@ extension AppState {
                     title: sr.title ?? "",
                     startedAt: start,
                     latestTool: sr.latestToolName,
-                    subagentCount: sr.subagentCount ?? 0
+                    subagentCount: sr.subagentCount ?? 0,
+                    accountEmail: sr.accountEmail
                 ))
             }
         }
@@ -85,7 +89,8 @@ extension AppState {
             title: sr.title ?? "",
             startedAt: start,
             latestTool: sr.latestToolName,
-            subagentCount: sr.subagentCount ?? 0
+            subagentCount: sr.subagentCount ?? 0,
+            accountEmail: sr.accountEmail
         )
     }
 
@@ -123,6 +128,7 @@ extension AppState {
         }
         guard epoch == instanceEpoch else { return }
         Task { await refreshSessions() }
+        Task { await refreshAccounts(withQuota: false, force: false, forEpoch: epoch) }
         startRunningPoller()
     }
 
@@ -341,11 +347,20 @@ extension AppState {
                 sessionId: sid,
                 conversationId: conversationId,
                 title: text.isEmpty ? "新任务" : String(text.prefix(18)),
-                startedAt: now
+                startedAt: now,
+                accountEmail: activeAccount?.email
             )
             taskBuffers[r.id] = items
             listen(taskId: r.id)
             syncWidgetSnapshot()
+        } catch let apiErr as APIError {
+            if case .unauthorized = apiErr {
+                api.setToken(nil)
+                isLoggedIn = false
+                showToast("登录已过期，请重新登录")
+                return
+            }
+            items.append(ChatItem(kind: .error(text: apiErr.localizedDescription)))
         } catch {
             items.append(ChatItem(kind: .error(text: error.localizedDescription)))
         }

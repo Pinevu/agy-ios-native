@@ -316,7 +316,11 @@ struct ChatView: View {
         .sheet(isPresented: $showModelPicker) { modelSheet }
         .sheet(isPresented: $showResumeModelPicker) { resumeModelSheet }
         .sheet(isPresented: $showResumeAccountPicker) { resumeAccountSheet }
-        .sheet(isPresented: $showAccountsManager) { AccountsSheet() }
+        .sheet(isPresented: $showAccountsManager) {
+            AccountsSheet(dismissOnSwitch: true)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $showTransferSheet) {
             DraftTransferSheet(draftText: input) { target, replace in
                 let textToMove = input
@@ -541,6 +545,15 @@ struct ChatView: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        if state.hasMultipleAccounts, let acc = state.activeAccount {
+                            Text(acc.displayLabel)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.indigo.opacity(0.11), in: Capsule())
+                                .lineLimit(1)
+                        }
                         if state.agentMode == "plan" {
                             Text("Plan")
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -1058,6 +1071,19 @@ struct ChatView: View {
     private var slashMenuItems: [SlashMenuItem] {
         guard let q = activeSlashQuery else { return [] }
         var all: [SlashMenuItem] = [
+            SlashMenuItem(
+                id: "cmd-account",
+                trigger: "/account",
+                title: "切换或管理 Antigravity 账号",
+                subtitle: state.activeAccount.map { "当前：\($0.displayLabel) (\($0.email)) · 保留会话与任务" } ?? "同机切换 Google 账号并保留上下文",
+                icon: "person.crop.circle.badge.checkmark",
+                tag: state.accounts.count > 1 ? "\(state.accounts.count)个" : "账号",
+                tagColor: .indigo
+            ) {
+                input = ""
+                dismissKeyboard()
+                showAccountsManager = true
+            },
             SlashMenuItem(
                 id: "cmd-plan",
                 trigger: "/plan",
@@ -1668,6 +1694,12 @@ struct ChatView: View {
                             Text(rt.startedAt, style: .timer)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .foregroundStyle(.tertiary)
+                            if let em = rt.accountEmail, !em.isEmpty {
+                                Text("· \(em.components(separatedBy: "@").first ?? em)")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.indigo)
+                                    .lineLimit(1)
+                            }
                             if let tool = rt.latestTool, !tool.isEmpty {
                                 Text("· \(ToolDescribe.title(tool))")
                                     .font(.system(size: 11.5))
@@ -1738,12 +1770,35 @@ struct ChatView: View {
     private var modelSheet: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("选择运行模型")
                         .font(.system(size: 16, weight: .semibold))
-                    Text("\(state.currentInstance.name) · \(state.currentSession == nil ? "新对话默认模型" : "本会话独立记忆")")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text("\(state.currentInstance.name) · \(state.currentSession == nil ? "新对话默认" : "本会话记忆")")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if let acc = state.activeAccount {
+                            Button {
+                                showModelPicker = false
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                    showAccountsManager = true
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "person.crop.circle")
+                                        .font(.system(size: 10))
+                                    Text(acc.displayLabel)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                }
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.indigo.opacity(0.11), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
                 Spacer()
                 Button {
@@ -1850,7 +1905,7 @@ struct ChatView: View {
                 .padding(.bottom, 12)
             }
         }
-        .task(id: state.currentInstanceId) {
+        .task(id: "\(state.currentInstanceId)|\(state.activeAccountId ?? "")") {
             await state.refreshModels(force: false)
         }
         .presentationDetents([.height(modelSheetHeight)])
@@ -1951,7 +2006,7 @@ struct ChatView: View {
                 .padding(.bottom, 16)
             }
         }
-        .task(id: state.currentInstanceId) {
+        .task(id: "\(state.currentInstanceId)|\(state.activeAccountId ?? "")") {
             await state.refreshModels(force: false)
         }
         .presentationDetents([.height(min(100 + CGFloat(state.modelOptions.count) * 58 + 24, 580)), .large])
