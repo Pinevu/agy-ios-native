@@ -206,11 +206,11 @@ struct ParagraphView: View {
             guard case .text(let t, let bold, let code) = seg else { continue }
             var a = AttributedString(t)
             if code {
-                a.font = .system(size: 15.5, design: .monospaced)
+                a.font = .system(size: 14.5, design: .monospaced)
                 a.foregroundColor = .accentColor
                 a.backgroundColor = Color(.secondarySystemBackground)
             } else {
-                a.font = .system(size: 18, weight: bold ? .semibold : .regular)
+                a.font = .system(size: 16.5, weight: bold ? .semibold : .regular)
             }
             out.append(a)
         }
@@ -232,16 +232,16 @@ struct ParagraphView: View {
             case .text(let t, let bold, let code):
                 var a = AttributedString(t)
                 if code {
-                    a.font = .system(size: 15.5, design: .monospaced)
+                    a.font = .system(size: 14.5, design: .monospaced)
                     a.foregroundColor = .accentColor
                 } else {
-                    a.font = .system(size: 18, weight: bold ? .semibold : .regular)
+                    a.font = .system(size: 16.5, weight: bold ? .semibold : .regular)
                 }
                 out.append(a)
             case .math(let tex):
                 var a = AttributedString(LatexToUnicode.convert(tex))
                 // 公式用衬线体，与正文区分开
-                a.font = .system(size: 18, design: .serif)
+                a.font = .system(size: 17, design: .serif)
                 a.foregroundColor = .primary
                 out.append(a)
             case .image:
@@ -285,7 +285,7 @@ struct ParagraphView: View {
         // 兜底必须带上字号，否则 UITextView 会用默认 17pt，看起来比气泡小一号
         let fallback = NSAttributedString(
             string: String(a.characters),
-            attributes: [.font: UIFont.systemFont(ofSize: 18)]
+            attributes: [.font: UIFont.systemFont(ofSize: 16.5)]
         )
         let ns = (try? NSAttributedString(a, including: \.uiKit)) ?? fallback
         guard lineGap > 0 else { return ns }
@@ -343,32 +343,35 @@ struct CodeBlockView: View {
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
                 } label: {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 3.5) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         Text(copied ? "已复制" : "复制")
                     }
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(copied ? Color.green : Color.secondary)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
+            .background(Color.primary.opacity(0.035))
 
-            Divider().opacity(0.5)
+            Divider().opacity(0.35)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
                     .font(.system(size: 12.5, design: .monospaced))
+                    .lineSpacing(3)
+                    .foregroundStyle(.primary)
                     .textSelection(.enabled)
-                    .padding(11)
+                    .padding(12)
             }
         }
-        .background(Color(.secondarySystemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(Color(.secondarySystemBackground).opacity(0.75))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .stroke(Color(.separator).opacity(0.25), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color(.separator).opacity(0.24), lineWidth: 0.5)
         )
     }
 }

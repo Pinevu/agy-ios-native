@@ -1,7 +1,33 @@
 import Foundation
 
-/// 把工具调用翻成人话：名字 + 一句话说明它在做什么
+/// 把工具调用翻成人话：语义图标 + 简洁名称 + 一句话核心摘要
 enum ToolDescribe {
+    static func icon(_ name: String) -> String {
+        switch name {
+        case "run_command": return "terminal"
+        case "read_file": return "doc.text"
+        case "write_file": return "doc.badge.plus"
+        case "edit_file", "search_replace", "str_replace": return "pencil.line"
+        case "list_dir", "list_directory": return "folder"
+        case "grep", "search", "codebase_search": return "magnifyingglass"
+        case "web_search", "search_web": return "globe"
+        case "browse", "web_fetch", "fetch": return "safari"
+        case "delete_file": return "trash"
+        case "update_steps": return "checklist"
+        case "manage_task": return "clock.arrow.circlepath"
+        case "invoke_subagent", "define_subagent", "manage_subagents", "swarm": return "sparkles"
+        case "run_workflow": return "flowchart"
+        case "schedule": return "calendar.badge.clock"
+        case "ask_question": return "questionmark.bubble"
+        case "send_message": return "paperplane"
+        default:
+            if name.hasPrefix("mcp__") || name.hasPrefix("mcp_") {
+                return "point.3.connected.trianglepath.dotted"
+            }
+            return "wrench.and.screwdriver"
+        }
+    }
+
     static func title(_ name: String) -> String {
         switch name {
         case "run_command": return "执行命令"
@@ -10,16 +36,19 @@ enum ToolDescribe {
         case "edit_file", "search_replace", "str_replace": return "编辑文件"
         case "list_dir", "list_directory": return "列出目录"
         case "grep", "search", "codebase_search": return "搜索代码"
-        case "web_search", "search_web": return "网上搜索"
+        case "web_search", "search_web": return "联网搜索"
         case "browse", "web_fetch", "fetch": return "打开网页"
         case "delete_file": return "删除文件"
+        case "update_steps": return "更新进度"
         case "invoke_subagent": return "启动子代理"
         case "define_subagent": return "定义子代理"
         case "manage_subagents": return "管理子代理"
         case "swarm": return "多代理协作"
         case "run_workflow": return "运行工作流"
         case "schedule": return "定时调度"
-        case "manage_task": return "管理后台任务"
+        case "manage_task": return "后台任务"
+        case "ask_question": return "发起确认"
+        case "send_message": return "发送消息"
         default:
             if name.hasPrefix("mcp__") {
                 let parts = name.dropFirst(5).components(separatedBy: "__")
@@ -39,42 +68,73 @@ enum ToolDescribe {
         guard !raw.isEmpty else { return "" }
 
         let fields = jsonFields(raw)
-        let text = fields["CommandLine"] ?? fields["command"] ?? fields["cmd"] ?? raw
+        let text = fields["toolSummary"] ?? fields["CommandLine"] ?? fields["command"] ?? fields["cmd"] ?? raw
         let path = fields["Path"] ?? fields["path"] ?? fields["file_path"] ?? fields["target_file"]
 
         switch name {
+        case "update_steps":
+            return summarizeSteps(raw)
+        case "manage_task":
+            let action = fields["Action"] ?? ""
+            switch action.lowercased() {
+            case "status": return "查询运行状态"
+            case "kill": return "终止后台任务"
+            case "list": return "查看任务列表"
+            case "send_input": return "发送输入"
+            default: return clip(action.isEmpty ? "查看任务" : action, 36)
+            }
         case "run_command":
-            return commandDetail(text)
+            if let summary = fields["toolSummary"], !summary.isEmpty {
+                return clip(summary, 52)
+            }
+            return commandDetail(fields["CommandLine"] ?? fields["command"] ?? fields["cmd"] ?? raw)
         case "read_file":
-            return path.map { "读取 " + shortPath($0) } ?? "读取 " + shortPath(text)
+            return shortPath(path ?? text)
         case "write_file":
-            return path.map { "写入 " + shortPath($0) } ?? "写入 " + shortPath(text)
+            return shortPath(path ?? text)
         case "edit_file", "search_replace", "str_replace":
-            return path.map { "修改 " + shortPath($0) } ?? "修改 " + shortPath(text)
+            return shortPath(path ?? text)
         case "list_dir", "list_directory":
-            return "列出 " + shortPath(path ?? text)
+            return shortPath(path ?? text)
         case "grep", "search", "codebase_search":
             let q = fields["pattern"] ?? fields["query"] ?? text
-            return "搜索「" + clip(q, 40) + "」"
+            return "「" + clip(q, 38) + "」"
         case "web_search", "search_web":
-            return "搜索「" + clip(fields["query"] ?? text, 40) + "」"
+            return "「" + clip(fields["query"] ?? text, 38) + "」"
         case "browse", "web_fetch", "fetch":
-            return clip(fields["url"] ?? text, 48)
+            return clip(fields["url"] ?? text, 46)
         case "invoke_subagent":
             return clip(fields["Role"] ?? fields["TypeName"] ?? text, 40)
         case "run_workflow":
-            return clip(fields["Description"] ?? text, 48)
+            return clip(fields["Description"] ?? text, 46)
         case "schedule":
-            return clip(fields["CronExpression"] ?? fields["Prompt"] ?? text, 48)
+            return clip(fields["CronExpression"] ?? fields["Prompt"] ?? text, 46)
         default:
-            return clip(text, 60)
+            return clip(text, 54)
         }
+    }
+
+    private static func summarizeSteps(_ raw: String) -> String {
+        guard let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let steps = obj["steps"] as? [[String: Any]], !steps.isEmpty else {
+            return "同步任务清单"
+        }
+        let doneCount = steps.filter { ($0["status"] as? String) == "done" }.count
+        if let active = steps.first(where: { ($0["status"] as? String) == "in_progress" }),
+           let title = active["title"] as? String, !title.isEmpty {
+            return "\(clip(title, 28)) (\(doneCount)/\(steps.count))"
+        }
+        if doneCount == steps.count {
+            return "全部完成 (\(doneCount)/\(steps.count))"
+        }
+        return "已完成 \(doneCount)/\(steps.count) 步"
     }
 
     private static func commandDetail(_ cmd: String) -> String {
         let line = cmd.components(separatedBy: .newlines).first ?? cmd
         let parts = line.split(separator: " ").map(String.init)
-        guard let bin = parts.first else { return clip(cmd, 60) }
+        guard let bin = parts.first else { return clip(cmd, 54) }
         let args = Array(parts.dropFirst())
 
         switch bin {
@@ -96,17 +156,17 @@ enum ToolDescribe {
             return "移动 " + shortPath(args.last(where: { !$0.hasPrefix("-") }) ?? "")
         case "grep", "rg":
             let q = args.first(where: { !$0.hasPrefix("-") }) ?? ""
-            return "搜索「" + clip(q, 30) + "」"
+            return "搜索「" + clip(q, 28) + "」"
         case "find":
             return "查找 " + shortPath(args.first(where: { !$0.hasPrefix("-") }) ?? "")
         case "python3", "python", "pip", "pip3":
-            return clip(line, 60)
+            return clip(line, 54)
         case "git":
-            return "git " + clip(args.joined(separator: " "), 50)
+            return "git " + clip(args.joined(separator: " "), 46)
         case "curl", "wget":
-            return "下载 " + clip(args.last(where: { $0.hasPrefix("http") }) ?? "", 40)
+            return "请求 " + clip(args.last(where: { $0.hasPrefix("http") }) ?? "", 40)
         default:
-            return clip(line, 60)
+            return clip(line, 54)
         }
     }
 

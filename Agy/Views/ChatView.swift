@@ -168,7 +168,7 @@ struct ChatView: View {
                 if let active = activeBannerTask {
                     activeTaskBar(active)
                 }
-                Divider().opacity(0.4)
+                Divider().opacity(0.20)
                 messageList
                 if state.pendingUndoTransfer != nil {
                     undoTransferBar
@@ -250,14 +250,16 @@ struct ChatView: View {
                 VStack {
                     Spacer()
                     Text(t)
-                        .font(.system(size: 13))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(.regularMaterial)
-                        .clipShape(Capsule())
-                        .padding(.bottom, 110)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().stroke(Color(.separator).opacity(0.28), lineWidth: 0.5))
+                        .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
+                        .padding(.bottom, 108)
                 }
-                .transition(.opacity)
+                .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 .allowsHitTesting(false)
                 .zIndex(999)
             }
@@ -523,122 +525,107 @@ struct ChatView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            Image("AppLogo")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 30, height: 30)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color(.separator).opacity(0.35), lineWidth: 0.6)
-                )
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Antigravity")
-                    .font(.system(size: 17, weight: .bold))
-                    .lineLimit(1)
-
-                Button { showModelPicker = true } label: {
-                    HStack(spacing: 4) {
-                        Text(state.currentModelName)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        if state.hasMultipleAccounts, let acc = state.activeAccount {
-                            Text(acc.displayLabel)
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(.indigo)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.indigo.opacity(0.11), in: Capsule())
-                                .lineLimit(1)
-                        }
-                        if state.agentMode == "plan" {
-                            Text("Plan")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.indigo)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.indigo.opacity(0.14), in: Capsule())
-                        }
-                        if let eff = state.effortDisplayBadge {
-                            Text(eff)
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(Color.accentColor)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.accentColor.opacity(0.13), in: Capsule())
-                        }
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 7, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-
-            Spacer(minLength: 4)
-
+        HStack(spacing: 8) {
+            // 左侧：极简侧栏按钮（顺应左滑抽屉方向）
             Button {
-                if state.runningCount > 0 {
-                    showRunningList = true
-                } else {
-                    Task { await state.refreshSessions() }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(state.runningCount > 0 ? Color.orange : Color.green)
-                        .frame(width: 7, height: 7)
-                    if state.runningCount > 0 {
-                        Text(state.runningCount > 1 ? "运行中 \(state.runningCount)" : "运行中")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .contentShape(Rectangle())
-                .padding(.horizontal, 9)
-                .frame(height: 32)
-                .background(Color(.secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-            .buttonStyle(.plain)
-
-            headerButton("plus") {
-                dismissKeyboard()
-                state.saveDraft(input, for: state.currentSession?.id)
-                state.newSession()
-                input = state.savedDraft(for: nil)
-                editingItem = nil
-                inputFocused = false
-            }
-
-            headerButton(state.isDarkEffective ? "moon.fill" : "sun.max.fill") {
-                state.toggleAppearance()
-            }
-
-            headerButton("line.3.horizontal") {
                 dismissKeyboard()
                 state.saveDraft(input, for: state.currentSession?.id)
                 withAnimation(.easeOut(duration: 0.24)) { showDrawer = true }
+            } label: {
+                Image(systemName: "sidebar.left")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("打开侧栏")
+
+            Spacer(minLength: 4)
+
+            // 中央：通透模型选择胶囊（完整展示模型名，不再被挤压截断，不含账户切换）
+            Button { showModelPicker = true } label: {
+                HStack(spacing: 5) {
+                    Text(state.currentModelName)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if state.agentMode == "plan" {
+                        Text("Plan")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.indigo)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.indigo.opacity(0.14), in: Capsule())
+                    }
+                    if let eff = state.effortDisplayBadge {
+                        Text(eff)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    }
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color(.secondarySystemBackground).opacity(0.72), in: Capsule())
+                .overlay(
+                    Capsule().stroke(Color(.separator).opacity(0.20), lineWidth: 0.5)
+                )
+            }
+            .buttonStyle(PressableButtonStyle())
+
+            Spacer(minLength: 4)
+
+            // 右侧：仅在有后台任务时显示精巧运行胶囊 + 极简新建对话图标
+            HStack(spacing: 2) {
+                if state.runningCount > 0 {
+                    Button {
+                        showRunningList = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6.5, height: 6.5)
+                            Text("\(state.runningCount)")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.orange)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 28)
+                        .background(Color.orange.opacity(0.13), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("查看运行中任务")
+                }
+
+                Button {
+                    dismissKeyboard()
+                    state.saveDraft(input, for: state.currentSession?.id)
+                    state.newSession()
+                    input = state.savedDraft(for: nil)
+                    editingItem = nil
+                    inputFocused = false
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("发起新对话")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
         .background(Color(.systemBackground))
-    }
-
-    private func headerButton(_ icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
-                .frame(width: 32, height: 32)
-                .background(Color(.secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
     }
 
     private func openEditor(for item: ChatItem) {
@@ -904,14 +891,12 @@ struct ChatView: View {
 
     private func fabIcon(_ name: String, disabled: Bool = false) -> some View {
         Image(systemName: name)
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(disabled ? Color.secondary.opacity(0.45) : Color.primary)
-            .frame(width: 38, height: 38)
-            .background(
-                Circle().fill(Color(.systemBackground))
-                    .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
-            )
-            .overlay(Circle().stroke(Color.primary.opacity(0.10), lineWidth: 0.8))
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(disabled ? Color.secondary.opacity(0.38) : Color.primary.opacity(0.85))
+            .frame(width: 34, height: 34)
+            .background(.ultraThinMaterial, in: Circle())
+            .overlay(Circle().stroke(Color(.separator).opacity(0.32), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
     }
 
     private var userTurns: [(Int, ChatItem)] {
@@ -956,57 +941,112 @@ struct ChatView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 14) {
-            Spacer(minLength: 52)
-            Image("AppLogo")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 64, height: 64)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .shadow(color: .black.opacity(0.08), radius: 10, y: 2)
-            Text("有什么可以帮你的？")
-                .font(.system(size: 19, weight: .semibold))
-            Text("输入 / 唤出快捷指令、技能与 MCP 工具")
-                .font(.system(size: 13.5))
-                .foregroundStyle(.secondary)
+        VStack(spacing: 16) {
+            Spacer(minLength: 48)
 
-            HStack(spacing: 8) {
-                emptyQuickPill("MCP (\(state.enabledMCPCount))", icon: "point.3.connected.trianglepath.dotted") {
-                    openChatSubpage(.mcp)
-                }
-                emptyQuickPill("环境变量 (\(state.enabledEnvCount))", icon: "key.radiowaves.forward") {
-                    openChatSubpage(.env)
-                }
-                emptyQuickPill("记忆设定", icon: "brain.head.profile") {
-                    openChatSubpage(.memory)
-                }
-                emptyQuickPill("/ 指令", icon: "terminal") {
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [Color.accentColor.opacity(0.16), Color.accentColor.opacity(0.0)],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: 56
+                        )
+                    )
+                    .frame(width: 110, height: 110)
+
+                Image("AppLogo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 64, height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
+                    )
+                    .shadow(color: .black.opacity(0.10), radius: 14, y: 4)
+            }
+
+            VStack(spacing: 5) {
+                Text("有什么可以帮你的？")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text("输入 / 唤出技能与 MCP，或直接发送任务")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                emptyQuickCard(
+                    title: "MCP 服务器",
+                    subtitle: state.enabledMCPCount > 0 ? "已启用 \(state.enabledMCPCount) 个" : "接入外部工具",
+                    icon: "point.3.connected.trianglepath.dotted",
+                    tint: .blue
+                ) { openChatSubpage(.mcp) }
+
+                emptyQuickCard(
+                    title: "环境变量",
+                    subtitle: state.enabledEnvCount > 0 ? "已配置 \(state.enabledEnvCount) 项" : "密钥与参数",
+                    icon: "key.radiowaves.forward",
+                    tint: .orange
+                ) { openChatSubpage(.env) }
+
+                emptyQuickCard(
+                    title: "记忆与设定",
+                    subtitle: "人格与 GEMINI.md",
+                    icon: "brain.head.profile",
+                    tint: .purple
+                ) { openChatSubpage(.memory) }
+
+                emptyQuickCard(
+                    title: "/ 快捷指令",
+                    subtitle: "技能、模式与命令",
+                    icon: "terminal",
+                    tint: .teal
+                ) {
                     input = "/"
                     inputFocused = true
                 }
             }
-            .padding(.top, 4)
+            .padding(.horizontal, 6)
+            .padding(.top, 8)
 
-            Spacer(minLength: 52)
+            Spacer(minLength: 48)
         }
         .frame(maxWidth: .infinity)
     }
 
-    private func emptyQuickPill(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func emptyQuickCard(title: String, subtitle: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 4) {
+            HStack(spacing: 10) {
                 Image(systemName: icon)
-                    .font(.system(size: 11, weight: .medium))
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .lineLimit(1)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 30, height: 30)
+                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
             }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(Color(.secondarySystemBackground), in: Capsule())
+            .padding(.horizontal, 11)
+            .padding(.vertical, 10)
+            .background(Color(.secondarySystemBackground).opacity(0.68), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(Color(.separator).opacity(0.22), lineWidth: 0.5)
+            )
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(PressableButtonStyle())
     }
 
     // MARK: - 撤回草稿转移条
@@ -1516,18 +1556,18 @@ struct ChatView: View {
                 }
                 .buttonStyle(PressableButtonStyle())
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color(.secondarySystemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .background(Color(.secondarySystemBackground).opacity(0.84))
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .stroke(inputFocused ? Color.accentColor.opacity(0.75)
-                                         : Color.primary.opacity(0.18),
-                            lineWidth: inputFocused ? 1.6 : 1.2)
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(inputFocused ? Color.accentColor.opacity(0.55)
+                                         : Color(.separator).opacity(0.32),
+                            lineWidth: inputFocused ? 1.2 : 0.7)
             )
-            .shadow(color: .black.opacity(inputFocused ? 0.05 : 0.03), radius: 8, y: 2)
-            .padding(.horizontal, 16)
+            .shadow(color: .black.opacity(inputFocused ? 0.06 : 0.03), radius: 10, y: 2)
+            .padding(.horizontal, 14)
             .padding(.top, 6)
             .padding(.bottom, 8)
             .simultaneousGesture(
@@ -1770,35 +1810,12 @@ struct ChatView: View {
     private var modelSheet: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text("选择运行模型")
-                        .font(.system(size: 16, weight: .semibold))
-                    HStack(spacing: 6) {
-                        Text("\(state.currentInstance.name) · \(state.currentSession == nil ? "新对话默认" : "本会话记忆")")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        if let acc = state.activeAccount {
-                            Button {
-                                showModelPicker = false
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                    showAccountsManager = true
-                                }
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "person.crop.circle")
-                                        .font(.system(size: 10))
-                                    Text(acc.displayLabel)
-                                        .font(.system(size: 10.5, weight: .medium))
-                                }
-                                .foregroundStyle(.indigo)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.indigo.opacity(0.11), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                        .font(.system(size: 16.5, weight: .semibold))
+                    Text("\(state.currentInstance.name) · \(state.currentSession == nil ? "新对话默认模型" : "本会话独立记忆")")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button {

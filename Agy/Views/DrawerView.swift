@@ -182,14 +182,40 @@ struct DrawerView: View {
                             fullTextResultList
                         } else {
                             if !batchMode {
-                                menuRow("发起新对话", icon: "square.and.pencil") {
+                                Button {
                                     state.newSession()
                                     isPresented = false
+                                } label: {
+                                    HStack(spacing: 11) {
+                                        Image(systemName: "square.and.pencil")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .frame(width: 28, height: 28)
+                                            .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        Text("发起新对话")
+                                            .font(.system(size: 15.5, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                        Spacer(minLength: 0)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(.quaternary)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 46)
+                                    .background(Color(.secondarySystemBackground).opacity(0.75), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                            .stroke(Color(.separator).opacity(0.22), lineWidth: 0.5)
+                                    )
                                 }
+                                .buttonStyle(PressableButtonStyle())
+                                .padding(.horizontal, 14)
+                                .padding(.top, 4)
+                                .padding(.bottom, 6)
                             }
 
                         if !recentActive.isEmpty && !batchMode {
-                            sectionHeader("⚡ 最近活跃")
+                            sectionHeader("最近活跃", icon: "bolt.fill", iconColor: .orange)
                             ForEach(recentActive) { s in
                                 sessionRow(s).id("recent-\(s.id)")
                             }
@@ -199,18 +225,21 @@ struct DrawerView: View {
                             Button {
                                 withAnimation(.easeInOut(duration: 0.16)) { state.togglePinnedCollapsed() }
                             } label: {
-                                HStack(spacing: 6) {
-                                    Text("📌 已置顶 (\(pinned.count))")
-                                        .font(.system(size: 14.5, weight: .medium))
+                                HStack(spacing: 5) {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                    Text("已置顶 (\(pinned.count))")
+                                        .font(.system(size: 12.5, weight: .semibold))
                                         .foregroundStyle(.secondary)
                                     Image(systemName: state.sessionMeta.collapsedPinned ? "chevron.right" : "chevron.down")
-                                        .font(.system(size: 11, weight: .semibold))
+                                        .font(.system(size: 10, weight: .semibold))
                                         .foregroundStyle(.tertiary)
                                     Spacer()
                                 }
-                                .padding(.horizontal, 22)
-                                .padding(.top, 20)
-                                .padding(.bottom, 6)
+                                .padding(.horizontal, 20)
+                                .padding(.top, 16)
+                                .padding(.bottom, 5)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -634,22 +663,27 @@ struct DrawerView: View {
         .buttonStyle(.plain)
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        HStack {
+    private func sectionHeader(_ title: String, icon: String? = nil, iconColor: Color = .secondary) -> some View {
+        HStack(spacing: 5) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(iconColor)
+            }
             Text(title)
-                .font(.system(size: 14.5, weight: .medium))
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(.secondary)
             Spacer()
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 18)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 20)
+        .padding(.top, 16)
+        .padding(.bottom, 5)
     }
 
     private var allSectionHeader: some View {
         HStack(spacing: 8) {
-            Text(selectedGroupId == nil ? "全部" : "分组内会话")
-                .font(.system(size: 14.5, weight: .medium))
+            Text(selectedGroupId == nil ? "全部对话" : "分组内会话")
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(.secondary)
             Spacer(minLength: 0)
             Button {
@@ -659,18 +693,19 @@ struct DrawerView: View {
                 }
             } label: {
                 Text(batchMode ? "完成" : "多选")
-                    .font(.system(size: 13.5, weight: .medium))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(batchMode ? Color.accentColor : .secondary)
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 22)
-        .padding(.top, 20)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 20)
+        .padding(.top, 18)
+        .padding(.bottom, 5)
     }
 
     private func sessionRow(_ s: Session) -> some View {
         let isSelected = selectedIds.contains(s.id)
+        let isCurrent = state.currentSession?.id == s.id && !batchMode
         let grp = state.group(for: s)
         let runningNow = state.isSessionRunning(s)
         let unread = state.isUnread(s)
@@ -686,7 +721,7 @@ struct DrawerView: View {
             HStack(spacing: 9) {
                 if batchMode {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 19))
+                        .font(.system(size: 18))
                         .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                 }
 
@@ -698,34 +733,38 @@ struct DrawerView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(state.title(of: s))
-                        .font(.system(size: 16, weight: state.currentSession?.id == s.id ? .semibold : .regular))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 15.5, weight: isCurrent ? .semibold : .regular))
+                        .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
                         .lineLimit(1)
                 }
 
                 Spacer(minLength: 6)
 
                 if runningNow {
-                    Circle().fill(Color.orange).frame(width: 7, height: 7)
+                    Circle().fill(Color.orange).frame(width: 6.5, height: 6.5)
                 } else if unread {
-                    Circle().fill(Color.blue).frame(width: 7, height: 7)
+                    Circle().fill(Color.accentColor).frame(width: 6.5, height: 6.5)
                 }
 
                 if state.isPinned(s) {
                     Image(systemName: "pin.fill")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                 }
 
                 Text(s.displayDate)
                     .font(.system(size: 11.5))
+                    .monospacedDigit()
                     .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 22)
-            .frame(height: 50)
+            .padding(.horizontal, 12)
+            .frame(height: 46)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(state.currentSession?.id == s.id && !batchMode
-                        ? Color.accentColor.opacity(0.08) : Color.clear)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isCurrent ? Color.accentColor.opacity(0.10) : Color.clear)
+            )
+            .padding(.horizontal, 10)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -824,23 +863,31 @@ struct DrawerView: View {
             ?? state.currentInstance.url.replacingOccurrences(of: "https://", with: "")
 
         return VStack(spacing: 0) {
-            Divider().opacity(0.35)
+            Divider().opacity(0.22)
             HStack(spacing: 12) {
                 Button {
                     showAccounts = true
                 } label: {
-                    HStack(spacing: 12) {
-                        Image("AppLogo")
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 38, height: 38)
-                            .clipShape(Circle())
-                            .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
+                    HStack(spacing: 11) {
+                        ZStack(alignment: .bottomTrailing) {
+                            Image("AppLogo")
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 38, height: 38)
+                                .clipShape(Circle())
+                                .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+                            if state.activeAccount != nil {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 9, height: 9)
+                                    .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
+                            }
+                        }
 
-                        VStack(alignment: .leading, spacing: 1) {
+                        VStack(alignment: .leading, spacing: 1.5) {
                             HStack(spacing: 5) {
                                 Text(acctTitle)
-                                    .font(.system(size: 16, weight: .medium))
+                                    .font(.system(size: 15.5, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 if state.isSwitchingAccount {
@@ -854,7 +901,7 @@ struct DrawerView: View {
                                 }
                             }
                             Text(acctSubtitle)
-                                .font(.system(size: 12.5))
+                                .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
@@ -891,14 +938,15 @@ struct DrawerView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "gearshape")
-                            .font(.system(size: 18, weight: .medium))
+                            .font(.system(size: 15.5, weight: .medium))
                         Text("设置")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 13.5, weight: .medium))
                     }
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 12)
                     .frame(height: 34)
-                    .background(Color(.secondarySystemBackground), in: Capsule())
+                    .background(Color(.secondarySystemBackground).opacity(0.85), in: Capsule())
+                    .overlay(Capsule().stroke(Color(.separator).opacity(0.22), lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
             }
