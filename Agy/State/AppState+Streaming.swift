@@ -277,42 +277,99 @@ extension AppState {
 
     // MARK: - 发送 / 编辑 / 重试 / 删除 / 停止
 
-    func send(resume: Bool = false) async {
+    static func splitPromptAttachments(_ raw: String) -> (body: String, paths: [String]) {
+        var bodyLines: [String] = []
+        var paths: [String] = []
+        for line in raw.components(separatedBy: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("[附件]") {
+                let p = t.replacingOccurrences(of: "[附件]", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                if !p.isEmpty { paths.append(p) }
+            } else if !t.isEmpty {
+                bodyLines.append(line)
+            }
+        }
+        return (bodyLines.joined(separator: "\n"), paths)
+    }
+
+    @discardableResult
+    func send(resume: Bool = false) async -> Bool {
+        if isUploadingAttachments { return false }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty && attachments.isEmpty { return }
+        if text.isEmpty && attachments.isEmpty { return false }
+
+        let pendingAttachments = attachments
+        var uploadedPaths: [String] = []
+        if !pendingAttachments.isEmpty {
+            isUploadingAttachments = true
+            defer {
+                isUploadingAttachments = false
+                uploadingStatusText = nil
+            }
+            let total = pendingAttachments.count
+            for (idx, att) in pendingAttachments.enumerated() {
+                uploadingStatusText = total > 1
+                    ? "正在上传 \(att.name)（\(idx + 1)/\(total)）…"
+                    : "正在上传 \(att.name)…"
+                do {
+                    let p: String
+                    if let url = att.fileURL {
+                        p = try await api.uploadFile(name: att.name, fileURL: url)
+                    } else {
+                        p = try await api.upload(name: att.name, data: att.data)
+                    }
+                    uploadedPaths.append(p)
+                } catch let apiErr as APIError {
+                    if case .unauthorized = apiErr {
+                        api.setToken(nil)
+                        isLoggedIn = false
+                        showToast("登录已过期，请重新登录")
+                    } else {
+                        showToast("上传「\(att.name)」失败：\(apiErr.localizedDescription)")
+                    }
+                    return false
+                } catch {
+                    showToast("上传「\(att.name)」失败：\(error.localizedDescription)")
+                    return false
+                }
+            }
+        }
+
+        var prompt = text
+        if !uploadedPaths.isEmpty {
+            let attachText = uploadedPaths.map { "[附件] \($0)" }.joined(separator: "\n")
+            prompt = prompt.isEmpty ? attachText : prompt + "\n\n" + attachText
+        }
 
         if let cur = currentRunningTask {
             let sid = cur.sessionId
             let existing = pendingPrompts[sid] ?? ""
-            let merged = existing.isEmpty ? text : existing + "\n" + text
+            let merged = existing.isEmpty ? prompt : existing + "\n" + prompt
             pendingPrompts[sid] = merged
             draft = ""
             saveDraft("", for: currentSession?.id)
-            showToast("已排队，当前任务结束后自动发送")
-            return
+            clearAttachments()
+            showToast(uploadedPaths.isEmpty ? "已排队，当前任务结束后自动发送" : "附件已上传并排队，当前任务结束后自动发送")
+            return true
         }
 
-        var prompt = text
-        var paths: [String] = []
-        for att in attachments {
-            if let p = try? await api.upload(name: att.name, data: att.data) {
-                paths.append(p)
-            }
-        }
-        if !paths.isEmpty {
-            let attachText = paths.map { "[附件] \($0)" }.joined(separator: "\n")
-            prompt = prompt.isEmpty ? attachText : prompt + "\n\n" + attachText
-        }
+        let localAttachments: [Data] = pendingAttachments
+            .filter { $0.isImage && !$0.data.isEmpty }
+            .map { $0.data }
+        let parsed = Self.splitPromptAttachments(prompt)
+        let fallbackTitle = parsed.body.isEmpty
+            ? (pendingAttachments.first?.name ?? "附件")
+            : parsed.body
 
-        let localAttachments: [Data] = attachments.filter { $0.isImage }.map { $0.data }
         draft = ""
         saveDraft("", for: currentSession?.id)
-        attachments = []
+        clearAttachments()
 
         let bubbleId = UUID()
         items.append(ChatItem(id: bubbleId,
-                              kind: .user(text: text, attachments: localAttachments),
-                              rawText: text))
+                              kind: .user(text: parsed.body, attachments: localAttachments, remotePaths: parsed.paths),
+                              rawText: parsed.body))
         assistantIndex = nil
 
         do {
@@ -335,7 +392,7 @@ extension AppState {
             let now = Date()
             if liveActivityEnabled {
                 LiveActivityManager.shared.start(
-                    title: displayTitleForCurrent(fallback: text),
+                    title: displayTitleForCurrent(fallback: fallbackTitle),
                     sessionKey: sid,
                     step: "正在思考…",
                     startedAt: now,
@@ -346,7 +403,7 @@ extension AppState {
                 taskId: r.id,
                 sessionId: sid,
                 conversationId: conversationId,
-                title: text.isEmpty ? "新任务" : String(text.prefix(18)),
+                title: fallbackTitle.isEmpty ? "新任务" : String(fallbackTitle.prefix(18)),
                 startedAt: now,
                 accountEmail: activeAccount?.email
             )
@@ -358,12 +415,13 @@ extension AppState {
                 api.setToken(nil)
                 isLoggedIn = false
                 showToast("登录已过期，请重新登录")
-                return
+                return true
             }
             items.append(ChatItem(kind: .error(text: apiErr.localizedDescription)))
         } catch {
             items.append(ChatItem(kind: .error(text: error.localizedDescription)))
         }
+        return true
     }
 
     /// 在原会话上下文中无缝续接执行（支持切换到其他有额度的模型接管）
@@ -398,7 +456,7 @@ extension AppState {
         guard currentRunningTask == nil else { showToast("当前会话有任务在跑，先等它结束"); return }
         guard let idx = items.firstIndex(where: { $0.id == itemId }) else { return }
         let trimmed = newText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty || !keepPaths.isEmpty else { return }
 
         let turn = turnIndex(for: idx) ?? idx
         await truncateServer(from: turn)
@@ -409,7 +467,7 @@ extension AppState {
             draft = trimmed
         } else {
             let attach = keepPaths.map { "[附件] \($0)" }.joined(separator: "\n")
-            draft = trimmed + "\n\n" + attach
+            draft = trimmed.isEmpty ? attach : trimmed + "\n\n" + attach
         }
         await send()
     }
@@ -418,13 +476,18 @@ extension AppState {
         guard currentRunningTask == nil else { showToast("当前会话有任务在跑，先等它结束"); return }
         guard let idx = items.firstIndex(where: { $0.id == itemId }) else { return }
         guard let turn = turnIndex(for: idx) else { return }
-        guard case .user(let text, _, _) = items[turn].kind else { return }
+        guard case .user(let text, _, let paths) = items[turn].kind else { return }
 
-        let prompt = items[turn].rawText ?? text
+        let base = items[turn].rawText ?? text
         await truncateServer(from: turn)
         items.removeSubrange(turn..<items.count)
         assistantIndex = nil
-        draft = prompt
+        if paths.isEmpty {
+            draft = base
+        } else {
+            let attach = paths.map { "[附件] \($0)" }.joined(separator: "\n")
+            draft = base.isEmpty ? attach : base + "\n\n" + attach
+        }
         await send()
     }
 
@@ -1125,19 +1188,9 @@ extension AppState {
             case "user_input":
                 lastRawHint = nil
                 let raw = ev.prompt ?? ""
-                var body: [String] = []
-                var paths: [String] = []
-                for line in raw.components(separatedBy: "\n") {
-                    let t = line.trimmingCharacters(in: .whitespaces)
-                    if t.hasPrefix("[附件]") {
-                        let p = t.replacingOccurrences(of: "[附件]", with: "")
-                            .trimmingCharacters(in: .whitespaces)
-                        if !p.isEmpty { paths.append(p) }
-                    } else if !t.isEmpty {
-                        body.append(line)
-                    }
-                }
-                var shown = body.isEmpty ? "已发送图片" : body.joined(separator: "\n")
+                let parsed = Self.splitPromptAttachments(raw)
+                let paths = parsed.paths
+                var shown = parsed.body
                 for marker in ["【行为约定】", "【系统续接提示】"] {
                     if let r = shown.range(of: marker) {
                         let after = shown[r.lowerBound...]

@@ -1,6 +1,155 @@
 import SwiftUI
 import UIKit
 import PhotosUI
+import UniformTypeIdentifiers
+
+// MARK: - 独立后台文件导入与图片压缩助手（零 Actor 隔离冲突）
+
+private struct ImportedFilePayload: Sendable {
+    let name: String
+    let data: Data
+    let isImage: Bool
+    let fileURL: URL?
+    let fileSize: Int
+}
+
+private enum FileImportHelper {
+    static let maxUploadBytes = 100 * 1024 * 1024
+    static let importImageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "gif"]
+
+    static func normalizedImageData(_ raw: Data, fileName: String) -> (data: Data, name: String) {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if ext == "gif" { return (raw, fileName) }
+        let needsConvert = (ext == "heic" || ext == "heif" || raw.count > 4 * 1024 * 1024)
+        guard needsConvert, let img = UIImage(data: raw) else {
+            return (raw, fileName)
+        }
+        let maxEdge: CGFloat = 2400
+        let pixelW = img.size.width * img.scale
+        let pixelH = img.size.height * img.scale
+        let longest = max(pixelW, pixelH)
+        let targetImage: UIImage
+        if longest > maxEdge && longest > 0 {
+            let ratio = maxEdge / longest
+            let newSize = CGSize(width: max(1, (pixelW * ratio).rounded()),
+                                 height: max(1, (pixelH * ratio).rounded()))
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1
+            fmt.opaque = false
+            targetImage = UIGraphicsImageRenderer(size: newSize, format: fmt).image { _ in
+                img.draw(in: CGRect(origin: .zero, size: newSize))
+            }
+        } else {
+            targetImage = img
+        }
+        guard let jpg = targetImage.jpegData(compressionQuality: 0.85) else {
+            return (raw, fileName)
+        }
+        let finalName: String
+        if ext == "heic" || ext == "heif" {
+            let stem = (fileName as NSString).deletingPathExtension
+            finalName = stem.isEmpty ? "photo.jpg" : "\(stem).jpg"
+        } else {
+            finalName = fileName
+        }
+        return (jpg, finalName)
+    }
+
+    static func importFiles(from urls: [URL]) -> (imported: [ImportedFilePayload], errors: [String]) {
+        var imported: [ImportedFilePayload] = []
+        var errors: [String] = []
+        let fm = FileManager.default
+
+        for url in urls {
+            let fileName = url.lastPathComponent.isEmpty ? "file.bin" : url.lastPathComponent
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+
+            var coordError: NSError?
+            var blockError: String?
+            var payload: ImportedFilePayload?
+
+            let coordinator = NSFileCoordinator()
+            coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { coordinatedURL in
+                do {
+                    let rv = try coordinatedURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                    if rv.isDirectory == true {
+                        blockError = "「\(fileName)」是文件夹，请先压缩为 zip 后再上传"
+                        return
+                    }
+                    if let knownSize = rv.fileSize, knownSize > maxUploadBytes {
+                        blockError = "「\(fileName)」超过 100MB 上传限制"
+                        return
+                    }
+
+                    let ext = coordinatedURL.pathExtension.lowercased()
+                    let isImg = importImageExts.contains(ext) && (rv.fileSize ?? 0) <= 25 * 1024 * 1024
+
+                    if isImg {
+                        let raw = try Data(contentsOf: coordinatedURL)
+                        if raw.isEmpty {
+                            blockError = "「\(fileName)」为空文件"
+                            return
+                        }
+                        if raw.count > maxUploadBytes {
+                            blockError = "「\(fileName)」超过 100MB 上传限制"
+                            return
+                        }
+                        let norm = normalizedImageData(raw, fileName: fileName)
+                        payload = ImportedFilePayload(
+                            name: norm.name,
+                            data: norm.data,
+                            isImage: true,
+                            fileURL: nil,
+                            fileSize: norm.data.count
+                        )
+                    } else {
+                        // 大文件与非图片文件直接拷贝到临时文件，流式上传零内存暴涨
+                        let stagedURL = fm.temporaryDirectory
+                            .appendingPathComponent("agy_up_\(UUID().uuidString)_\(fileName)")
+                        if fm.fileExists(atPath: stagedURL.path) {
+                            try? fm.removeItem(at: stagedURL)
+                        }
+                        try fm.copyItem(at: coordinatedURL, to: stagedURL)
+                        let attrs = try fm.attributesOfItem(atPath: stagedURL.path)
+                        let actualSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+                        if actualSize <= 0 {
+                            try? fm.removeItem(at: stagedURL)
+                            blockError = "「\(fileName)」为空文件"
+                            return
+                        }
+                        if actualSize > maxUploadBytes {
+                            try? fm.removeItem(at: stagedURL)
+                            blockError = "「\(fileName)」超过 100MB 上传限制"
+                            return
+                        }
+                        payload = ImportedFilePayload(
+                            name: fileName,
+                            data: Data(),
+                            isImage: false,
+                            fileURL: stagedURL,
+                            fileSize: actualSize
+                        )
+                    }
+                } catch {
+                    blockError = "读取「\(fileName)」失败：\(error.localizedDescription)"
+                }
+            }
+
+            if let payload {
+                imported.append(payload)
+            } else if let blockError {
+                errors.append(blockError)
+            } else if let coordError {
+                errors.append("读取「\(fileName)」失败：\(coordError.localizedDescription)")
+            } else {
+                errors.append("无法读取「\(fileName)」")
+            }
+        }
+
+        return (imported, errors)
+    }
+}
 
 // MARK: - 显示单元（支持 OpenMinis 连续工具折叠 + 行级 Equatable 记忆）
 
@@ -102,10 +251,10 @@ struct ChatView: View {
     @State private var showResumeModelPicker = false
     @State private var showResumeAccountPicker = false
     @State private var showAccountsManager = false
-    @State private var showAttach = false
     @State private var showPhotoPicker = false
     @State private var showFileImporter = false
     @State private var showCamera = false
+    @State private var isImportingFiles = false
     @State private var showTransferSheet = false
     @State private var exportFileURL: URL?
 
@@ -341,50 +490,115 @@ struct ChatView: View {
                 ActivityShareSheet(items: [url])
             }
         }
-        .confirmationDialog("添加附件", isPresented: $showAttach, titleVisibility: .visible) {
-            Button("拍照") { showCamera = true }
-            Button("照片图库") { showPhotoPicker = true }
-            Button("文件") { showFileImporter = true }
-            Button("取消", role: .cancel) {}
-        }
-        .fullScreenCover(isPresented: $showCamera) {
-            CameraPicker(image: $capturedImage)
-                .ignoresSafeArea()
-        }
+        .background(
+            Color.clear
+                .fullScreenCover(isPresented: $showCamera) {
+                    CameraPicker(image: $capturedImage)
+                        .ignoresSafeArea()
+                }
+        )
         .onChange(of: capturedImage) { img in
             guard let img else { return }
-            if let data = img.jpegData(compressionQuality: 0.85) {
-                state.attachments.append(.init(name: "photo_\(Int(Date().timeIntervalSince1970)).jpg",
-                                               data: data, isImage: true))
-            }
             capturedImage = nil
+            isImportingFiles = true
+            let name = "photo_\(Int(Date().timeIntervalSince1970)).jpg"
+            Task {
+                let norm = await Task.detached(priority: .userInitiated) {
+                    let raw = img.jpegData(compressionQuality: 0.88) ?? Data()
+                    return FileImportHelper.normalizedImageData(raw, fileName: name)
+                }.value
+                isImportingFiles = false
+                if !norm.data.isEmpty {
+                    state.attachments.append(.init(name: norm.name, data: norm.data, isImage: true))
+                } else {
+                    state.showToast("处理拍摄照片失败")
+                }
+            }
         }
-        .photosPicker(isPresented: $showPhotoPicker,
-                      selection: $photoItems,
-                      maxSelectionCount: 9,
-                      matching: .images,
-                      photoLibrary: .shared())
+        .background(
+            Color.clear
+                .photosPicker(isPresented: $showPhotoPicker,
+                              selection: $photoItems,
+                              maxSelectionCount: 9,
+                              matching: .images,
+                              photoLibrary: .shared())
+        )
         .onChange(of: photoItems) { items in
             guard !items.isEmpty else { return }
+            let picked = items
+            photoItems = []
+            isImportingFiles = true
             Task {
-                for (offset, item) in items.enumerated() {
-                    if let data = try? await item.loadTransferable(type: Data.self) {
-                        let ts = Int(Date().timeIntervalSince1970)
-                        state.attachments.append(.init(name: "photo_\(ts)_\(offset).jpg",
-                                                       data: data, isImage: true))
+                var added = 0
+                var failed = 0
+                let ts = Int(Date().timeIntervalSince1970)
+                for (offset, item) in picked.enumerated() {
+                    if let raw = try? await item.loadTransferable(type: Data.self), !raw.isEmpty {
+                        let baseName = "photo_\(ts)_\(offset).jpg"
+                        let norm = await Task.detached(priority: .userInitiated) {
+                            FileImportHelper.normalizedImageData(raw, fileName: baseName)
+                        }.value
+                        if !norm.data.isEmpty {
+                            state.attachments.append(.init(name: norm.name, data: norm.data, isImage: true))
+                            added += 1
+                        } else {
+                            failed += 1
+                        }
+                    } else {
+                        failed += 1
                     }
                 }
-                photoItems = []
+                isImportingFiles = false
+                if failed > 0 {
+                    state.showToast(added > 0
+                        ? "已添加 \(added) 张照片，\(failed) 张读取失败"
+                        : "照片读取失败，请确认照片已从 iCloud 下载")
+                }
             }
         }
-        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result else { return }
-            for url in urls {
-                let access = url.startAccessingSecurityScopedResource()
-                defer { if access { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
-                    let isImg = ["jpg", "jpeg", "png", "heic", "webp"].contains(url.pathExtension.lowercased())
-                    state.attachments.append(.init(name: url.lastPathComponent, data: data, isImage: isImg))
+        .background(
+            Color.clear
+                .fileImporter(isPresented: $showFileImporter,
+                              allowedContentTypes: [.item, .data, .content],
+                              allowsMultipleSelection: true) { result in
+                    handleFileImport(result)
+                }
+        )
+    }
+
+    private func handleFileImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            state.showToast("选择文件失败：\(error.localizedDescription)")
+        case .success(let urls):
+            guard !urls.isEmpty else { return }
+            isImportingFiles = true
+            Task {
+                let (imported, errors) = await Task.detached(priority: .userInitiated) {
+                    FileImportHelper.importFiles(from: urls)
+                }.value
+                isImportingFiles = false
+                for item in imported {
+                    state.attachments.append(
+                        AppState.Attachment(
+                            name: item.name,
+                            data: item.data,
+                            isImage: item.isImage,
+                            fileURL: item.fileURL,
+                            fileSize: item.fileSize
+                        )
+                    )
+                }
+                if !errors.isEmpty {
+                    if imported.isEmpty {
+                        state.showToast(errors[0])
+                    } else {
+                        state.showToast("已添加 \(imported.count) 个文件，\(errors.count) 个失败：\(errors[0])")
+                    }
+                } else if imported.count == 1 {
+                    state.showToast("已添加 \(imported[0].name)")
+                } else if imported.count > 1 {
+                    state.showToast("已添加 \(imported.count) 个文件")
                 }
             }
         }
@@ -1414,6 +1628,23 @@ struct ChatView: View {
                 voiceWaveformBar
             }
 
+            // 导入 / 上传进度条
+            if isImportingFiles || state.isUploadingAttachments {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .scaleEffect(0.74)
+                    Text(state.uploadingStatusText ?? "正在读取所选文件…")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.accentColor.opacity(0.07))
+            }
+
             // 附件预览
             if !state.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1425,26 +1656,51 @@ struct ChatView: View {
                                         .resizable()
                                         .scaledToFill()
                                         .frame(width: 56, height: 56)
-                                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 } else {
-                                    VStack(spacing: 3) {
-                                        Image(systemName: "doc")
-                                        Text(att.name)
-                                            .font(.system(size: 8))
-                                            .lineLimit(1)
+                                    let icon = MessageRow.fileIconInfo(for: att.name)
+                                    let sizeText = ByteCountFormatter.string(
+                                        fromByteCount: Int64(max(0, att.fileSize)),
+                                        countStyle: .file
+                                    )
+                                    HStack(spacing: 8) {
+                                        Image(systemName: icon.symbol)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(icon.color)
+                                            .frame(width: 30, height: 30)
+                                            .background(icon.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(att.name)
+                                                .font(.system(size: 12, weight: .medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Text(sizeText)
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
                                     }
-                                    .frame(width: 56, height: 56)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 56)
+                                    .frame(maxWidth: 196, alignment: .leading)
                                     .background(Color(.secondarySystemBackground))
-                                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
+                                    )
                                 }
-                                Button {
-                                    state.attachments.removeAll { $0.id == att.id }
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 15))
-                                        .foregroundStyle(.white, .black.opacity(0.55))
+                                if !state.isUploadingAttachments {
+                                    Button {
+                                        state.removeAttachment(att)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 15))
+                                            .foregroundStyle(.white, .black.opacity(0.55))
+                                    }
+                                    .offset(x: 4, y: -4)
                                 }
-                                .offset(x: 4, y: -4)
                             }
                         }
                     }
@@ -1454,14 +1710,34 @@ struct ChatView: View {
             }
 
             HStack(alignment: .bottom, spacing: 6) {
-                Button { showAttach = true } label: {
+                Menu {
+                    Button {
+                        dismissKeyboard()
+                        showCamera = true
+                    } label: {
+                        Label("拍照", systemImage: "camera")
+                    }
+                    Button {
+                        dismissKeyboard()
+                        showPhotoPicker = true
+                    } label: {
+                        Label("照片图库", systemImage: "photo.on.rectangle.angled")
+                    }
+                    Button {
+                        dismissKeyboard()
+                        showFileImporter = true
+                    } label: {
+                        Label("导入文件", systemImage: "doc.badge.plus")
+                    }
+                } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 19, weight: .medium))
                         .foregroundStyle(.primary)
                         .frame(width: 30, height: 34)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .disabled(state.isUploadingAttachments || isImportingFiles)
+                .accessibilityLabel("添加附件")
 
                 TextField("", text: $input, axis: .vertical)
                     .font(.system(size: 16.5))
@@ -1518,6 +1794,7 @@ struct ChatView: View {
 
                 // 发送 / 排队 / 停止键
                 Button {
+                    if state.isUploadingAttachments { return }
                     if speech.isRecording {
                         let isCustom = speech.isCustomSTTEnabled
                         _ = speech.stopRecording()
@@ -1541,19 +1818,32 @@ struct ChatView: View {
                             editingPaths = []
                             await state.editAndResend(itemId: editing.id, newText: trimmed, keepPaths: keep)
                         } else {
-                            state.draft = input
+                            let textToSend = input
+                            state.draft = textToSend
                             input = ""
-                            await state.send()
+                            let sent = await state.send()
+                            if !sent && input.isEmpty {
+                                input = textToSend
+                            }
                         }
                     }
                 } label: {
-                    Image(systemName: isQueueMode ? "arrow.up.to.line" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
-                        .background(buttonColor)
-                        .clipShape(Circle())
+                    Group {
+                        if state.isUploadingAttachments {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.72)
+                        } else {
+                            Image(systemName: isQueueMode ? "arrow.up.to.line" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 34, height: 34)
+                    .background(buttonColor)
+                    .clipShape(Circle())
                 }
+                .disabled(state.isUploadingAttachments)
                 .buttonStyle(PressableButtonStyle())
             }
             .padding(.horizontal, 12)
@@ -1657,6 +1947,7 @@ struct ChatView: View {
     }
 
     private var buttonColor: Color {
+        if state.isUploadingAttachments { return Color.accentColor.opacity(0.75) }
         if isQueueMode { return Color.accentColor }
         if state.isCurrentTaskRunning { return .red }
         let empty = input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && state.attachments.isEmpty

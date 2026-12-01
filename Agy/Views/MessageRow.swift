@@ -296,10 +296,97 @@ struct MessageRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    // MARK: - 附件类型与文件卡片辅助
+
+    static let imageExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff", "avif"
+    ]
+
+    static func isImagePath(_ path: String) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return imageExtensions.contains(ext)
+    }
+
+    static func displayFileName(for path: String) -> String {
+        let base = (path as NSString).lastPathComponent
+        // 剥离后端自动添加的 8 位十六进制随机前缀（如 "98c7f7b0_foo.ipa" -> "foo.ipa"）
+        if base.count > 9 {
+            let idx = base.index(base.startIndex, offsetBy: 8)
+            if base[idx] == "_" {
+                let prefix = base[..<idx]
+                if prefix.allSatisfy({ $0.isHexDigit }) {
+                    return String(base[base.index(after: idx)...])
+                }
+            }
+        }
+        return base.isEmpty ? path : base
+    }
+
+    static func fileIconInfo(for name: String) -> (symbol: String, color: Color) {
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "ipa", "apk", "zip", "tar", "gz", "tgz", "7z", "rar", "bz2", "xz":
+            return ("doc.zipper", .orange)
+        case "pdf":
+            return ("doc.richtext.fill", .red)
+        case "p12", "mobileprovision", "cer", "crt", "pem", "key", "keystore", "jks":
+            return ("key.fill", .purple)
+        case "swift", "py", "js", "ts", "tsx", "jsx", "json", "yaml", "yml", "xml", "html", "css", "sh", "c", "cpp", "h", "go", "rs", "java", "kt":
+            return ("chevron.left.forwardslash.chevron.right", .blue)
+        case "md", "txt", "log", "csv", "rtf", "doc", "docx":
+            return ("doc.text.fill", .teal)
+        case "mp4", "mov", "mkv", "avi", "webm":
+            return ("film.fill", .indigo)
+        case "mp3", "m4a", "wav", "aac", "flac", "ogg":
+            return ("waveform", .pink)
+        default:
+            return ("doc.fill", .accentColor)
+        }
+    }
+
+    private func fileAttachmentCard(path: String) -> some View {
+        let name = Self.displayFileName(for: path)
+        let ext = (name as NSString).pathExtension.uppercased()
+        let icon = Self.fileIconInfo(for: name)
+        return HStack(spacing: 10) {
+            Image(systemName: icon.symbol)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(icon.color)
+                .frame(width: 34, height: 34)
+                .background(icon.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(ext.isEmpty ? "已上传文件" : "\(ext) · 已上传文件")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .frame(maxWidth: 256, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(.secondarySystemBackground))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
+        )
+    }
+
     // MARK: - 用户气泡
 
     @ViewBuilder
     private func userBubble(text: String, attachments: [Data], remotePaths: [String] = []) -> some View {
+        let remoteImages = remotePaths.filter { Self.isImagePath($0) }
+        let remoteFiles = remotePaths.filter { !Self.isImagePath($0) }
+
         VStack(alignment: .trailing, spacing: 6) {
             if !attachments.isEmpty {
                 ForEach(Array(attachments.enumerated()), id: \.offset) { _, data in
@@ -315,10 +402,18 @@ struct MessageRow: View {
                             )
                     }
                 }
-            }
-            if !remotePaths.isEmpty {
-                ForEach(remotePaths, id: \.self) { p in
+            } else if !remoteImages.isEmpty {
+                ForEach(remoteImages, id: \.self) { p in
                     AuthImage(path: p, maxWidth: 196, maxHeight: 260, corner: 16, enableContextMenu: false)
+                }
+            }
+
+            if !remoteFiles.isEmpty {
+                ForEach(remoteFiles, id: \.self) { p in
+                    HStack {
+                        Spacer(minLength: 48)
+                        fileAttachmentCard(path: p)
+                    }
                 }
             }
 

@@ -49,8 +49,8 @@ final class APIClient {
         session = URLSession(configuration: cfg)
 
         let ucfg = URLSessionConfiguration.default
-        ucfg.timeoutIntervalForRequest = 60
-        ucfg.timeoutIntervalForResource = 300
+        ucfg.timeoutIntervalForRequest = 120
+        ucfg.timeoutIntervalForResource = 600
         ucfg.waitsForConnectivity = false
         uploadSession = URLSession(configuration: ucfg)
 
@@ -494,16 +494,29 @@ final class APIClient {
         _ = try? await send("api/accounts/oauth/cancel", method: "POST", body: body, as: EmptyResponse.self)
     }
 
-    // MARK: - 上传
+    // MARK: - 上传（原生二进制流式上传，兼容旧版 JSON Base64 服务端）
 
-    func upload(name: String, data: Data) async throws -> String {
-        let b64 = data.base64EncodedString()
-        let payload: [String: Any] = ["name": name, "data": "data:application/octet-stream;base64,\(b64)"]
-        let body = try JSONSerialization.data(withJSONObject: payload)
-        let req = makeRequest("api/upload", method: "POST", body: body)
-        let (respData, resp) = try await uploadSession.data(for: req)
+    private func makeBinaryUploadRequest(name: String) -> URLRequest {
+        var req = makeRequest(
+            "api/upload",
+            queryItems: [URLQueryItem(name: "name", value: name)],
+            method: "POST",
+            body: nil,
+            timeout: 120
+        )
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let encodedName = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "upload.bin"
+        req.setValue(encodedName, forHTTPHeaderField: "X-File-Name")
+        return req
+    }
+
+    private func parseUploadResponse(data respData: Data, response resp: URLResponse) throws -> String {
         guard let http = resp as? HTTPURLResponse else { throw APIError.server("无响应") }
         if http.statusCode == 401 { throw APIError.unauthorized }
+        if http.statusCode == 413 {
+            let msg = (try? decoder.decode(ErrorBody.self, from: respData))?.error
+            throw APIError.server(msg ?? "单文件超过服务器大小限制（最大 100MB）")
+        }
         if http.statusCode >= 400 {
             let msg = (try? decoder.decode(ErrorBody.self, from: respData))?.error ?? "HTTP \(http.statusCode)"
             throw APIError.server(msg)
@@ -511,6 +524,41 @@ final class APIClient {
         let r = try decoder.decode(UploadResponse.self, from: respData)
         guard let p = r.path else { throw APIError.server(r.error ?? "上传失败") }
         return p
+    }
+
+    private func uploadLegacyBase64(name: String, data: Data) async throws -> String {
+        let b64 = data.base64EncodedString()
+        let payload: [String: Any] = ["name": name, "data": "data:application/octet-stream;base64,\(b64)"]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let req = makeRequest("api/upload", method: "POST", body: body, timeout: 120)
+        let (respData, resp) = try await uploadSession.data(for: req)
+        return try parseUploadResponse(data: respData, response: resp)
+    }
+
+    func upload(name: String, data: Data) async throws -> String {
+        let req = makeBinaryUploadRequest(name: name)
+        do {
+            let (respData, resp) = try await uploadSession.upload(for: req, from: data)
+            return try parseUploadResponse(data: respData, response: resp)
+        } catch APIError.server(let msg) where msg.lowercased().contains("bad json") {
+            return try await uploadLegacyBase64(name: name, data: data)
+        }
+    }
+
+    func uploadFile(name: String, fileURL: URL) async throws -> String {
+        let req = makeBinaryUploadRequest(name: name)
+        do {
+            let (respData, resp) = try await uploadSession.upload(for: req, fromFile: fileURL)
+            return try parseUploadResponse(data: respData, response: resp)
+        } catch APIError.server(let msg) where msg.lowercased().contains("bad json") {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+            let sz = (attrs?[.size] as? Int) ?? 0
+            if sz > 20 * 1024 * 1024 {
+                throw APIError.server("当前服务端版本较旧，单文件限 20MB，请升级服务端")
+            }
+            let data = try Data(contentsOf: fileURL)
+            return try await uploadLegacyBase64(name: name, data: data)
+        }
     }
 
     // MARK: - 图片（统一走有界 ImageCache）

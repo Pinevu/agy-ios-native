@@ -99,6 +99,8 @@ final class AppState: ObservableObject {
     // MARK: - 输入与跨会话草稿
     @Published var draft: String = ""
     @Published var attachments: [Attachment] = []
+    @Published var isUploadingAttachments = false
+    @Published var uploadingStatusText: String? = nil
     @Published var sessionDrafts: [String: String] =
         (UserDefaults.standard.dictionary(forKey: "agy_session_drafts_v1") as? [String: String]) ?? [:] {
         didSet { UserDefaults.standard.set(sessionDrafts, forKey: "agy_session_drafts_v1") }
@@ -152,6 +154,31 @@ final class AppState: ObservableObject {
         let name: String
         let data: Data
         let isImage: Bool
+        let fileURL: URL?
+        let fileSize: Int
+
+        init(name: String, data: Data, isImage: Bool, fileURL: URL? = nil, fileSize: Int? = nil) {
+            self.name = name
+            self.data = data
+            self.isImage = isImage
+            self.fileURL = fileURL
+            self.fileSize = fileSize ?? data.count
+        }
+    }
+
+    func removeAttachment(_ att: Attachment) {
+        attachments.removeAll { $0.id == att.id }
+        if let url = att.fileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func clearAttachments() {
+        let urls = attachments.compactMap { $0.fileURL }
+        attachments = []
+        for url in urls {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     struct Instance: Identifiable, Codable, Hashable {
@@ -399,6 +426,9 @@ final class AppState: ObservableObject {
         isSearchingFullText = false
         pendingPrompts = [:]
         pendingUndoTransfer = nil
+        clearAttachments()
+        isUploadingAttachments = false
+        uploadingStatusText = nil
 
         jobs = []
         skills = []
