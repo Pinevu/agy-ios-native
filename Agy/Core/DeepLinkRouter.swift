@@ -17,6 +17,7 @@ final class DeepLinkRouter: ObservableObject {
         case env
         case memory
         case quota
+        case importFile(URL)
     }
 
     @Published var pending: Route?
@@ -40,6 +41,10 @@ final class DeepLinkRouter: ObservableObject {
     /// - antigravity://skills
     /// - antigravity://quota
     func handle(url: URL) {
+        if url.isFileURL {
+            enqueue(.importFile(url))
+            return
+        }
         guard let comp = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
         let host = (comp.host ?? "").lowercased()
         let parts = comp.path.split(separator: "/").map(String.init)

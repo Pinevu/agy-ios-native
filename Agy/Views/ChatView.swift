@@ -55,7 +55,7 @@ private enum FileImportHelper {
         return (jpg, finalName)
     }
 
-    static func importFiles(from urls: [URL]) -> (imported: [ImportedFilePayload], errors: [String]) {
+    static func importFiles(from urls: [URL], moveIfInTemporaryInbox: Bool = true) -> (imported: [ImportedFilePayload], errors: [String]) {
         var imported: [ImportedFilePayload] = []
         var errors: [String] = []
         let fm = FileManager.default
@@ -65,85 +65,79 @@ private enum FileImportHelper {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
 
-            var coordError: NSError?
-            var blockError: String?
-            var payload: ImportedFilePayload?
-
-            let coordinator = NSFileCoordinator()
-            coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { coordinatedURL in
-                do {
-                    let rv = try coordinatedURL.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
-                    if rv.isDirectory == true {
-                        blockError = "「\(fileName)」是文件夹，请先压缩为 zip 后再上传"
-                        return
-                    }
-                    if let knownSize = rv.fileSize, knownSize > maxUploadBytes {
-                        blockError = "「\(fileName)」超过 100MB 上传限制"
-                        return
-                    }
-
-                    let ext = coordinatedURL.pathExtension.lowercased()
-                    let isImg = importImageExts.contains(ext) && (rv.fileSize ?? 0) <= 25 * 1024 * 1024
-
-                    if isImg {
-                        let raw = try Data(contentsOf: coordinatedURL)
-                        if raw.isEmpty {
-                            blockError = "「\(fileName)」为空文件"
-                            return
-                        }
-                        if raw.count > maxUploadBytes {
-                            blockError = "「\(fileName)」超过 100MB 上传限制"
-                            return
-                        }
-                        let norm = normalizedImageData(raw, fileName: fileName)
-                        payload = ImportedFilePayload(
-                            name: norm.name,
-                            data: norm.data,
-                            isImage: true,
-                            fileURL: nil,
-                            fileSize: norm.data.count
-                        )
-                    } else {
-                        // 大文件与非图片文件直接拷贝到临时文件，流式上传零内存暴涨
-                        let stagedURL = fm.temporaryDirectory
-                            .appendingPathComponent("agy_up_\(UUID().uuidString)_\(fileName)")
-                        if fm.fileExists(atPath: stagedURL.path) {
-                            try? fm.removeItem(at: stagedURL)
-                        }
-                        try fm.copyItem(at: coordinatedURL, to: stagedURL)
-                        let attrs = try fm.attributesOfItem(atPath: stagedURL.path)
-                        let actualSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
-                        if actualSize <= 0 {
-                            try? fm.removeItem(at: stagedURL)
-                            blockError = "「\(fileName)」为空文件"
-                            return
-                        }
-                        if actualSize > maxUploadBytes {
-                            try? fm.removeItem(at: stagedURL)
-                            blockError = "「\(fileName)」超过 100MB 上传限制"
-                            return
-                        }
-                        payload = ImportedFilePayload(
-                            name: fileName,
-                            data: Data(),
-                            isImage: false,
-                            fileURL: stagedURL,
-                            fileSize: actualSize
-                        )
-                    }
-                } catch {
-                    blockError = "读取「\(fileName)」失败：\(error.localizedDescription)"
+            do {
+                let rv = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                if rv.isDirectory == true {
+                    errors.append("「\(fileName)」是文件夹，请先压缩为 zip 后再上传")
+                    continue
                 }
-            }
+                if let knownSize = rv.fileSize, knownSize > maxUploadBytes {
+                    errors.append("「\(fileName)」超过 100MB 上传限制")
+                    continue
+                }
 
-            if let payload {
-                imported.append(payload)
-            } else if let blockError {
-                errors.append(blockError)
-            } else if let coordError {
-                errors.append("读取「\(fileName)」失败：\(coordError.localizedDescription)")
-            } else {
-                errors.append("无法读取「\(fileName)」")
+                let ext = url.pathExtension.lowercased()
+                let isImg = importImageExts.contains(ext) && (rv.fileSize ?? 0) <= 25 * 1024 * 1024
+
+                if isImg {
+                    let raw = try Data(contentsOf: url)
+                    if raw.isEmpty {
+                        errors.append("「\(fileName)」为空文件")
+                        continue
+                    }
+                    if raw.count > maxUploadBytes {
+                        errors.append("「\(fileName)」超过 100MB 上传限制")
+                        continue
+                    }
+                    let norm = normalizedImageData(raw, fileName: fileName)
+                    imported.append(ImportedFilePayload(
+                        name: norm.name,
+                        data: norm.data,
+                        isImage: true,
+                        fileURL: nil,
+                        fileSize: norm.data.count
+                    ))
+                    if moveIfInTemporaryInbox && url.path.contains("/tmp/") {
+                        try? fm.removeItem(at: url)
+                    }
+                } else {
+                    // 非图片与大文件直接移入或拷贝到临时文件，流式上传零内存暴涨
+                    let stagedURL = fm.temporaryDirectory
+                        .appendingPathComponent("agy_up_\(UUID().uuidString)_\(fileName)")
+                    if fm.fileExists(atPath: stagedURL.path) {
+                        try? fm.removeItem(at: stagedURL)
+                    }
+                    if moveIfInTemporaryInbox && url.path.contains("/tmp/") {
+                        do {
+                            try fm.moveItem(at: url, to: stagedURL)
+                        } catch {
+                            try fm.copyItem(at: url, to: stagedURL)
+                        }
+                    } else {
+                        try fm.copyItem(at: url, to: stagedURL)
+                    }
+                    let attrs = try fm.attributesOfItem(atPath: stagedURL.path)
+                    let actualSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+                    if actualSize <= 0 {
+                        try? fm.removeItem(at: stagedURL)
+                        errors.append("「\(fileName)」为空文件")
+                        continue
+                    }
+                    if actualSize > maxUploadBytes {
+                        try? fm.removeItem(at: stagedURL)
+                        errors.append("「\(fileName)」超过 100MB 上传限制")
+                        continue
+                    }
+                    imported.append(ImportedFilePayload(
+                        name: fileName,
+                        data: Data(),
+                        isImage: false,
+                        fileURL: stagedURL,
+                        fileSize: actualSize
+                    ))
+                }
+            } catch {
+                errors.append("读取「\(fileName)」失败：\(error.localizedDescription)")
             }
         }
 
@@ -252,7 +246,6 @@ struct ChatView: View {
     @State private var showResumeAccountPicker = false
     @State private var showAccountsManager = false
     @State private var showPhotoPicker = false
-    @State private var showFileImporter = false
     @State private var showCamera = false
     @State private var isImportingFiles = false
     @State private var showTransferSheet = false
@@ -490,24 +483,21 @@ struct ChatView: View {
                 ActivityShareSheet(items: [url])
             }
         }
-        .background(
-            Color.clear
-                .fullScreenCover(isPresented: $showCamera) {
-                    CameraPicker(image: $capturedImage)
-                        .ignoresSafeArea()
-                }
-        )
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraPicker(image: $capturedImage)
+                .ignoresSafeArea()
+        }
         .onChange(of: capturedImage) { img in
             guard let img else { return }
             capturedImage = nil
             isImportingFiles = true
             let name = "photo_\(Int(Date().timeIntervalSince1970)).jpg"
             Task {
+                defer { isImportingFiles = false }
                 let norm = await Task.detached(priority: .userInitiated) {
                     let raw = img.jpegData(compressionQuality: 0.88) ?? Data()
                     return FileImportHelper.normalizedImageData(raw, fileName: name)
                 }.value
-                isImportingFiles = false
                 if !norm.data.isEmpty {
                     state.attachments.append(.init(name: norm.name, data: norm.data, isImage: true))
                 } else {
@@ -515,20 +505,18 @@ struct ChatView: View {
                 }
             }
         }
-        .background(
-            Color.clear
-                .photosPicker(isPresented: $showPhotoPicker,
-                              selection: $photoItems,
-                              maxSelectionCount: 9,
-                              matching: .images,
-                              photoLibrary: .shared())
-        )
+        .photosPicker(isPresented: $showPhotoPicker,
+                      selection: $photoItems,
+                      maxSelectionCount: 9,
+                      matching: .images,
+                      photoLibrary: .shared())
         .onChange(of: photoItems) { items in
             guard !items.isEmpty else { return }
             let picked = items
             photoItems = []
             isImportingFiles = true
             Task {
+                defer { isImportingFiles = false }
                 var added = 0
                 var failed = 0
                 let ts = Int(Date().timeIntervalSince1970)
@@ -548,7 +536,6 @@ struct ChatView: View {
                         failed += 1
                     }
                 }
-                isImportingFiles = false
                 if failed > 0 {
                     state.showToast(added > 0
                         ? "已添加 \(added) 张照片，\(failed) 张读取失败"
@@ -556,50 +543,43 @@ struct ChatView: View {
                 }
             }
         }
-        .background(
-            Color.clear
-                .fileImporter(isPresented: $showFileImporter,
-                              allowedContentTypes: [.item, .data, .content],
-                              allowsMultipleSelection: true) { result in
-                    handleFileImport(result)
-                }
-        )
     }
 
-    private func handleFileImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let error):
-            state.showToast("选择文件失败：\(error.localizedDescription)")
-        case .success(let urls):
-            guard !urls.isEmpty else { return }
-            isImportingFiles = true
-            Task {
-                let (imported, errors) = await Task.detached(priority: .userInitiated) {
-                    FileImportHelper.importFiles(from: urls)
-                }.value
-                isImportingFiles = false
-                for item in imported {
-                    state.attachments.append(
-                        AppState.Attachment(
-                            name: item.name,
-                            data: item.data,
-                            isImage: item.isImage,
-                            fileURL: item.fileURL,
-                            fileSize: item.fileSize
-                        )
+    private func presentFilePicker() {
+        NativeDocumentPicker.shared.present(allowsMultipleSelection: false) { urls in
+            importPickedURLs(urls, moveIfInTemporaryInbox: true)
+        }
+    }
+
+    private func importPickedURLs(_ urls: [URL], moveIfInTemporaryInbox: Bool) {
+        guard !urls.isEmpty else { return }
+        isImportingFiles = true
+        Task {
+            defer { isImportingFiles = false }
+            let (imported, errors) = await Task.detached(priority: .userInitiated) {
+                FileImportHelper.importFiles(from: urls, moveIfInTemporaryInbox: moveIfInTemporaryInbox)
+            }.value
+            for item in imported {
+                state.attachments.append(
+                    AppState.Attachment(
+                        name: item.name,
+                        data: item.data,
+                        isImage: item.isImage,
+                        fileURL: item.fileURL,
+                        fileSize: item.fileSize
                     )
+                )
+            }
+            if !errors.isEmpty {
+                if imported.isEmpty {
+                    state.showToast(errors[0])
+                } else {
+                    state.showToast("已添加 \(imported.count) 个文件，\(errors.count) 个失败：\(errors[0])")
                 }
-                if !errors.isEmpty {
-                    if imported.isEmpty {
-                        state.showToast(errors[0])
-                    } else {
-                        state.showToast("已添加 \(imported.count) 个文件，\(errors.count) 个失败：\(errors[0])")
-                    }
-                } else if imported.count == 1 {
-                    state.showToast("已添加 \(imported[0].name)")
-                } else if imported.count > 1 {
-                    state.showToast("已添加 \(imported.count) 个文件")
-                }
+            } else if imported.count == 1 {
+                state.showToast("已添加 \(imported[0].name)")
+            } else if imported.count > 1 {
+                state.showToast("已添加 \(imported.count) 个文件")
             }
         }
     }
@@ -666,6 +646,8 @@ struct ChatView: View {
             openChatSubpage(.memory)
         case .quota:
             openChatSubpage(.usage)
+        case .importFile(let fileURL):
+            importPickedURLs([fileURL], moveIfInTemporaryInbox: false)
         }
     }
 
@@ -1713,19 +1695,25 @@ struct ChatView: View {
                 Menu {
                     Button {
                         dismissKeyboard()
-                        showCamera = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                            showCamera = true
+                        }
                     } label: {
                         Label("拍照", systemImage: "camera")
                     }
                     Button {
                         dismissKeyboard()
-                        showPhotoPicker = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                            showPhotoPicker = true
+                        }
                     } label: {
                         Label("照片图库", systemImage: "photo.on.rectangle.angled")
                     }
                     Button {
                         dismissKeyboard()
-                        showFileImporter = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                            presentFilePicker()
+                        }
                     } label: {
                         Label("导入文件", systemImage: "doc.badge.plus")
                     }
