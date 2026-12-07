@@ -28,7 +28,7 @@ struct TerminalSheet: View {
         ("进程", "ps aux --sort=-%mem | head -n 12")
     ]
 
-    @State private var cwd: String = "/root/workspace"
+    @State private var cwd: String = ""
     @State private var command: String = ""
     @State private var entries: [TermEntry] = []
     @State private var history: [String] = []
@@ -61,12 +61,22 @@ struct TerminalSheet: View {
                     Circle()
                         .fill(isRunning ? Color.orange : Color.green)
                         .frame(width: 7, height: 7)
-                    Text("\(state.currentInstance.name):\(cwd)")
+                    Text("\(state.currentInstance.name):\(cwd.isEmpty ? "~" : cwd)")
                         .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(Color.white.opacity(0.75))
                         .lineLimit(1)
                         .truncationMode(.head)
                     Spacer()
+                    if cmdFocused {
+                        Button {
+                            cmdFocused = false
+                        } label: {
+                            Image(systemName: "keyboard.chevron.compact.down")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Color.white.opacity(0.65))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 8)
@@ -169,9 +179,20 @@ struct TerminalSheet: View {
                         stepHistory(up: true)
                     } label: {
                         Image(systemName: "chevron.up")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.7))
-                            .frame(width: 26, height: 26)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(width: 24, height: 24)
+                            .background(Color.white.opacity(0.1), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        stepHistory(up: false)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .frame(width: 24, height: 24)
                             .background(Color.white.opacity(0.1), in: Circle())
                     }
                     .buttonStyle(.plain)
@@ -195,6 +216,16 @@ struct TerminalSheet: View {
         }
         .navigationTitle("VPS 远程终端")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .task {
+            if cwd.isEmpty {
+                if let res = try? await APIClient.shared.fsList(path: nil), let p = res.path, !p.isEmpty {
+                    cwd = p
+                } else {
+                    cwd = "/root/workspace"
+                }
+            }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if !entries.isEmpty {

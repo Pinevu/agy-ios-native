@@ -444,11 +444,11 @@ struct MessageRow: View {
                         .padding(.vertical, 10)
                         .background(
                             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .fill(Color.accentColor.opacity(0.11))
+                                .fill(appearance.accent.opacity(0.11))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .stroke(Color.accentColor.opacity(0.16), lineWidth: 0.5)
+                                .stroke(appearance.accent.opacity(0.18), lineWidth: 0.5)
                         )
                 }
             }
@@ -608,21 +608,38 @@ struct ToolGroupView: View {
                     }
                     .buttonStyle(.plain)
                 } else if expanded {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) { expanded = false }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "chevron.up")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text("收起 \(stats.count) 个步骤")
-                                .font(.system(size: 12, weight: .medium))
-                            Spacer(minLength: 0)
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) { expanded = false }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("收起 \(stats.count) 个步骤")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundStyle(.secondary)
                         }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
+                        .buttonStyle(.plain)
+
+                        Spacer(minLength: 0)
+
+                        if let onInspectTool, !allToolEntries.isEmpty {
+                            Button {
+                                onInspectTool(ToolInspectPayload(entries: allToolEntries, initialIndex: 0))
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    Text("全屏浏览")
+                                }
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(AppearanceSettings.shared.accent)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
                 }
 
                 ForEach(split.visibleItems) { child in

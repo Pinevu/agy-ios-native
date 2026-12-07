@@ -200,6 +200,8 @@ private struct ChatUnitRow: View, Equatable {
     let isLive: Bool
     let canRecover: Bool
     let isSearchHighlighted: Bool
+    let fontScaleRaw: Int
+    let accentThemeRaw: String
     let speakingItemId: UUID?
     let loadingTTSItemId: UUID?
     let menu: ChatItem?
@@ -210,6 +212,8 @@ private struct ChatUnitRow: View, Equatable {
         guard a.isLive == b.isLive,
               a.canRecover == b.canRecover,
               a.isSearchHighlighted == b.isSearchHighlighted,
+              a.fontScaleRaw == b.fontScaleRaw,
+              a.accentThemeRaw == b.accentThemeRaw,
               a.menu?.id == b.menu?.id else { return false }
         switch (a.unit, b.unit) {
         case (.single(let x), .single(let y)):
@@ -230,6 +234,7 @@ private struct ChatUnitRow: View, Equatable {
     }
 
     var body: some View {
+        let accent = (AccentTheme(rawValue: accentThemeRaw) ?? .system).color
         Group {
             switch unit {
             case .single(let item):
@@ -254,13 +259,13 @@ private struct ChatUnitRow: View, Equatable {
         .background {
             if isSearchHighlighted {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.08))
+                    .fill(accent.opacity(0.08))
             }
         }
         .overlay {
             if isSearchHighlighted {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(Color.accentColor.opacity(0.55), lineWidth: 1.4)
+                    .stroke(accent.opacity(0.55), lineWidth: 1.4)
             }
         }
     }
@@ -272,6 +277,7 @@ struct ChatView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var router: DeepLinkRouter
     @ObservedObject private var speech = SpeechManager.shared
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     @State private var showDrawer = false
     @State private var drawerSubpageOpen = false
@@ -295,6 +301,7 @@ struct ChatView: View {
     @State private var showChatSearch = false
     @State private var chatSearchQuery = ""
     @State private var chatSearchIndex = 0
+    @FocusState private var chatSearchFocused: Bool
     @State private var mentionHits: [FSSearchHit] = []
     @State private var mentionDebounce: Task<Void, Never>? = nil
 
@@ -886,11 +893,18 @@ struct ChatView: View {
                 Menu {
                     Button {
                         dismissKeyboard()
+                        let opening = !showChatSearch
                         withAnimation(.easeOut(duration: 0.18)) {
-                            showChatSearch.toggle()
-                            if !showChatSearch {
+                            showChatSearch = opening
+                            if !opening {
                                 chatSearchQuery = ""
                                 chatSearchIndex = 0
+                                chatSearchFocused = false
+                            }
+                        }
+                        if opening {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                                chatSearchFocused = true
                             }
                         }
                     } label: {
@@ -1035,31 +1049,50 @@ struct ChatView: View {
             VStack(spacing: 0) {
                 if showChatSearch {
                     HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                        TextField("搜索本会话内容…", text: $chatSearchQuery)
-                            .font(.system(size: 14))
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                            .submitLabel(.search)
-                            .onSubmit {
-                                if let id = activeSearchId {
-                                    stickBottom = false
-                                    withAnimation(.easeInOut(duration: 0.22)) {
-                                        proxy.scrollTo(id, anchor: .center)
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                            TextField("搜索本会话内容…", text: $chatSearchQuery)
+                                .font(.system(size: 14))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .focused($chatSearchFocused)
+                                .submitLabel(.search)
+                                .onSubmit {
+                                    chatSearchFocused = false
+                                    if let id = activeSearchId {
+                                        stickBottom = false
+                                        withAnimation(.easeInOut(duration: 0.22)) {
+                                            proxy.scrollTo(id, anchor: .center)
+                                        }
                                     }
                                 }
+                            if !chatSearchQuery.isEmpty {
+                                Button {
+                                    chatSearchQuery = ""
+                                    chatSearchIndex = 0
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 13.5))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .buttonStyle(.plain)
                             }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                         if !kw.isEmpty {
                             Text(matchedIds.isEmpty ? "0" : "\(min(chatSearchIndex + 1, matchedIds.count))/\(matchedIds.count)")
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(matchedIds.isEmpty ? Color.secondary : appearance.accent)
                         }
 
                         Button {
                             guard !matchedIds.isEmpty else { return }
+                            chatSearchFocused = false
                             chatSearchIndex = (chatSearchIndex - 1 + matchedIds.count) % matchedIds.count
                             stickBottom = false
                             withAnimation(.easeInOut(duration: 0.2)) {
@@ -1074,6 +1107,7 @@ struct ChatView: View {
 
                         Button {
                             guard !matchedIds.isEmpty else { return }
+                            chatSearchFocused = false
                             chatSearchIndex = (chatSearchIndex + 1) % matchedIds.count
                             stickBottom = false
                             withAnimation(.easeInOut(duration: 0.2)) {
@@ -1087,6 +1121,7 @@ struct ChatView: View {
                         .disabled(matchedIds.isEmpty)
 
                         Button("完成") {
+                            chatSearchFocused = false
                             withAnimation(.easeOut(duration: 0.16)) {
                                 showChatSearch = false
                                 chatSearchQuery = ""
@@ -1095,8 +1130,8 @@ struct ChatView: View {
                         }
                         .font(.system(size: 13, weight: .medium))
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
                     .background(Color(.secondarySystemBackground))
                     .overlay(alignment: .bottom) { Divider().opacity(0.35) }
                     .onChange(of: chatSearchQuery) { _ in
@@ -1132,6 +1167,8 @@ struct ChatView: View {
                             isLive: state.isCurrentTaskRunning && lastId == unit.id,
                             canRecover: !state.isCurrentTaskRunning && lastId == unit.id,
                             isSearchHighlighted: activeSearchId == unit.id,
+                            fontScaleRaw: appearance.fontScale.rawValue,
+                            accentThemeRaw: appearance.accentTheme.rawValue,
                             speakingItemId: speech.speakingItemId,
                             loadingTTSItemId: speech.loadingTTSItemId,
                             menu: assistantMenu,
@@ -2189,12 +2226,12 @@ struct ChatView: View {
                     Group {
                         if state.isUploadingAttachments {
                             ProgressView()
-                                .tint(.white)
+                                .tint(appearance.onAccent)
                                 .scaleEffect(0.72)
                         } else {
                             Image(systemName: isQueueMode ? "arrow.up.to.line" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
                                 .font(.system(size: 15, weight: .bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(sendButtonIconColor)
                         }
                     }
                     .frame(width: 34, height: 34)
@@ -2210,7 +2247,7 @@ struct ChatView: View {
             .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .stroke(inputFocused ? Color.accentColor.opacity(0.55)
+                    .stroke(inputFocused ? appearance.accent.opacity(0.55)
                                          : Color(.separator).opacity(0.32),
                             lineWidth: inputFocused ? 1.2 : 0.7)
             )
@@ -2305,11 +2342,17 @@ struct ChatView: View {
     }
 
     private var buttonColor: Color {
-        if state.isUploadingAttachments { return Color.accentColor.opacity(0.75) }
-        if isQueueMode { return Color.accentColor }
+        if state.isUploadingAttachments { return appearance.accent.opacity(0.78) }
+        if isQueueMode { return appearance.accent }
         if state.isCurrentTaskRunning { return .red }
         let empty = input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && state.attachments.isEmpty
-        return empty ? Color(.systemGray3) : Color.accentColor
+        return empty ? Color(.systemGray3) : appearance.accent
+    }
+
+    private var sendButtonIconColor: Color {
+        if state.isCurrentTaskRunning && !isQueueMode { return .white }
+        let empty = input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && state.attachments.isEmpty
+        return empty ? .white : appearance.onAccent
     }
 
     // MARK: - 运行中弹层 & 模型弹层

@@ -17,6 +17,7 @@ struct ChatShareCardSheet: View {
 
     @State private var selectedIds: Set<UUID> = []
     @State private var includeBranding = true
+    @State private var darkPoster = false
     @State private var shareImageURL: URL? = nil
     @State private var isRendering = false
     @State private var turns: [ShareTurn] = []
@@ -51,7 +52,16 @@ struct ChatShareCardSheet: View {
 
                         Spacer()
 
-                        Toggle("显示品牌底栏", isOn: $includeBranding)
+                        Button {
+                            darkPoster.toggle()
+                        } label: {
+                            Label(darkPoster ? "深色卡片" : "浅色卡片", systemImage: darkPoster ? "moon.fill" : "sun.max.fill")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Toggle("底栏", isOn: $includeBranding)
                             .labelsHidden()
                         Text("底栏")
                             .font(.system(size: 12))
@@ -208,7 +218,8 @@ struct ChatShareCardSheet: View {
             title: state.currentSession.map { state.title(of: $0) } ?? "Antigravity 对话",
             modelName: state.currentModelName,
             turns: selectedTurns,
-            includeBranding: includeBranding
+            includeBranding: includeBranding,
+            darkTheme: darkPoster
         )
         let renderer = ImageRenderer(content: cardView)
         renderer.scale = 2.0
@@ -246,16 +257,23 @@ struct ChatShareCardSheet: View {
     }
 }
 
-/// 离屏渲染的精美长图海报布局（纯 SwiftUI，无需 UIKit 异步布局）
+/// 离屏渲染的精美长图海报布局（支持 Markdown 排版 + 浅色/深色双风格，纯 SwiftUI 零异步布局空白）
 private struct SharePosterView: View {
     let title: String
     let modelName: String
     let turns: [ChatShareCardSheet.ShareTurn]
     let includeBranding: Bool
+    let darkTheme: Bool
+
+    private var bgColor: Color { darkTheme ? Color(red: 0.09, green: 0.10, blue: 0.12) : Color.white }
+    private var primaryInk: Color { darkTheme ? Color(red: 0.93, green: 0.94, blue: 0.96) : Color(red: 0.12, green: 0.13, blue: 0.16) }
+    private var secondaryInk: Color { darkTheme ? Color(red: 0.62, green: 0.65, blue: 0.72) : Color(red: 0.45, green: 0.47, blue: 0.52) }
+    private var codeBg: Color { darkTheme ? Color.white.opacity(0.08) : Color(red: 0.95, green: 0.96, blue: 0.98) }
+    private var bubbleBg: Color { darkTheme ? Color.blue.opacity(0.24) : Color.blue.opacity(0.11) }
+    private var bubbleInk: Color { darkTheme ? Color.white : Color(red: 0.08, green: 0.12, blue: 0.22) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            // 顶部卡片标题头
             HStack(spacing: 10) {
                 Image("AppLogo")
                     .resizable()
@@ -265,16 +283,16 @@ private struct SharePosterView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(Color(red: 0.10, green: 0.11, blue: 0.14))
+                        .foregroundStyle(primaryInk)
                         .lineLimit(2)
                     Text(modelName)
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color(red: 0.45, green: 0.47, blue: 0.52))
+                        .foregroundStyle(secondaryInk)
                 }
                 Spacer()
             }
 
-            Divider().opacity(0.35)
+            Divider().opacity(darkTheme ? 0.25 : 0.35)
 
             ForEach(turns) { turn in
                 VStack(alignment: .leading, spacing: 12) {
@@ -284,12 +302,12 @@ private struct SharePosterView: View {
                             Text(turn.userText)
                                 .font(.system(size: 14.5, weight: .medium))
                                 .lineSpacing(3)
-                                .foregroundStyle(Color(red: 0.08, green: 0.12, blue: 0.22))
+                                .foregroundStyle(bubbleInk)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .background(
                                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .fill(Color.blue.opacity(0.11))
+                                        .fill(bubbleBg)
                                 )
                         }
                     }
@@ -298,33 +316,116 @@ private struct SharePosterView: View {
                         let clipped = turn.assistantText.count > 4000
                             ? String(turn.assistantText.prefix(4000)) + "\n\n……（内容较长已节选）"
                             : turn.assistantText
-                        Text(clipped)
-                            .font(.system(size: 14.5))
-                            .lineSpacing(5)
-                            .foregroundStyle(Color(red: 0.14, green: 0.15, blue: 0.18))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        posterMarkdown(clipped)
                     }
                 }
                 if turn.id != turns.last?.id {
-                    Divider().opacity(0.25)
+                    Divider().opacity(darkTheme ? 0.18 : 0.25)
                 }
             }
 
             if includeBranding {
-                Divider().opacity(0.35)
+                Divider().opacity(darkTheme ? 0.25 : 0.35)
                 HStack {
                     Text("Generated with Antigravity")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color(red: 0.46, green: 0.48, blue: 0.54))
+                        .foregroundStyle(secondaryInk)
                     Spacer()
                     Text(Date().formatted(date: .abbreviated, time: .shortened))
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(Color(red: 0.54, green: 0.56, blue: 0.62))
+                        .foregroundStyle(secondaryInk.opacity(0.85))
                 }
             }
         }
         .padding(22)
         .frame(width: 410)
-        .background(Color.white)
+        .background(bgColor)
+    }
+
+    @ViewBuilder
+    private func posterMarkdown(_ raw: String) -> some View {
+        let blocks = MarkdownParser.parse(raw)
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .heading(let lvl, let t):
+                    posterInline(t, size: lvl <= 2 ? 16.5 : 15, weight: .bold)
+                        .padding(.top, 4)
+                case .paragraph(let t):
+                    posterInline(t, size: 14.5, weight: .regular)
+                case .bullets(let arr):
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(arr.enumerated()), id: \.offset) { _, item in
+                            HStack(alignment: .top, spacing: 7) {
+                                Text("•")
+                                    .font(.system(size: 14.5, weight: .bold))
+                                    .foregroundStyle(secondaryInk)
+                                posterInline(item, size: 14, weight: .regular)
+                            }
+                        }
+                    }
+                case .numbered(let start, let arr):
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(arr.enumerated()), id: \.offset) { idx, item in
+                            HStack(alignment: .top, spacing: 7) {
+                                Text("\(start + idx).")
+                                    .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(secondaryInk)
+                                posterInline(item, size: 14, weight: .regular)
+                            }
+                        }
+                    }
+                case .quote(let t):
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1.5).fill(Color.blue.opacity(0.6)).frame(width: 3)
+                        posterInline(t, size: 13.5, weight: .regular, color: secondaryInk)
+                    }
+                case .code(let lang, let code):
+                    VStack(alignment: .leading, spacing: 4) {
+                        if !lang.isEmpty {
+                            Text(lang.uppercased())
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(secondaryInk)
+                        }
+                        Text(String(code.prefix(1200)))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(primaryInk)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(10)
+                    .background(codeBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                case .math(let tex):
+                    Text(LatexToUnicode.convert(tex))
+                        .font(.system(size: 15, design: .serif))
+                        .foregroundStyle(primaryInk)
+                case .table(let headers, let rows):
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(headers.joined(separator: " | "))
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(primaryInk)
+                        ForEach(Array(rows.prefix(8).enumerated()), id: \.offset) { _, r in
+                            Text(r.joined(separator: " | "))
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(secondaryInk)
+                        }
+                    }
+                    .padding(8)
+                    .background(codeBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                case .rule:
+                    Divider().opacity(0.3)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func posterInline(_ text: String, size: CGFloat, weight: Font.Weight, color: Color? = nil) -> some View {
+        let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        let attr = (try? AttributedString(markdown: text, options: opts)) ?? AttributedString(text)
+        return Text(attr)
+            .font(.system(size: size, weight: weight))
+            .lineSpacing(4)
+            .foregroundStyle(color ?? primaryInk)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

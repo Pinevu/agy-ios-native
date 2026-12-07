@@ -26,7 +26,10 @@ struct FileBrowserSheet: View {
 
     @State private var showNewFolderAlert = false
     @State private var newFolderName = ""
+    @State private var showNewFileAlert = false
+    @State private var newFileName = ""
     @State private var deletingEntry: FSEntryItem? = nil
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     private var filteredEntries: [FSEntryItem] {
         let kw = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -131,6 +134,32 @@ struct FileBrowserSheet: View {
                 }
             }
         }
+        .alert("新建文件", isPresented: $showNewFileAlert) {
+            TextField("文件名，如 notes.md / demo.html", text: $newFileName)
+            Button("取消", role: .cancel) { newFileName = "" }
+            Button("创建") {
+                let name = newFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+                newFileName = ""
+                guard !name.isEmpty, !currentPath.isEmpty else { return }
+                let target = (currentPath as NSString).appendingPathComponent(name)
+                Task {
+                    do {
+                        let r = try await APIClient.shared.fsWrite(path: target, content: "")
+                        if r.ok == true {
+                            state.showToast("已创建 \(name)")
+                            await loadDir(currentPath)
+                            if let created = entries.first(where: { $0.path == (r.path ?? target) || $0.name == name }) {
+                                editingFile = created
+                            }
+                        } else {
+                            state.showToast(r.error ?? "创建失败")
+                        }
+                    } catch {
+                        state.showToast("创建失败：\(error.localizedDescription)")
+                    }
+                }
+            }
+        }
         .alert("确认删除", isPresented: Binding(
             get: { deletingEntry != nil },
             set: { if !$0 { deletingEntry = nil } }
@@ -171,11 +200,11 @@ struct FileBrowserSheet: View {
                                     Text(root.name)
                                         .font(.system(size: 12.5, weight: .medium))
                                 }
-                                .foregroundStyle(active ? Color.white : Color.primary)
+                                .foregroundStyle(active ? appearance.onAccent : Color.primary)
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 6)
                                 .background(
-                                    active ? Color.accentColor : Color(.secondarySystemBackground),
+                                    active ? appearance.accent : Color(.secondarySystemBackground),
                                     in: Capsule()
                                 )
                             }
@@ -310,10 +339,19 @@ struct FileBrowserSheet: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button {
-                    showNewFolderAlert = true
+                Menu {
+                    Button {
+                        showNewFileAlert = true
+                    } label: {
+                        Label("新建文件", systemImage: "doc.badge.plus")
+                    }
+                    Button {
+                        showNewFolderAlert = true
+                    } label: {
+                        Label("新建文件夹", systemImage: "folder.badge.plus")
+                    }
                 } label: {
-                    Image(systemName: "folder.badge.plus")
+                    Image(systemName: "plus")
                 }
                 Button {
                     Task { await loadDir(currentPath.isEmpty ? nil : currentPath) }
@@ -354,6 +392,20 @@ struct FileBrowserSheet: View {
 
             Spacer(minLength: 4)
 
+            if entry.isHtml {
+                Button {
+                    openHTMLPreview(entry)
+                } label: {
+                    Text("预览")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.indigo)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.indigo.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.borderless)
+            }
+
             if let onMentionPath, !entry.isDir {
                 Button {
                     onMentionPath(entry.path)
@@ -361,10 +413,10 @@ struct FileBrowserSheet: View {
                 } label: {
                     Text("@引用")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(appearance.accent)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .background(appearance.accent.opacity(0.12), in: Capsule())
                 }
                 .buttonStyle(.borderless)
             }

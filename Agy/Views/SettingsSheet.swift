@@ -360,6 +360,21 @@ struct SettingsSheet: View {
                     .buttonStyle(.borderless)
 
                     Button {
+                        importConfigBackup()
+                    } label: {
+                        HStack {
+                            Text("导入恢复配置备份")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("从文件选择")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+
+                    Button {
                         ImageCache.shared.clearAll()
                         cacheSizeText = "0 KB"
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -545,6 +560,60 @@ struct SettingsSheet: View {
             backupExportURL = dst
         } catch {
             state.showToast("导出失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func importConfigBackup() {
+        NativeDocumentPicker.shared.present(allowsMultipleSelection: false) { urls in
+            guard let url = urls.first else { return }
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    state.showToast("备份文件格式无效")
+                    return
+                }
+                var restoredCount = 0
+                if let mode = obj["appearance_mode"] as? String {
+                    state.appearanceMode = mode
+                    restoredCount += 1
+                }
+                if let fs = obj["font_scale"] as? Int, let lv = FontScaleLevel(rawValue: fs) {
+                    appearance.fontScale = lv
+                    restoredCount += 1
+                }
+                if let at = obj["accent_theme"] as? String, let th = AccentTheme(rawValue: at) {
+                    appearance.accentTheme = th
+                    restoredCount += 1
+                }
+                if let la = obj["live_activity_enabled"] as? Bool {
+                    state.liveActivityEnabled = la
+                }
+                if let lp = obj["live_activity_privacy"] as? Bool {
+                    state.liveActivityPrivacyMode = lp
+                }
+                if let rawInsts = obj["instances"] as? [[String: Any]] {
+                    var added = 0
+                    for item in rawInsts {
+                        guard let name = item["name"] as? String,
+                              let u = item["url"] as? String,
+                              !u.isEmpty else { continue }
+                        if !state.instances.contains(where: { $0.url == u }) {
+                            let id = (item["id"] as? String) ?? UUID().uuidString
+                            state.instances.append(AppState.Instance(id: id, name: name, url: u))
+                            added += 1
+                        }
+                    }
+                    restoredCount += added
+                }
+                if url.path.contains("/tmp/") {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                state.showToast("已恢复配置备份（含 \(restoredCount) 项设置/实例）")
+            } catch {
+                state.showToast("导入备份失败：\(error.localizedDescription)")
+            }
         }
     }
 

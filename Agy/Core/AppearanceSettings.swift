@@ -71,6 +71,22 @@ enum AccentTheme: String, CaseIterable, Identifiable {
         case .graphite: return Color(.label)
         }
     }
+
+    /// 强调色背景上的前景色（确保极简灰主题在浅色/深色模式下均具备高对比度）
+    var onColor: Color {
+        self == .graphite ? Color(.systemBackground) : .white
+    }
+
+    var uiColor: UIColor {
+        switch self {
+        case .system:   return .systemBlue
+        case .indigo:   return .systemIndigo
+        case .emerald:  return UIColor(red: 0.08, green: 0.65, blue: 0.45, alpha: 1)
+        case .amber:    return .systemOrange
+        case .rose:     return UIColor(red: 0.90, green: 0.25, blue: 0.44, alpha: 1)
+        case .graphite: return .label
+        }
+    }
 }
 
 @MainActor
@@ -92,6 +108,9 @@ final class AppearanceSettings: ObservableObject {
         self.accentTheme = AccentTheme(rawValue: savedTheme) ?? .system
     }
 
+    var accent: Color { accentTheme.color }
+    var onAccent: Color { accentTheme.onColor }
+    var accentUIColor: UIColor { accentTheme.uiColor }
     var scale: CGFloat { fontScale.multiplier }
     var bodySize: CGFloat { (16.5 * scale).rounded(.toNearestOrAwayFromZero) }
     var inlineCodeSize: CGFloat { (14.5 * scale).rounded(.toNearestOrAwayFromZero) }

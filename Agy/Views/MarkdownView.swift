@@ -26,8 +26,7 @@ struct MarkdownView: View {
     private func blockView(_ block: MDBlock) -> some View {
         switch block {
         case .heading(let level, let t):
-            ParagraphView(text: t, isLive: isLive)
-                .font(.system(size: headingSize(level), weight: level <= 2 ? .bold : .semibold))
+            ParagraphView(text: t, isLive: isLive, baseFontSize: headingSize(level), baseBold: level <= 2)
                 .padding(.top, level <= 2 ? 14 : 10)
 
         case .paragraph(let t):
@@ -55,7 +54,7 @@ struct MarkdownView: View {
                 ForEach(Array(arr.enumerated()), id: \.offset) { idx, item in
                     HStack(alignment: .firstTextBaseline, spacing: 9) {
                         Text("\(start + idx).")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.system(size: appearance.bodySize, weight: .medium))
                             .foregroundStyle(.secondary)
                             .frame(minWidth: 20, alignment: .leading)
                         ParagraphView(text: item, isLive: isLive)
@@ -69,7 +68,7 @@ struct MarkdownView: View {
             } else {
                 HStack(alignment: .top, spacing: 10) {
                     RoundedRectangle(cornerRadius: 1.5)
-                        .fill(Color.accentColor.opacity(0.55))
+                        .fill(appearance.accent.opacity(0.6))
                         .frame(width: 3)
                     ParagraphView(text: t, isLive: isLive)
                         .foregroundStyle(.secondary)
@@ -84,12 +83,12 @@ struct MarkdownView: View {
         case .math(let tex):
             if LatexToUnicode.canSimplify(tex) {
                 Text(LatexToUnicode.convert(tex))
-                    .font(.system(size: 18, design: .serif))
+                    .font(.system(size: appearance.mathSize, design: .serif))
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 6)
             } else {
-                MathView(latex: tex, display: true, fontSize: 18)
+                MathView(latex: tex, display: true, fontSize: appearance.mathSize)
                     .frame(maxWidth: .infinity)
             }
 
@@ -184,7 +183,11 @@ struct CalloutView: View {
 struct ParagraphView: View {
     let text: String
     var isLive: Bool = false
+    var baseFontSize: CGFloat? = nil
+    var baseBold: Bool = false
     @ObservedObject private var appearance = AppearanceSettings.shared
+
+    private var effectiveBodySize: CGFloat { baseFontSize ?? appearance.bodySize }
 
     private var segs: [InlineSeg] { InlineParser.parse(text) }
 
@@ -199,17 +202,18 @@ struct ParagraphView: View {
 
     private var attributed: AttributedString {
         var out = AttributedString()
-        let bodyPt = appearance.bodySize
+        let bodyPt = effectiveBodySize
         let codePt = appearance.inlineCodeSize
+        let accent = appearance.accent
         for seg in segs {
             guard case .text(let t, let bold, let code) = seg else { continue }
             var a = AttributedString(t)
             if code {
                 a.font = .system(size: codePt, design: .monospaced)
-                a.foregroundColor = .accentColor
+                a.foregroundColor = accent
                 a.backgroundColor = Color(.secondarySystemBackground)
             } else {
-                a.font = .system(size: bodyPt, weight: bold ? .semibold : .regular)
+                a.font = .system(size: bodyPt, weight: (bold || baseBold) ? .semibold : .regular)
             }
             out.append(a)
         }
@@ -226,18 +230,19 @@ struct ParagraphView: View {
     /// 把公式转成 Unicode 后拼进 AttributedString，用系统字体排
     private var attributedWithMath: AttributedString {
         var out = AttributedString()
-        let bodyPt = appearance.bodySize
+        let bodyPt = effectiveBodySize
         let codePt = appearance.inlineCodeSize
         let mathPt = appearance.mathSize
+        let accent = appearance.accent
         for seg in segs {
             switch seg {
             case .text(let t, let bold, let code):
                 var a = AttributedString(t)
                 if code {
                     a.font = .system(size: codePt, design: .monospaced)
-                    a.foregroundColor = .accentColor
+                    a.foregroundColor = accent
                 } else {
-                    a.font = .system(size: bodyPt, weight: bold ? .semibold : .regular)
+                    a.font = .system(size: bodyPt, weight: (bold || baseBold) ? .semibold : .regular)
                 }
                 out.append(a)
             case .math(let tex):
@@ -256,13 +261,12 @@ struct ParagraphView: View {
     var body: some View {
         if hasMath {
             if isLive {
-                // 流式中：原生 Text，高度同步，贴底不飘
                 Text(attributedWithMath)
                     .lineSpacing(6)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                SelectableText(attributed: nsAttributed(attributedWithMath, lineGap: 6))
+                SelectableText(attributed: nsAttributed(attributedWithMath, lineGap: 6), fallbackFontSize: effectiveBodySize)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         } else if needsFlow {
@@ -275,19 +279,15 @@ struct ParagraphView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            // 输出完成后走 UIKit：选择和复制跟手，不跟外层滚动抢手势
-            SelectableText(attributed: nsAttributed(attributed, lineGap: 6))
+            SelectableText(attributed: nsAttributed(attributed, lineGap: 6), fallbackFontSize: effectiveBodySize)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    /// AttributedString → NSAttributedString，给 UIKit 文本视图用。
-    /// lineGap 是行间额外空隙，正文用它拉开呼吸感。
     private func nsAttributed(_ a: AttributedString, lineGap: CGFloat = 0) -> NSAttributedString {
-        // 兜底必须带上字号，否则 UITextView 会用默认 17pt，看起来比气泡小一号
         let fallback = NSAttributedString(
             string: String(a.characters),
-            attributes: [.font: UIFont.systemFont(ofSize: 16.5)]
+            attributes: [.font: UIFont.systemFont(ofSize: effectiveBodySize)]
         )
         let ns = (try? NSAttributedString(a, including: \.uiKit)) ?? fallback
         guard lineGap > 0 else { return ns }
@@ -306,8 +306,8 @@ struct ParagraphView: View {
         case .text(let t, let bold, let code):
             if code {
                 Text(t)
-                    .font(.system(size: 13.5, design: .monospaced))
-                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: appearance.inlineCodeSize, design: .monospaced))
+                    .foregroundStyle(appearance.accent)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
                     .background(Color(.secondarySystemBackground))
@@ -363,10 +363,10 @@ struct CodeBlockView: View {
                             Text("预览")
                         }
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(appearance.accent)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .background(appearance.accent.opacity(0.12), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
