@@ -110,6 +110,7 @@ struct DrawerView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appLock: AppLockManager
     @ObservedObject private var speech = SpeechManager.shared
+    @ObservedObject private var appearance = AppearanceSettings.shared
     @Binding var isPresented: Bool
     @Binding var subpageOpen: Bool
 
@@ -189,9 +190,9 @@ struct DrawerView: View {
                                     HStack(spacing: 11) {
                                         Image(systemName: "square.and.pencil")
                                             .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(appearance.onAccent)
                                             .frame(width: 28, height: 28)
-                                            .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .background(appearance.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                         Text("发起新对话")
                                             .font(.system(size: 15.5, weight: .semibold))
                                             .foregroundStyle(.primary)
@@ -432,7 +433,7 @@ struct DrawerView: View {
             } label: {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(showSearch ? Color.accentColor : .primary)
+                    .foregroundStyle(showSearch ? appearance.accent : .primary)
                     .frame(width: 30, height: 30)
             }
             .buttonStyle(.plain)
@@ -548,10 +549,10 @@ struct DrawerView: View {
                 Text(title)
                     .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
             }
-            .foregroundStyle(selected ? .white : .primary)
+            .foregroundStyle(selected ? appearance.onAccent : .primary)
             .padding(.horizontal, 11)
             .padding(.vertical, 5)
-            .background(selected ? Color.accentColor : Color(.secondarySystemBackground), in: Capsule())
+            .background(selected ? appearance.accent : Color(.secondarySystemBackground), in: Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -589,7 +590,7 @@ struct DrawerView: View {
                             if let c = res.matchCount {
                                 Text("\(c) 处命中")
                                     .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(appearance.accent)
                             }
                         }
                         if let sn = res.snippet, !sn.isEmpty {
@@ -694,7 +695,7 @@ struct DrawerView: View {
             } label: {
                 Text(batchMode ? "完成" : "多选")
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(batchMode ? Color.accentColor : .secondary)
+                    .foregroundStyle(batchMode ? appearance.accent : .secondary)
             }
             .buttonStyle(.plain)
         }
@@ -722,7 +723,7 @@ struct DrawerView: View {
                 if batchMode {
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 18))
-                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                        .foregroundStyle(isSelected ? appearance.accent : .secondary)
                 }
 
                 if let g = grp {
@@ -734,7 +735,7 @@ struct DrawerView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(state.title(of: s))
                         .font(.system(size: 15.5, weight: isCurrent ? .semibold : .regular))
-                        .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                        .foregroundStyle(isCurrent ? appearance.accent : Color.primary)
                         .lineLimit(1)
                 }
 
@@ -743,7 +744,7 @@ struct DrawerView: View {
                 if runningNow {
                     Circle().fill(Color.orange).frame(width: 6.5, height: 6.5)
                 } else if unread {
-                    Circle().fill(Color.accentColor).frame(width: 6.5, height: 6.5)
+                    Circle().fill(appearance.accent).frame(width: 6.5, height: 6.5)
                 }
 
                 if state.isPinned(s) {
@@ -762,7 +763,7 @@ struct DrawerView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(isCurrent ? Color.accentColor.opacity(0.10) : Color.clear)
+                    .fill(isCurrent ? appearance.accent.opacity(0.10) : Color.clear)
             )
             .padding(.horizontal, 10)
             .contentShape(Rectangle())
@@ -981,6 +982,7 @@ private extension Color {
 struct QuotaSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
     var embedded: Bool = false
     var onClose: (() -> Void)? = nil
     @State private var quota: QuotaResponse?
@@ -1015,7 +1017,7 @@ struct QuotaSheet: View {
                         HStack(spacing: 6) {
                             if let plan = q.plan, !plan.isEmpty, plan != "-" {
                                 Image(systemName: "star.circle.fill")
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(appearance.accent)
                                 Text(plan)
                                     .font(.system(size: 14.5, weight: .semibold))
                             }
@@ -1050,10 +1052,10 @@ struct QuotaSheet: View {
                                     } label: {
                                         Text("切换账号")
                                             .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(Color.accentColor)
+                                            .foregroundStyle(appearance.accent)
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 3)
-                                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                            .background(appearance.accent.opacity(0.12), in: Capsule())
                                     }
                                     .buttonStyle(.plain)
                                 }

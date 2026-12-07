@@ -2,6 +2,7 @@ import SwiftUI
 
 struct LoginView: View {
     @EnvironmentObject var state: AppState
+    @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var password = ""
     @State private var showPassword = false
     @FocusState private var focused: Bool
@@ -20,7 +21,7 @@ struct LoginView: View {
                         Circle()
                             .fill(
                                 RadialGradient(
-                                    colors: [Color.accentColor.opacity(0.18), Color.accentColor.opacity(0.0)],
+                                    colors: [appearance.accent.opacity(0.18), appearance.accent.opacity(0.0)],
                                     center: .center,
                                     startRadius: 12,
                                     endRadius: 62
@@ -86,7 +87,7 @@ struct LoginView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .stroke(focused ? Color.accentColor.opacity(0.75) : Color(.separator).opacity(0.35), lineWidth: focused ? 1.2 : 0.6)
+                                .stroke(focused ? appearance.accent.opacity(0.75) : Color(.separator).opacity(0.35), lineWidth: focused ? 1.2 : 0.6)
                         )
 
                         if let err = state.loginError {
@@ -103,7 +104,7 @@ struct LoginView: View {
                         Button(action: submit) {
                             ZStack {
                                 if state.isLoggingIn {
-                                    ProgressView().tint(.white)
+                                    ProgressView().tint(appearance.onAccent)
                                 } else {
                                     Text("登 录")
                                         .font(.system(size: 16, weight: .semibold))
@@ -113,10 +114,10 @@ struct LoginView: View {
                             .frame(height: 48)
                             .background(
                                 (state.isLoggingIn || password.isEmpty)
-                                    ? Color.accentColor.opacity(0.45)
-                                    : Color.accentColor
+                                    ? appearance.accent.opacity(0.45)
+                                    : appearance.accent
                             )
-                            .foregroundStyle(.white)
+                            .foregroundStyle(appearance.onAccent)
                             .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                         }
                         .buttonStyle(PressableButtonStyle())
@@ -147,7 +148,7 @@ struct LoginView: View {
                                 .foregroundStyle(.tertiary)
                             Text("切换服务器")
                                 .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(appearance.accent)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)

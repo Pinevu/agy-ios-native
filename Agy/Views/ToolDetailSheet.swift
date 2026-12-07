@@ -21,6 +21,7 @@ struct ToolInspectPayload: Identifiable {
 struct ToolDetailSheet: View {
     let payload: ToolInspectPayload
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     @State private var index: Int
     @State private var copiedKind: String? = nil
@@ -46,10 +47,10 @@ struct ToolDetailSheet: View {
                             HStack(spacing: 12) {
                                 Image(systemName: ToolDescribe.icon(entry.name))
                                     .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(entry.running ? Color.accentColor : Color.primary)
+                                    .foregroundStyle(entry.running ? appearance.accent : Color.primary)
                                     .frame(width: 40, height: 40)
                                     .background(
-                                        (entry.running ? Color.accentColor : Color.primary).opacity(0.10),
+                                        (entry.running ? appearance.accent : Color.primary).opacity(0.10),
                                         in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                                     )
 
@@ -68,11 +69,11 @@ struct ToolDetailSheet: View {
                                         ProgressView().scaleEffect(0.7)
                                         Text("执行中")
                                             .font(.system(size: 12, weight: .medium))
-                                            .foregroundStyle(Color.accentColor)
+                                            .foregroundStyle(appearance.accent)
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 5)
-                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                    .background(appearance.accent.opacity(0.12), in: Capsule())
                                 } else if let sec = entry.seconds, sec > 0 {
                                     Text(String(format: "%.2fs", sec))
                                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
@@ -182,7 +183,7 @@ struct ToolDetailSheet: View {
                         Text(copiedKind == copyKey ? "已复制" : "复制")
                     }
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(copiedKind == copyKey ? Color.green : Color.accentColor)
+                    .foregroundStyle(copiedKind == copyKey ? Color.green : appearance.accent)
                 }
                 .buttonStyle(.plain)
             }
@@ -221,26 +222,39 @@ struct ToolDetailSheet: View {
     }
 }
 
-/// 对标 OpenMinis TokenUsageSheet：当前会话统计仪表盘（轮次、工具分解、耗时与 Token 记录）
+/// 对标 OpenMinis TokenUsageSheet：当前会话统计仪表盘（轮次、工具分解、耗时与真实累计/逐轮 Token 消耗）
 struct SessionUsageSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
-    private var stats: (
-        userTurns: Int,
-        assistantReplies: Int,
-        toolCalls: Int,
-        totalToolSecs: Double,
-        toolBreakdown: [(name: String, count: Int, secs: Double)],
-        usageLines: [String],
-        totalChars: Int
-    ) {
+    private struct SessionStats {
+        let userTurns: Int
+        let assistantReplies: Int
+        let toolCalls: Int
+        let totalToolSecs: Double
+        let toolBreakdown: [(name: String, count: Int, secs: Double)]
+        let usages: [Usage]
+        let inputTokens: Int
+        let outputTokens: Int
+        let thinkingTokens: Int
+        let cacheReadTokens: Int
+        let totalTokens: Int
+        let totalChars: Int
+    }
+
+    private var stats: SessionStats {
         var users = 0
         var assistants = 0
         var tools = 0
         var secs = 0.0
         var byTool: [String: (count: Int, secs: Double)] = [:]
-        var usageLines: [String] = []
+        var usages: [Usage] = []
+        var inTok = 0
+        var outTok = 0
+        var thinkTok = 0
+        var cacheTok = 0
+        var totTok = 0
         var chars = 0
 
         for it in state.items {
@@ -257,17 +271,33 @@ struct SessionUsageSheet: View {
                 secs += d
                 let cur = byTool[name] ?? (0, 0)
                 byTool[name] = (cur.count + 1, cur.secs + d)
-            case .usage(let text):
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    usageLines.append(text)
-                }
+            case .usage(let u):
+                usages.append(u)
+                inTok += u.inputTokens ?? 0
+                outTok += u.outputTokens ?? 0
+                thinkTok += u.thinkingTokens ?? 0
+                cacheTok += u.cacheReadTokens ?? 0
+                totTok += u.effectiveTotal
             default:
                 break
             }
         }
         let sorted = byTool.map { (name: $0.key, count: $0.value.count, secs: $0.value.secs) }
             .sorted { $0.count > $1.count }
-        return (users, assistants, tools, secs, sorted, usageLines, chars)
+        return SessionStats(
+            userTurns: users,
+            assistantReplies: assistants,
+            toolCalls: tools,
+            totalToolSecs: secs,
+            toolBreakdown: sorted,
+            usages: usages,
+            inputTokens: inTok,
+            outputTokens: outTok,
+            thinkingTokens: thinkTok,
+            cacheReadTokens: cacheTok,
+            totalTokens: totTok,
+            totalChars: chars
+        )
     }
 
     var body: some View {
@@ -279,10 +309,29 @@ struct SessionUsageSheet: View {
                         metricCard(title: "对话轮次", value: "\(s.userTurns)", icon: "bubble.left.and.bubble.right.fill", color: .blue)
                         metricCard(title: "工具调用", value: "\(s.toolCalls)", icon: "wrench.and.screwdriver.fill", color: .indigo)
                         metricCard(title: "工具总耗时", value: String(format: "%.1fs", s.totalToolSecs), icon: "timer", color: .orange)
-                        metricCard(title: "估算字数", value: formatCount(s.totalChars), icon: "textformat.123", color: .teal)
+                        metricCard(
+                            title: s.usages.isEmpty ? "估算字数" : "累计 Token",
+                            value: formatCount(s.usages.isEmpty ? s.totalChars : s.totalTokens),
+                            icon: s.usages.isEmpty ? "textformat.123" : "bolt.fill",
+                            color: .teal
+                        )
                     }
                     .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
                     .listRowBackground(Color.clear)
+                }
+
+                if !s.usages.isEmpty {
+                    Section("累计 Token 构成") {
+                        tokenRow(title: "输入 Tokens", icon: "arrow.up.circle.fill", color: .blue, value: s.inputTokens)
+                        tokenRow(title: "输出 Tokens", icon: "arrow.down.circle.fill", color: .green, value: s.outputTokens)
+                        if s.thinkingTokens > 0 {
+                            tokenRow(title: "思考 Tokens", icon: "brain.head.profile", color: .purple, value: s.thinkingTokens)
+                        }
+                        if s.cacheReadTokens > 0 {
+                            tokenRow(title: "缓存命中 Tokens", icon: "memorychip", color: .teal, value: s.cacheReadTokens)
+                        }
+                        tokenRow(title: "账单总计", icon: "sum", color: appearance.accent, value: s.totalTokens, bold: true)
+                    }
                 }
 
                 Section("当前上下文") {
@@ -294,6 +343,7 @@ struct SessionUsageSheet: View {
                     if let acc = state.activeAccount {
                         LabeledContent("当前账号", value: acc.displayLabel)
                     }
+                    LabeledContent("估算字符数", value: formatCount(s.totalChars))
                 }
 
                 if !s.toolBreakdown.isEmpty {
@@ -302,7 +352,7 @@ struct SessionUsageSheet: View {
                             HStack(spacing: 10) {
                                 Image(systemName: ToolDescribe.icon(row.name))
                                     .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(appearance.accent)
                                     .frame(width: 24)
                                 Text(ToolDescribe.title(row.name))
                                     .font(.system(size: 14))
@@ -323,15 +373,15 @@ struct SessionUsageSheet: View {
                     }
                 }
 
-                if !s.usageLines.isEmpty {
-                    Section("Token / 消耗明细") {
-                        ForEach(Array(s.usageLines.enumerated()), id: \.offset) { idx, line in
+                if !s.usages.isEmpty {
+                    Section("逐次响应 Token 明细（共 \(s.usages.count) 次）") {
+                        ForEach(Array(s.usages.enumerated()), id: \.offset) { idx, u in
                             HStack(alignment: .top, spacing: 8) {
                                 Text("#\(idx + 1)")
                                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(.secondary)
-                                Text(line)
-                                    .font(.system(size: 12.5, design: .monospaced))
+                                Text(u.summary)
+                                    .font(.system(size: 12, design: .monospaced))
                                     .foregroundStyle(.primary)
                                     .textSelection(.enabled)
                             }
@@ -347,6 +397,21 @@ struct SessionUsageSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
+        }
+    }
+
+    private func tokenRow(title: String, icon: String, color: Color, value: Int, bold: Bool = false) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(color)
+                .frame(width: 22)
+            Text(title)
+                .font(.system(size: 14, weight: bold ? .semibold : .regular))
+            Spacer()
+            Text(formatExact(value))
+                .font(.system(size: 13.5, weight: bold ? .bold : .medium, design: .monospaced))
+                .foregroundStyle(bold ? .primary : .secondary)
         }
     }
 
@@ -371,8 +436,15 @@ struct SessionUsageSheet: View {
     }
 
     private func formatCount(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.2fM", Double(n) / 1_000_000.0) }
         if n >= 10000 { return String(format: "%.1f万", Double(n) / 10000.0) }
         if n >= 1000 { return String(format: "%.1fk", Double(n) / 1000.0) }
         return "\(n)"
+    }
+
+    private func formatExact(_ n: Int) -> String {
+        let fmt = NumberFormatter()
+        fmt.numberStyle = .decimal
+        return fmt.string(from: NSNumber(value: n)) ?? "\(n)"
     }
 }

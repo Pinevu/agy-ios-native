@@ -70,6 +70,13 @@ enum AgySharedStore {
 
     static let resolvedAppGroupId: String? = detectUsableAppGroup()
 
+    /// 探测当前安装包是否包含 Widget / Live Activity 扩展（个人证书单包签通常会剥离 PlugIns/）
+    static let hasEmbeddedWidgetExtension: Bool = {
+        guard let plugInsURL = Bundle.main.builtInPlugInsURL else { return false }
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: plugInsURL.path)) ?? []
+        return items.contains { $0.hasSuffix(".appex") }
+    }()
+
     static var activeAppGroupDisplay: String {
         resolvedAppGroupId ?? "独立沙盒（未授予 App Group）"
     }

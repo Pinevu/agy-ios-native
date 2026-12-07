@@ -5,6 +5,7 @@ import UIKit
 struct VoiceSettingsSheet: View {
     @EnvironmentObject var state: AppState
     @ObservedObject private var speech = SpeechManager.shared
+    @ObservedObject private var appearance = AppearanceSettings.shared
     @Environment(\.dismiss) private var dismiss
     var embedded: Bool = false
     var onClose: (() -> Void)? = nil
@@ -196,10 +197,10 @@ struct VoiceSettingsSheet: View {
                                 } label: {
                                     Text(p.title)
                                         .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(appearance.accent)
                                         .padding(.horizontal, 11)
                                         .padding(.vertical, 6)
-                                        .background(Color.accentColor.opacity(0.11), in: Capsule())
+                                        .background(appearance.accent.opacity(0.11), in: Capsule())
                                 }
                                 .buttonStyle(.borderless)
                             }
@@ -433,10 +434,10 @@ struct VoiceSettingsSheet: View {
                                 } label: {
                                     Text(p.title)
                                         .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(appearance.accent)
                                         .padding(.horizontal, 11)
                                         .padding(.vertical, 6)
-                                        .background(Color.accentColor.opacity(0.11), in: Capsule())
+                                        .background(appearance.accent.opacity(0.11), in: Capsule())
                                 }
                                 .buttonStyle(.borderless)
                             }
@@ -562,7 +563,7 @@ struct VoiceSettingsSheet: View {
                                      : (testingSTTRecording ? "停止并测试转录" : "开始录音测试"))
                                     .fontWeight(.semibold)
                             }
-                            .foregroundStyle(testingSTTRecording ? Color.red : Color.accentColor)
+                            .foregroundStyle(testingSTTRecording ? Color.red : appearance.accent)
                         }
                         .buttonStyle(.borderless)
                         .disabled(testingSTTUploading)

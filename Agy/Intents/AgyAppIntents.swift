@@ -92,28 +92,53 @@ struct QuickAskAgyIntent: AppIntent {
         }
 
         let modelKey = "agy_model::" + api.baseURLString
-        let model = UserDefaults.standard.string(forKey: modelKey)
+        var model = UserDefaults.standard.string(forKey: modelKey)
             ?? UserDefaults.standard.string(forKey: "agy_model")
-            ?? "gemini-3.8-flash-high"
+        if let remoteModels = try? await api.models(force: false), !remoteModels.isEmpty {
+            if model == nil || !remoteModels.contains(where: { $0.id == model }) {
+                model = remoteModels.first(where: { $0.id.lowercased().contains("gemini") })?.id
+                    ?? remoteModels[0].id
+            }
+        }
 
         do {
             let run = try await api.run(prompt: trimmed, model: model, conversationId: nil, sessionId: nil)
             let deadline = Date().addingTimeInterval(26)
             var latestText = ""
+            var latestError: String? = nil
+            var ended = false
             while Date() < deadline {
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
                 if let events = try? await api.replay(run.id) {
                     var chunks: [String] = []
-                    var ended = false
+                    var errText: String? = nil
+                    var isDone = false
                     for ev in events {
                         if ev.type == "text", let t = ev.text { chunks.append(t) }
-                        if ev.type == "end" { ended = true }
+                        if ev.type == "error", let e = ev.error ?? ev.text, !e.isEmpty { errText = e }
+                        if ev.type == "end" {
+                            if let e = ev.error, !e.isEmpty { errText = e }
+                            isDone = true
+                        }
                     }
                     latestText = chunks.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-                    if ended { break }
+                    latestError = errText
+                    if isDone {
+                        ended = true
+                        break
+                    }
                 }
             }
-            let out = latestText.isEmpty ? "任务已在后台启动（ID: \(run.id)），请稍后在 App 查看完整结果。" : latestText
+            let out: String
+            if let err = latestError, !err.isEmpty {
+                out = latestText.isEmpty ? "执行失败：\(err)" : "\(latestText)\n\n[异常中断：\(err)]"
+            } else if !latestText.isEmpty {
+                out = latestText
+            } else if ended {
+                out = "任务已完成，但未返回文本内容。"
+            } else {
+                out = "任务已在后台启动（ID: \(run.id)），请稍后在 App 查看完整结果。"
+            }
             let spoken = out.count > 220 ? String(out.prefix(220)) + "…" : out
             return .result(value: out, dialog: IntentDialog(stringLiteral: spoken))
         } catch {

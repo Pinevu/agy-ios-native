@@ -172,19 +172,32 @@ struct BatchDeleteResponse: Decodable {
 
 // MARK: - 事件
 
-struct Usage: Decodable {
+struct Usage: Decodable, Equatable {
     let inputTokens: Int?
     let outputTokens: Int?
+    let thinkingTokens: Int?
+    let cacheReadTokens: Int?
     let totalTokens: Int?
 
     enum CodingKeys: String, CodingKey {
         case inputTokens = "input_tokens"
         case outputTokens = "output_tokens"
+        case thinkingTokens = "thinking_tokens"
+        case cacheReadTokens = "cache_read_tokens"
         case totalTokens = "total_tokens"
     }
 
+    var effectiveTotal: Int {
+        if let t = totalTokens, t > 0 { return t }
+        return (inputTokens ?? 0) + (outputTokens ?? 0) + (thinkingTokens ?? 0)
+    }
+
     var summary: String {
-        "↑\(inputTokens ?? 0) ↓\(outputTokens ?? 0) · \(totalTokens ?? 0) tok"
+        var parts = ["↑\(inputTokens ?? 0)", "↓\(outputTokens ?? 0)"]
+        if let th = thinkingTokens, th > 0 { parts.append("思考 \(th)") }
+        if let cr = cacheReadTokens, cr > 0 { parts.append("缓存 \(cr)") }
+        parts.append("合计 \(effectiveTotal)")
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -790,7 +803,7 @@ enum ChatItemKind {
     case note(text: String)
     case thought(text: String)
     case tool(name: String, input: String, output: String?, seconds: Double?, running: Bool)
-    case usage(text: String)
+    case usage(Usage)
     case error(text: String)
     case images([String])
 }
@@ -810,6 +823,7 @@ struct FSRootItem: Decodable, Identifiable, Hashable {
     let name: String
     let path: String
     let icon: String?
+    let writable: Bool?
     var id: String { path }
 }
 
@@ -817,6 +831,7 @@ struct FSEntryItem: Decodable, Identifiable, Hashable {
     let name: String
     let path: String
     let isDir: Bool
+    let isSymlink: Bool?
     let size: Int
     let mtime: Double
     let ext: String
@@ -829,6 +844,7 @@ struct FSEntryItem: Decodable, Identifiable, Hashable {
     enum CodingKeys: String, CodingKey {
         case name, path, size, mtime, ext
         case isDir = "is_dir"
+        case isSymlink = "is_symlink"
         case isImage = "is_image"
         case isHtml = "is_html"
         case isText = "is_text"
@@ -840,6 +856,9 @@ struct FSListResponse: Decodable {
     let path: String?
     let parent: String?
     let roots: [FSRootItem]?
+    let writable: Bool?
+    let total: Int?
+    let truncated: Bool?
     let items: [FSEntryItem]?
     let error: String?
 }
@@ -852,6 +871,7 @@ struct FSReadResponse: Decodable {
     let size: Int?
     let mtime: Double?
     let truncated: Bool?
+    let writable: Bool?
     let content: String?
     let error: String?
 }

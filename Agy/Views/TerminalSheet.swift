@@ -1,15 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// 对标 OpenMinis ISHTerminalView：VPS 远程交互式命令终端（支持跨命令 cwd 保持、快捷命令、历史回溯与一键发给 AI 分析）
-struct TerminalSheet: View {
-    @EnvironmentObject var state: AppState
-    @Environment(\.dismiss) private var dismiss
+/// 跨 Sheet 关闭/重开保持每个实例的工作目录、历史命令与近期输出
+@MainActor
+private final class TerminalSessionStore {
+    static let shared = TerminalSessionStore()
 
-    var embedded: Bool = false
-    var onSendOutputToChat: ((String) -> Void)? = nil
-
-    private struct TermEntry: Identifiable {
+    struct Entry: Identifiable {
         let id = UUID()
         let cmd: String
         let cwdBefore: String
@@ -18,12 +15,53 @@ struct TerminalSheet: View {
         let durationMs: Int
     }
 
+    struct Snapshot {
+        var cwd: String
+        var entries: [Entry]
+        var history: [String]
+    }
+
+    private var cache: [String: Snapshot] = [:]
+
+    private func historyKey(for base: String) -> String { "agy_term_history_v1::" + base }
+    private func cwdKey(for base: String) -> String { "agy_term_cwd_v1::" + base }
+
+    func load(for base: String) -> Snapshot {
+        if let hit = cache[base] { return hit }
+        let savedHist = UserDefaults.standard.stringArray(forKey: historyKey(for: base)) ?? []
+        let savedCwd = UserDefaults.standard.string(forKey: cwdKey(for: base)) ?? ""
+        let snap = Snapshot(cwd: savedCwd, entries: [], history: savedHist)
+        cache[base] = snap
+        return snap
+    }
+
+    func save(for base: String, cwd: String, entries: [Entry], history: [String]) {
+        let trimmedEntries = Array(entries.suffix(40))
+        let trimmedHistory = Array(history.suffix(50))
+        cache[base] = Snapshot(cwd: cwd, entries: trimmedEntries, history: trimmedHistory)
+        UserDefaults.standard.set(trimmedHistory, forKey: historyKey(for: base))
+        if !cwd.isEmpty {
+            UserDefaults.standard.set(cwd, forKey: cwdKey(for: base))
+        }
+    }
+}
+
+/// 对标 OpenMinis ISHTerminalView：VPS 远程交互式命令终端（跨重开保持 cwd 与历史、深色输入可读、支持中断取消与一键发给 AI 分析）
+struct TerminalSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    var embedded: Bool = false
+    var onSendOutputToChat: ((String) -> Void)? = nil
+
+    private typealias TermEntry = TerminalSessionStore.Entry
+
     private let quickCommands: [(label: String, cmd: String)] = [
         ("文件", "ls -la"),
         ("磁盘", "df -h"),
         ("内存", "free -h"),
         ("负载", "uptime"),
-        ("Git", "git status -sb"),
+        ("Git", "git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git status -sb || echo '当前目录不是 Git 仓库'"),
         ("服务", "systemctl status agy-web --no-pager | head -n 16"),
         ("进程", "ps aux --sort=-%mem | head -n 12")
     ]
@@ -34,7 +72,11 @@ struct TerminalSheet: View {
     @State private var history: [String] = []
     @State private var historyIndex: Int = -1
     @State private var isRunning = false
+    @State private var runningTask: Task<Void, Never>? = nil
+    @State private var initialized = false
     @FocusState private var cmdFocused: Bool
+
+    private var instanceKey: String { APIClient.shared.baseURLString }
 
     var body: some View {
         Group {
@@ -51,6 +93,11 @@ struct TerminalSheet: View {
                 }
             }
         }
+        .onDisappear {
+            runningTask?.cancel()
+            runningTask = nil
+            persistState()
+        }
     }
 
     private var terminalBody: some View {
@@ -63,7 +110,7 @@ struct TerminalSheet: View {
                         .frame(width: 7, height: 7)
                     Text("\(state.currentInstance.name):\(cwd.isEmpty ? "~" : cwd)")
                         .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.75))
+                        .foregroundStyle(Color.white.opacity(0.78))
                         .lineLimit(1)
                         .truncationMode(.head)
                     Spacer()
@@ -73,7 +120,7 @@ struct TerminalSheet: View {
                         } label: {
                             Image(systemName: "keyboard.chevron.compact.down")
                                 .font(.system(size: 13))
-                                .foregroundStyle(Color.white.opacity(0.65))
+                                .foregroundStyle(Color.white.opacity(0.7))
                         }
                         .buttonStyle(.plain)
                     }
@@ -113,9 +160,9 @@ struct TerminalSheet: View {
                                 Text("Antigravity VPS 远程终端（\(state.currentInstance.name)）")
                                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(Color.green)
-                                Text("支持任意 Bash 命令、cd 持续切换目录，输出结果可一键复制或发给 Antigravity 排查。")
+                                Text("支持任意 Bash 命令、cd 持续切换目录，关闭重开仍保持当前目录与历史命令。")
                                     .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(Color.white.opacity(0.55))
+                                    .foregroundStyle(Color.white.opacity(0.58))
                             }
                             .padding(.top, 8)
                         }
@@ -132,7 +179,19 @@ struct TerminalSheet: View {
                                     .scaleEffect(0.75)
                                 Text("正在执行…")
                                     .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(Color.white.opacity(0.65))
+                                    .foregroundStyle(Color.white.opacity(0.7))
+                                Spacer()
+                                Button {
+                                    cancelRunning()
+                                } label: {
+                                    Text("取消")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.red)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 3)
+                                        .background(Color.red.opacity(0.18), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
                             .id("term-running")
                         }
@@ -180,9 +239,9 @@ struct TerminalSheet: View {
                     } label: {
                         Image(systemName: "chevron.up")
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
+                            .foregroundStyle(.white.opacity(0.78))
                             .frame(width: 24, height: 24)
-                            .background(Color.white.opacity(0.1), in: Circle())
+                            .background(Color.white.opacity(0.12), in: Circle())
                     }
                     .buttonStyle(.plain)
 
@@ -191,36 +250,59 @@ struct TerminalSheet: View {
                     } label: {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
+                            .foregroundStyle(.white.opacity(0.78))
                             .frame(width: 24, height: 24)
-                            .background(Color.white.opacity(0.1), in: Circle())
+                            .background(Color.white.opacity(0.12), in: Circle())
                     }
                     .buttonStyle(.plain)
                 }
 
-                Button {
-                    runCommand(command)
-                } label: {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.black)
-                        .frame(width: 30, height: 30)
-                        .background(command.trimmingCharacters(in: .whitespaces).isEmpty || isRunning ? Color.gray : Color.green, in: Circle())
+                if isRunning {
+                    Button {
+                        cancelRunning()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 30, height: 30)
+                            .background(Color.red, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("取消当前命令")
+                } else {
+                    Button {
+                        runCommand(command)
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.black)
+                            .frame(width: 30, height: 30)
+                            .background(command.trimmingCharacters(in: .whitespaces).isEmpty ? Color.gray : Color.green, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(command.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                .buttonStyle(.plain)
-                .disabled(command.trimmingCharacters(in: .whitespaces).isEmpty || isRunning)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .background(Color(red: 0.12, green: 0.13, blue: 0.16))
         }
+        // 强制暗色配色方案，保证系统浅色模式下黑色终端内输入框 placeholder 与控件对比度清晰
+        .environment(\.colorScheme, .dark)
         .navigationTitle("VPS 远程终端")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.visible, for: .navigationBar)
         .task {
+            guard !initialized else { return }
+            initialized = true
+            let snap = TerminalSessionStore.shared.load(for: instanceKey)
+            cwd = snap.cwd
+            entries = snap.entries
+            history = snap.history
             if cwd.isEmpty {
                 if let res = try? await APIClient.shared.fsList(path: nil), let p = res.path, !p.isEmpty {
                     cwd = p
+                    persistState()
                 } else {
                     cwd = "/root/workspace"
                 }
@@ -231,12 +313,17 @@ struct TerminalSheet: View {
                 if !entries.isEmpty {
                     Button {
                         entries.removeAll()
+                        persistState()
                     } label: {
                         Image(systemName: "trash")
                     }
                 }
             }
         }
+    }
+
+    private func persistState() {
+        TerminalSessionStore.shared.save(for: instanceKey, cwd: cwd, entries: entries, history: history)
     }
 
     private func termBlock(_ entry: TermEntry) -> some View {
@@ -266,7 +353,7 @@ struct TerminalSheet: View {
             } else {
                 Text("(无输出)")
                     .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.35))
+                    .foregroundStyle(Color.white.opacity(0.38))
             }
 
             HStack(spacing: 12) {
@@ -276,7 +363,7 @@ struct TerminalSheet: View {
                 } label: {
                     Label("复制", systemImage: "doc.on.doc")
                         .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.6))
+                        .foregroundStyle(Color.white.opacity(0.62))
                 }
                 .buttonStyle(.plain)
 
@@ -316,13 +403,29 @@ struct TerminalSheet: View {
     private func stepHistory(up: Bool) {
         guard !history.isEmpty else { return }
         if historyIndex < 0 {
+            guard up else { return }
             historyIndex = history.count - 1
-        } else if up && historyIndex > 0 {
-            historyIndex -= 1
-        } else if !up && historyIndex < history.count - 1 {
-            historyIndex += 1
+            command = history[historyIndex]
+        } else if up {
+            if historyIndex > 0 { historyIndex -= 1 }
+            command = history[historyIndex]
+        } else {
+            if historyIndex < history.count - 1 {
+                historyIndex += 1
+                command = history[historyIndex]
+            } else {
+                historyIndex = -1
+                command = ""
+            }
         }
-        command = history[historyIndex]
+    }
+
+    private func cancelRunning() {
+        guard isRunning else { return }
+        runningTask?.cancel()
+        runningTask = nil
+        isRunning = false
+        state.showToast("已取消等待命令返回")
     }
 
     private func runCommand(_ raw: String) {
@@ -331,18 +434,27 @@ struct TerminalSheet: View {
         if trimmed == "clear" {
             entries.removeAll()
             command = ""
+            persistState()
             return
         }
         command = ""
-        history.append(trimmed)
+        if history.last != trimmed {
+            history.append(trimmed)
+        }
         historyIndex = -1
         isRunning = true
         let curCwd = cwd
+        persistState()
 
-        Task {
-            defer { isRunning = false }
+        runningTask = Task {
+            defer {
+                isRunning = false
+                runningTask = nil
+                persistState()
+            }
             do {
                 let res = try await APIClient.shared.terminalExec(cmd: trimmed, cwd: curCwd, timeout: 30)
+                if Task.isCancelled { return }
                 if let nextCwd = res.cwd, !nextCwd.isEmpty {
                     cwd = nextCwd
                 }
@@ -353,7 +465,16 @@ struct TerminalSheet: View {
                     output: res.output ?? res.error ?? "",
                     durationMs: res.durationMs ?? 0
                 ))
+            } catch is CancellationError {
+                entries.append(TermEntry(
+                    cmd: trimmed,
+                    cwdBefore: curCwd,
+                    exitCode: 130,
+                    output: "[已在客户端取消等待]",
+                    durationMs: 0
+                ))
             } catch {
+                if Task.isCancelled { return }
                 entries.append(TermEntry(
                     cmd: trimmed,
                     cwdBefore: curCwd,

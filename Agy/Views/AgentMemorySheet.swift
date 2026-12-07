@@ -5,6 +5,7 @@ import UIKit
 struct AgentMemorySheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
     var embedded: Bool = false
     var onClose: (() -> Void)? = nil
 
@@ -186,7 +187,7 @@ struct AgentMemorySheet: View {
                                 .fill(Color(.tertiarySystemFill))
                                 .frame(height: 6)
                             Capsule()
-                                .fill(usageRatio > 0.85 ? Color.orange : Color.accentColor)
+                                .fill(usageRatio > 0.85 ? Color.orange : appearance.accent)
                                 .frame(width: max(4, geo.size.width * usageRatio), height: 6)
                         }
                     }
@@ -229,10 +230,10 @@ struct AgentMemorySheet: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(appearance.accent)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Color.accentColor.opacity(0.11), in: Capsule())
+                .background(appearance.accent.opacity(0.11), in: Capsule())
         }
         .buttonStyle(.borderless)
     }
@@ -289,7 +290,7 @@ struct AgentMemorySheet: View {
                             if soul.style == preset {
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(appearance.accent)
                             }
                         }
                     }
@@ -342,10 +343,10 @@ struct AgentMemorySheet: View {
                         } label: {
                             Text("新建第一篇笔记")
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(appearance.onAccent)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 7)
-                                .background(Color.accentColor, in: Capsule())
+                                .background(appearance.accent, in: Capsule())
                         }
                         .buttonStyle(.borderless)
                     }
@@ -360,7 +361,7 @@ struct AgentMemorySheet: View {
                                 HStack {
                                     Image(systemName: "doc.text.fill")
                                         .font(.system(size: 13))
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(appearance.accent)
                                     Text(file.name)
                                         .font(.system(size: 15, weight: .semibold))
                                         .foregroundStyle(.primary)

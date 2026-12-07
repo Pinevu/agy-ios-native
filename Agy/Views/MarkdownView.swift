@@ -70,7 +70,7 @@ struct MarkdownView: View {
                     RoundedRectangle(cornerRadius: 1.5)
                         .fill(appearance.accent.opacity(0.6))
                         .frame(width: 3)
-                    ParagraphView(text: t, isLive: isLive)
+                    ParagraphView(text: t, isLive: isLive, textUIColor: .secondaryLabel)
                         .foregroundStyle(.secondary)
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -111,7 +111,8 @@ struct Callout {
     let kind: String
     let title: String?
     let body: String
-    let color: Color
+    let useAccent: Bool
+    let fixedColor: Color
     let icon: String
 
     static func parse(_ raw: String) -> Callout? {
@@ -134,13 +135,13 @@ struct Callout {
 
         switch kind {
         case "TIP":
-            return Callout(kind: kind, title: title, body: body, color: .accentColor, icon: "lightbulb")
+            return Callout(kind: kind, title: title, body: body, useAccent: true, fixedColor: .blue, icon: "lightbulb")
         case "WARNING", "CAUTION":
-            return Callout(kind: kind, title: title, body: body, color: .orange, icon: "exclamationmark.triangle")
+            return Callout(kind: kind, title: title, body: body, useAccent: false, fixedColor: .orange, icon: "exclamationmark.triangle")
         case "IMPORTANT":
-            return Callout(kind: kind, title: title, body: body, color: .red, icon: "exclamationmark.circle")
+            return Callout(kind: kind, title: title, body: body, useAccent: false, fixedColor: .red, icon: "exclamationmark.circle")
         default:
-            return Callout(kind: kind, title: title, body: body, color: .blue, icon: "info.circle")
+            return Callout(kind: kind, title: title, body: body, useAccent: false, fixedColor: .blue, icon: "info.circle")
         }
     }
 }
@@ -148,11 +149,16 @@ struct Callout {
 struct CalloutView: View {
     var isLive: Bool = false
     let callout: Callout
+    @ObservedObject private var appearance = AppearanceSettings.shared
+
+    private var tintColor: Color {
+        callout.useAccent ? appearance.accent : callout.fixedColor
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             RoundedRectangle(cornerRadius: 1.5)
-                .fill(callout.color.opacity(0.75))
+                .fill(tintColor.opacity(0.75))
                 .frame(width: 3)
 
             VStack(alignment: .leading, spacing: 6) {
@@ -163,10 +169,10 @@ struct CalloutView: View {
                         .font(.system(size: 12, weight: .semibold))
                     Spacer(minLength: 0)
                 }
-                .foregroundStyle(callout.color)
+                .foregroundStyle(tintColor)
 
                 if !callout.body.isEmpty {
-                    ParagraphView(text: callout.body, isLive: isLive)
+                    ParagraphView(text: callout.body, isLive: isLive, textUIColor: .secondaryLabel)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -179,77 +185,78 @@ struct CalloutView: View {
     }
 }
 
-/// 段落：行内富文本（粗体 / 行内代码）连续排版，含公式或图片时才拆块
+/// 段落：原生 UIKit NSAttributedString 完整保留粗体/标题字重/行内代码/行内公式，混排图片不丢失
 struct ParagraphView: View {
     let text: String
     var isLive: Bool = false
     var baseFontSize: CGFloat? = nil
     var baseBold: Bool = false
+    var textUIColor: UIColor = .label
     @ObservedObject private var appearance = AppearanceSettings.shared
+
+    private enum ParagraphRun {
+        case inline([InlineSeg])
+        case image(String)
+    }
 
     private var effectiveBodySize: CGFloat { baseFontSize ?? appearance.bodySize }
 
     private var segs: [InlineSeg] { InlineParser.parse(text) }
 
-    private var needsFlow: Bool {
-        segs.contains { seg in
-            switch seg {
-            case .math, .image: return true
-            case .text: return false
-            }
-        }
+    private var hasImage: Bool {
+        segs.contains { if case .image = $0 { return true } else { return false } }
     }
 
-    private var attributed: AttributedString {
-        var out = AttributedString()
-        let bodyPt = effectiveBodySize
-        let codePt = appearance.inlineCodeSize
-        let accent = appearance.accent
-        for seg in segs {
-            guard case .text(let t, let bold, let code) = seg else { continue }
-            var a = AttributedString(t)
-            if code {
-                a.font = .system(size: codePt, design: .monospaced)
-                a.foregroundColor = accent
-                a.backgroundColor = Color(.secondarySystemBackground)
-            } else {
-                a.font = .system(size: bodyPt, weight: (bold || baseBold) ? .semibold : .regular)
+    private var runs: [ParagraphRun] {
+        var out: [ParagraphRun] = []
+        var buf: [InlineSeg] = []
+        func flush() {
+            let meaningful = buf.contains { seg in
+                switch seg {
+                case .text(let t, _, _): return !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                case .math: return true
+                case .image: return false
+                }
             }
-            out.append(a)
+            if meaningful {
+                out.append(.inline(buf))
+            }
+            buf.removeAll()
         }
+        for seg in segs {
+            if case .image(let p) = seg {
+                flush()
+                out.append(.image(p))
+            } else {
+                buf.append(seg)
+            }
+        }
+        flush()
         return out
     }
 
-    private var hasMath: Bool {
-        segs.contains { if case .math = $0 { return true } else { return false } }
-    }
-
-    /// 行内公式统一转 Unicode 走原生 Text：零渲染风险，滚动跟手
-    private var hasInlineMath: Bool { hasMath }
-
-    /// 把公式转成 Unicode 后拼进 AttributedString，用系统字体排
-    private var attributedWithMath: AttributedString {
+    private func makeSwiftUIAttributed(_ inputSegs: [InlineSeg]) -> AttributedString {
         var out = AttributedString()
         let bodyPt = effectiveBodySize
         let codePt = appearance.inlineCodeSize
         let mathPt = appearance.mathSize
         let accent = appearance.accent
-        for seg in segs {
+        for seg in inputSegs {
             switch seg {
             case .text(let t, let bold, let code):
                 var a = AttributedString(t)
                 if code {
                     a.font = .system(size: codePt, design: .monospaced)
                     a.foregroundColor = accent
+                    a.backgroundColor = Color(.secondarySystemBackground)
                 } else {
-                    a.font = .system(size: bodyPt, weight: (bold || baseBold) ? .semibold : .regular)
+                    let weight: Font.Weight = baseBold ? .bold : (bold ? .semibold : .regular)
+                    a.font = .system(size: bodyPt, weight: weight)
                 }
                 out.append(a)
             case .math(let tex):
                 var a = AttributedString(LatexToUnicode.convert(tex))
-                // 公式用衬线体，与正文区分开
                 a.font = .system(size: mathPt, design: .serif)
-                a.foregroundColor = .primary
                 out.append(a)
             case .image:
                 continue
@@ -258,46 +265,90 @@ struct ParagraphView: View {
         return out
     }
 
-    var body: some View {
-        if hasMath {
-            if isLive {
-                Text(attributedWithMath)
-                    .lineSpacing(6)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                SelectableText(attributed: nsAttributed(attributedWithMath, lineGap: 6), fallbackFontSize: effectiveBodySize)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+    /// 直接构建原生 UIKit NSMutableAttributedString，彻底避免 SwiftUI AttributedString 转 NSAttributedString 丢失字重/代码/公式样式
+    private func makeNSAttributed(_ inputSegs: [InlineSeg], lineGap: CGFloat = 6) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let bodyPt = effectiveBodySize
+        let codePt = appearance.inlineCodeSize
+        let mathPt = appearance.mathSize
+        let accentUI = appearance.accentUIColor
+        let codeBgUI = UIColor.secondarySystemBackground
+
+        let baseSerifDesc = UIFont.systemFont(ofSize: mathPt).fontDescriptor
+        let serifDesc = baseSerifDesc.withDesign(.serif) ?? baseSerifDesc
+        let mathFont = UIFont(descriptor: serifDesc, size: mathPt)
+        let codeFont = UIFont.monospacedSystemFont(ofSize: codePt, weight: .regular)
+
+        for seg in inputSegs {
+            switch seg {
+            case .text(let t, let bold, let code):
+                if code {
+                    out.append(NSAttributedString(string: t, attributes: [
+                        .font: codeFont,
+                        .foregroundColor: accentUI,
+                        .backgroundColor: codeBgUI,
+                    ]))
+                } else {
+                    let weight: UIFont.Weight = baseBold ? .bold : (bold ? .semibold : .regular)
+                    let font = UIFont.systemFont(ofSize: bodyPt, weight: weight)
+                    out.append(NSAttributedString(string: t, attributes: [
+                        .font: font,
+                        .foregroundColor: textUIColor,
+                    ]))
+                }
+            case .math(let tex):
+                let uni = LatexToUnicode.convert(tex)
+                out.append(NSAttributedString(string: uni, attributes: [
+                    .font: mathFont,
+                    .foregroundColor: textUIColor,
+                ]))
+            case .image:
+                continue
             }
-        } else if needsFlow {
-            FlowLayout(spacing: 3, lineSpacing: 8) {
-                ForEach(Array(segs.enumerated()), id: \.offset) { _, seg in segView(seg) }
-            }
-        } else if isLive {
-            Text(attributed)
+        }
+
+        if lineGap > 0 && out.length > 0 {
+            let style = NSMutableParagraphStyle()
+            style.lineSpacing = lineGap
+            style.paragraphSpacing = 7
+            out.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: out.length))
+        }
+        return out
+    }
+
+    @ViewBuilder
+    private func inlineRunView(_ runSegs: [InlineSeg]) -> some View {
+        if isLive {
+            Text(makeSwiftUIAttributed(runSegs))
                 .lineSpacing(6)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            SelectableText(attributed: nsAttributed(attributed, lineGap: 6), fallbackFontSize: effectiveBodySize)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            SelectableText(
+                attributed: makeNSAttributed(runSegs, lineGap: 6),
+                fallbackFontSize: effectiveBodySize,
+                tintColor: appearance.accentUIColor
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func nsAttributed(_ a: AttributedString, lineGap: CGFloat = 0) -> NSAttributedString {
-        let fallback = NSAttributedString(
-            string: String(a.characters),
-            attributes: [.font: UIFont.systemFont(ofSize: effectiveBodySize)]
-        )
-        let ns = (try? NSAttributedString(a, including: \.uiKit)) ?? fallback
-        guard lineGap > 0 else { return ns }
-        let m = NSMutableAttributedString(attributedString: ns)
-        let style = NSMutableParagraphStyle()
-        style.lineSpacing = lineGap
-        style.paragraphSpacing = 7
-        m.addAttribute(.paragraphStyle, value: style,
-                       range: NSRange(location: 0, length: m.length))
-        return m
+    var body: some View {
+        if hasImage {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
+                    switch run {
+                    case .inline(let runSegs):
+                        inlineRunView(runSegs)
+                    case .image(let path):
+                        AuthImage(path: path, maxWidth: 260, maxHeight: 320, corner: 10)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            inlineRunView(segs)
+        }
     }
 
     @ViewBuilder
@@ -314,14 +365,14 @@ struct ParagraphView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
             } else {
                 Text(t)
-                    .font(.system(size: 18, weight: bold ? .semibold : .regular))
+                    .font(.system(size: effectiveBodySize, weight: (bold || baseBold) ? .semibold : .regular))
             }
 
         case .math(let tex):
-            MathView(latex: tex, display: false, fontSize: 17)
+            MathView(latex: tex, display: false, fontSize: appearance.mathSize)
 
         case .image(let path):
-            AuthImage(path: path, maxWidth: 220, maxHeight: 300, corner: 10)
+            AuthImage(path: path, maxWidth: 260, maxHeight: 320, corner: 10)
         }
     }
 }
@@ -551,6 +602,11 @@ struct AuthImage: View {
 struct TableBlockView: View {
     let headers: [String]
     let rows: [[String]]
+    @ObservedObject private var appearance = AppearanceSettings.shared
+
+    private var cellFontSize: CGFloat {
+        (13.5 * appearance.scale).rounded(.toNearestOrAwayFromZero)
+    }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -558,7 +614,7 @@ struct TableBlockView: View {
                 HStack(alignment: .top, spacing: 0) {
                     ForEach(Array(headers.enumerated()), id: \.offset) { idx, cell in
                         Text(cell)
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.system(size: cellFontSize, weight: .semibold))
                             .foregroundStyle(.primary)
                             .frame(minWidth: 96, alignment: .leading)
                             .padding(.horizontal, 10)
@@ -576,7 +632,7 @@ struct TableBlockView: View {
                         ForEach(0..<headers.count, id: \.self) { cIdx in
                             let val = cIdx < row.count ? row[cIdx] : ""
                             Text(val)
-                                .font(.system(size: 13.5))
+                                .font(.system(size: cellFontSize))
                                 .foregroundStyle(.primary)
                                 .frame(minWidth: 96, alignment: .leading)
                                 .padding(.horizontal, 10)

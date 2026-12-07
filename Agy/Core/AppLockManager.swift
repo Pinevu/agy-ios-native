@@ -12,6 +12,8 @@ final class AppLockManager: ObservableObject {
         didSet { UserDefaults.standard.set(isEnabled, forKey: enabledKey) }
     }
     @Published var isLocked: Bool = false
+    @Published var isPrivacyShieldActive: Bool = false
+    @Published var isAuthenticating: Bool = false
     @Published var errorText: String?
 
     private init() {
@@ -46,14 +48,30 @@ final class AppLockManager: ObservableObject {
         }
     }
 
+    func activatePrivacyShieldIfNeeded() {
+        if isEnabled && !isAuthenticating && !isLocked {
+            isPrivacyShieldActive = true
+        }
+    }
+
+    func clearPrivacyShield() {
+        if isPrivacyShieldActive {
+            isPrivacyShieldActive = false
+        }
+    }
+
     func lockIfNeeded() {
         if isEnabled {
             isLocked = true
+            isPrivacyShieldActive = false
             errorText = nil
         }
     }
 
     func unlock() async {
+        guard isLocked, !isAuthenticating else { return }
+        isAuthenticating = true
+        defer { isAuthenticating = false }
         errorText = nil
         let ctx = LAContext()
         ctx.localizedFallbackTitle = "输入密码"
@@ -65,6 +83,7 @@ final class AppLockManager: ObservableObject {
             let ok = try await ctx.evaluatePolicy(policy, localizedReason: "解锁 Antigravity")
             if ok {
                 isLocked = false
+                isPrivacyShieldActive = false
                 errorText = nil
             }
         } catch {
@@ -76,8 +95,12 @@ final class AppLockManager: ObservableObject {
         if !on {
             isEnabled = false
             isLocked = false
+            isPrivacyShieldActive = false
             return true
         }
+        guard !isAuthenticating else { return false }
+        isAuthenticating = true
+        defer { isAuthenticating = false }
         let ctx = LAContext()
         var err: NSError?
         guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
@@ -89,6 +112,7 @@ final class AppLockManager: ObservableObject {
             if ok {
                 isEnabled = true
                 isLocked = false
+                isPrivacyShieldActive = false
                 return true
             }
         } catch {

@@ -6,12 +6,14 @@ import UIKit
 struct SelectableText: UIViewRepresentable {
     let attributed: NSAttributedString
     var fallbackFontSize: CGFloat = 16.5
+    var tintColor: UIColor? = nil
 
     func makeUIView(context: Context) -> SelectableLabel {
         let v = SelectableLabel()
         v.backgroundColor = .clear
         v.font = .systemFont(ofSize: fallbackFontSize)
         v.textColor = .label
+        if let tc = tintColor { v.tintColor = tc }
         v.isEditable = false
         v.isSelectable = true
         v.isScrollEnabled = false
@@ -24,6 +26,9 @@ struct SelectableText: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: SelectableLabel, context: Context) {
+        if let tc = tintColor, uiView.tintColor != tc {
+            uiView.tintColor = tc
+        }
         if let cached = context.coordinator.cachedSource,
            cached.isEqual(to: attributed),
            context.coordinator.cachedFallbackSize == fallbackFontSize,

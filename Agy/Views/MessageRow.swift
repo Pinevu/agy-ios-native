@@ -158,10 +158,10 @@ struct MessageRow: View {
                                 Button(action: onSwitch) {
                                     Label("换模型续接", systemImage: "arrow.triangle.2.circlepath")
                                         .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(appearance.onAccent)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 6)
-                                        .background(Color.accentColor, in: Capsule())
+                                        .background(appearance.accent, in: Capsule())
                                 }
                                 .buttonStyle(.borderless)
                             }
@@ -182,10 +182,10 @@ struct MessageRow: View {
                                 Button(action: onCont) {
                                     Label("继续执行", systemImage: "play.fill")
                                         .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(appearance.onAccent)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 6)
-                                        .background(Color.accentColor, in: Capsule())
+                                        .background(appearance.accent, in: Capsule())
                                 }
                                 .buttonStyle(.borderless)
                             }
@@ -267,13 +267,13 @@ struct MessageRow: View {
                             ProgressView().scaleEffect(0.62).frame(width: 12, height: 12)
                             Text("生成中")
                                 .font(.system(size: 11.5))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(appearance.accent)
                         }
                     } else {
                         Label(isSpeaking ? "停止" : "朗读",
                               systemImage: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(isSpeaking ? Color.accentColor : Color(.tertiaryLabel))
+                            .foregroundStyle(isSpeaking ? appearance.accent : Color(.tertiaryLabel))
                     }
                 }
                 .buttonStyle(.plain)
@@ -354,7 +354,7 @@ struct MessageRow: View {
         case "mp3", "m4a", "wav", "aac", "flac", "ogg":
             return ("waveform", .pink)
         default:
-            return ("doc.fill", .accentColor)
+            return ("doc.fill", .blue)
         }
     }
 
@@ -483,6 +483,7 @@ struct ToolGroupView: View {
     let isLiveGroup: Bool
     var onInspectTool: ((ToolInspectPayload) -> Void)? = nil
 
+    @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var expanded = false
 
     private var allToolEntries: [ToolInspectPayload.Entry] {
@@ -552,40 +553,57 @@ struct ToolGroupView: View {
         let stats = toolStats
         VStack(alignment: .leading, spacing: 7) {
             if !isLiveGroup && !expanded {
-                // 已完成折叠态：克制优雅的单行步骤胶囊
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { expanded = true }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.green.opacity(0.85))
-                        Text("已完成 \(stats.count) 个步骤")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
-                        if stats.totalSeconds > 0.05 {
-                            Text(String(format: "· %.1fs", stats.totalSeconds))
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .monospacedDigit()
+                // 已完成折叠态：克制优雅的单行步骤胶囊 + 一键直达全屏工具详情
+                HStack(spacing: 6) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { expanded = true }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.green.opacity(0.85))
+                            Text("已完成 \(stats.count) 个步骤")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.primary)
+                            if stats.totalSeconds > 0.05 {
+                                Text(String(format: "· %.1fs", stats.totalSeconds))
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Spacer(minLength: 4)
+                            Text("展开")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(.tertiary)
                         }
-                        Spacer(minLength: 4)
-                        Text("查看详情")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                        .padding(.vertical, 9)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color(.secondarySystemBackground).opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .stroke(Color(.separator).opacity(0.22), lineWidth: 0.5)
-                    )
+                    .buttonStyle(.plain)
+
+                    if let onInspectTool, !allToolEntries.isEmpty {
+                        Button {
+                            onInspectTool(ToolInspectPayload(entries: allToolEntries, initialIndex: 0))
+                        } label: {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(appearance.accent)
+                                .frame(width: 28, height: 28)
+                                .background(appearance.accent.opacity(0.11), in: Circle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("全屏查看步骤详情")
+                    }
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 12)
+                .background(Color(.secondarySystemBackground).opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(Color(.separator).opacity(0.22), lineWidth: 0.5)
+                )
             } else {
                 // 运行中（折叠过早步骤）或已手动展开
                 let split = liveSplit
@@ -633,7 +651,7 @@ struct ToolGroupView: View {
                                     Text("全屏浏览")
                                 }
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(AppearanceSettings.shared.accent)
+                                .foregroundStyle(appearance.accent)
                             }
                             .buttonStyle(.plain)
                         }
@@ -689,65 +707,82 @@ struct ToolCardView: View {
     let running: Bool
     var onInspect: (() -> Void)? = nil
 
+    @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var expanded = false
     @State private var copiedOutput = false
 
     var body: some View {
         let detailText = ToolDescribe.detail(name: name, input: input)
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 8) {
-                    ZStack {
-                        if running {
-                            ProgressView().scaleEffect(0.58)
-                        } else {
-                            Image(systemName: ToolDescribe.icon(name))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
+                } label: {
+                    HStack(spacing: 8) {
+                        ZStack {
+                            if running {
+                                ProgressView().scaleEffect(0.58)
+                            } else {
+                                Image(systemName: ToolDescribe.icon(name))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                        .frame(width: 16, height: 16)
+
+                        Text(ToolDescribe.title(name))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .fixedSize()
+
+                        if !detailText.isEmpty {
+                            Text(detailText)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if let s = seconds {
+                            Text(String(format: "%.2fs", s))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(.tertiary)
+                        }
+
+                        if !running {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.green.opacity(0.82))
+                        }
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.quaternary)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
                     }
-                    .frame(width: 16, height: 16)
-
-                    Text(ToolDescribe.title(name))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-
-                    if !detailText.isEmpty {
-                        Text(detailText)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-
-                    Spacer(minLength: 6)
-
-                    if let s = seconds {
-                        Text(String(format: "%.2fs", s))
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(.tertiary)
-                    }
-
-                    if !running {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.green.opacity(0.82))
-                    }
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.quaternary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .padding(.vertical, 9)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+
+                if let onInspect {
+                    Button {
+                        onInspect()
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(appearance.accent)
+                            .frame(width: 24, height: 24)
+                            .background(appearance.accent.opacity(0.11), in: Circle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("全屏查看工具详情")
+                }
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
 
             if expanded {
                 Divider().opacity(0.35)
@@ -764,7 +799,7 @@ struct ToolCardView: View {
                                     Text("全屏详情")
                                 }
                                 .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(appearance.accent)
                             }
                             .buttonStyle(.plain)
                         }

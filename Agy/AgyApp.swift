@@ -58,28 +58,66 @@ struct RootView: View {
                 }
             }
 
-            if appLock.isLocked {
-                AppLockOverlay()
+            if appLock.isLocked || appLock.isPrivacyShieldActive {
+                AppLockOverlay(privacyShieldOnly: !appLock.isLocked)
                     .transition(.opacity)
                     .zIndex(99)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: appLock.isLocked)
+        .onAppear {
+            syncGlobalOverlays()
+        }
+        .onChange(of: appLock.isLocked) { _ in
+            syncGlobalOverlays()
+        }
+        .onChange(of: appLock.isPrivacyShieldActive) { _ in
+            syncGlobalOverlays()
+        }
+        .onChange(of: state.appearanceMode) { mode in
+            GlobalOverlayWindowManager.shared.updateInterfaceStyle(mode: mode)
+        }
+        .onChange(of: state.toast) { text in
+            GlobalOverlayWindowManager.shared.updateToast(text)
+        }
         .task {
             guard !loaded else { return }
             loaded = true
+            syncGlobalOverlays()
             await state.bootstrap()
             state.startRunningPoller()
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .background {
+            switch phase {
+            case .inactive:
+                appLock.activatePrivacyShieldIfNeeded()
+                syncGlobalOverlays()
+            case .background:
                 appLock.lockIfNeeded()
+                syncGlobalOverlays()
                 state.appEnteredBackground()
-                return
+            case .active:
+                appLock.clearPrivacyShield()
+                syncGlobalOverlays()
+                if appLock.isLocked && !appLock.isAuthenticating {
+                    Task { await appLock.unlock() }
+                }
+                guard loaded, state.isLoggedIn else { return }
+                Task { await state.appBecameActive() }
+            @unknown default:
+                break
             }
-            guard phase == .active, loaded, state.isLoggedIn else { return }
-            Task { await state.appBecameActive() }
         }
+    }
+
+    private func syncGlobalOverlays() {
+        GlobalOverlayWindowManager.shared.updateInterfaceStyle(mode: state.appearanceMode)
+        GlobalOverlayWindowManager.shared.updateLockOverlay(
+            appLock: appLock,
+            showLocked: appLock.isLocked,
+            privacyShieldOnly: appLock.isPrivacyShieldActive
+        )
+        GlobalOverlayWindowManager.shared.updateToast(state.toast)
     }
 
     private var splash: some View {

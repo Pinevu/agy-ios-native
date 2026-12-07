@@ -303,6 +303,8 @@ struct ChatView: View {
     @State private var chatSearchIndex = 0
     @FocusState private var chatSearchFocused: Bool
     @State private var mentionHits: [FSSearchHit] = []
+    @State private var isSearchingMentions = false
+    @State private var activeMentionQuery: String? = nil
     @State private var mentionDebounce: Task<Void, Never>? = nil
 
     /// 孤立本地输入草稿，避免打字时整张消息列表重算
@@ -315,8 +317,9 @@ struct ChatView: View {
     @State private var editingItem: ChatItem?
     @State private var editingPaths: [String] = []
 
-    /// 仅折叠「已完成历史轮次」（最后一条用户消息之前）的连续 {.note, .tool} 链。
-    /// 当前轮次（尤其任务执行中）绝不中途合并或收缩高度，彻底杜绝 LazyVStack 高度塌陷导致的白屏。
+    /// 折叠连续 {.note, .tool} 链：
+    /// - 历史已完成轮次（或当前轮次结束后且已有正文回复）：折叠为单行「已完成 N 个步骤」胶囊
+    /// - 当前运行中/最新轮次（连续 2+ 工具）：走 ToolGroupView(isLiveGroup: true)，保留最近 3 步可见、自动折叠更早步骤
     private var displayUnits: [ChatDisplayUnit] {
         let items = state.items.filter {
             if case .usage = $0.kind { return false }
@@ -330,16 +333,28 @@ struct ChatView: View {
         var out: [ChatDisplayUnit] = []
         var i = 0
         while i < items.count {
-            if i < foldBoundary && isToolOrNote(items[i].kind) {
+            if isToolOrNote(items[i].kind) {
+                let inHistory = i < foldBoundary
+                let limit = inHistory ? foldBoundary : items.count
                 var j = i
                 var toolCount = 0
-                while j < foldBoundary && isToolOrNote(items[j].kind) {
+                while j < limit && isToolOrNote(items[j].kind) {
                     if case .tool = items[j].kind { toolCount += 1 }
                     j += 1
                 }
                 if toolCount >= 2 {
                     let slice = Array(items[i..<j])
-                    out.append(.toolGroup(id: slice[0].id, items: slice, isLiveGroup: false))
+                    let isLiveGroup: Bool
+                    if inHistory {
+                        isLiveGroup = false
+                    } else {
+                        let hasTrailingAssistant = j < items.count && items[j...].contains {
+                            if case .assistant = $0.kind { return true }
+                            return false
+                        }
+                        isLiveGroup = state.isCurrentTaskRunning || !hasTrailingAssistant
+                    }
+                    out.append(.toolGroup(id: slice[0].id, items: slice, isLiveGroup: isLiveGroup))
                     i = j
                     continue
                 }
@@ -441,26 +456,7 @@ struct ChatView: View {
                 .id(page)
                 .zIndex(5)
             }
-
-            if let t = state.toast {
-                VStack {
-                    Spacer()
-                    Text(t)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().stroke(Color(.separator).opacity(0.28), lineWidth: 0.5))
-                        .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
-                        .padding(.bottom, 108)
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                .allowsHitTesting(false)
-                .zIndex(999)
-            }
         }
-        .animation(.easeInOut(duration: 0.2), value: state.toast)
         .animation(.easeOut(duration: 0.24), value: showDrawer)
         .onAppear {
             input = state.savedDraft(for: state.currentSession?.id)
@@ -472,6 +468,8 @@ struct ChatView: View {
             chatSearchQuery = ""
             chatSearchIndex = 0
             mentionHits = []
+            isSearchingMentions = false
+            activeMentionQuery = nil
             input = state.savedDraft(for: newSid)
         }
         .onChange(of: input) { newVal in
@@ -789,7 +787,7 @@ struct ChatView: View {
                     jumpToRunning(rt)
                 }
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(appearance.accent)
                 .buttonStyle(.plain)
             }
 
@@ -847,10 +845,10 @@ struct ChatView: View {
                     if let eff = state.effortDisplayBadge {
                         Text(eff)
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(appearance.accent)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            .background(appearance.accent.opacity(0.12), in: Capsule())
                     }
 
                     Image(systemName: "chevron.down")
@@ -1443,7 +1441,7 @@ struct ChatView: View {
                 Circle()
                     .fill(
                         RadialGradient(
-                            colors: [Color.accentColor.opacity(0.16), Color.accentColor.opacity(0.0)],
+                            colors: [appearance.accent.opacity(0.16), appearance.accent.opacity(0.0)],
                             center: .center,
                             startRadius: 10,
                             endRadius: 56
@@ -1467,7 +1465,7 @@ struct ChatView: View {
                 Text("有什么可以帮你的？")
                     .font(.system(size: 21, weight: .semibold))
                     .foregroundStyle(.primary)
-                Text("输入 / 唤出技能与 MCP，或直接发送任务")
+                Text("输入 / 唤出指令与终端，输入 @ 引用工作区文件")
                     .font(.system(size: 13.5))
                     .foregroundStyle(.secondary)
             }
@@ -1549,7 +1547,7 @@ struct ChatView: View {
     private var undoTransferBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "arrow.uturn.backward.circle.fill")
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(appearance.accent)
             Text("草稿已转移到此会话")
                 .font(.system(size: 12.5))
             Spacer()
@@ -1559,11 +1557,11 @@ struct ChatView: View {
                 }
             }
             .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(appearance.accent)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(Color.accentColor.opacity(0.09))
+        .background(appearance.accent.opacity(0.09))
     }
 
     // MARK: - 输入栏（支持原生语音波形 + 草稿转移 + 下滑收键盘）
@@ -1606,6 +1604,66 @@ struct ChatView: View {
     private var slashMenuItems: [SlashMenuItem] {
         guard let q = activeSlashQuery else { return [] }
         var all: [SlashMenuItem] = [
+            SlashMenuItem(
+                id: "cmd-files",
+                trigger: "/files",
+                title: "VPS 工作区文件浏览器",
+                subtitle: "浏览、编辑、预览文件或一键 @引用到对话",
+                icon: "folder.fill",
+                tag: "工具",
+                tagColor: .blue
+            ) {
+                input = ""
+                dismissKeyboard()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                    chatToolSheet = .fileBrowser
+                }
+            },
+            SlashMenuItem(
+                id: "cmd-terminal",
+                trigger: "/terminal",
+                title: "VPS 远程交互终端",
+                subtitle: "执行 Bash 命令、保持目录并一键发给 AI 排查",
+                icon: "terminal.fill",
+                tag: "工具",
+                tagColor: .green
+            ) {
+                input = ""
+                dismissKeyboard()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                    chatToolSheet = .terminal
+                }
+            },
+            SlashMenuItem(
+                id: "cmd-usage",
+                trigger: "/usage",
+                title: "本会话 Token 与工具统计",
+                subtitle: "查看输入/输出/思考/缓存 Token 与工具耗时分解",
+                icon: "chart.bar.xaxis",
+                tag: "统计",
+                tagColor: .teal
+            ) {
+                input = ""
+                dismissKeyboard()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                    chatToolSheet = .sessionUsage
+                }
+            },
+            SlashMenuItem(
+                id: "cmd-share",
+                trigger: "/share",
+                title: "生成对话分享长图",
+                subtitle: "勾选任意问答回合渲染高清浅色/深色海报",
+                icon: "photo.on.rectangle.angled",
+                tag: "分享",
+                tagColor: .purple
+            ) {
+                input = ""
+                dismissKeyboard()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                    chatToolSheet = .shareCard
+                }
+            },
             SlashMenuItem(
                 id: "cmd-account",
                 trigger: "/account",
@@ -1851,14 +1909,23 @@ struct ChatView: View {
         }
     }
 
-    // MARK: - @ 工作区文件提及补全（对标 OpenMinis MentionMenu）
+    // MARK: - @ 工作区文件提及补全（对标 OpenMinis MentionMenu，兼容中文紧接 @ 触发并避开邮箱地址）
+
+    private func isEmailLikePrefix(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+        let v = scalar.value
+        return (v >= 0x30 && v <= 0x39)
+            || (v >= 0x41 && v <= 0x5A)
+            || (v >= 0x61 && v <= 0x7A)
+            || v == 0x2E || v == 0x5F || v == 0x2D || v == 0x2B
+    }
 
     private func activeMentionToken(in text: String) -> String? {
         guard !text.hasPrefix("/") else { return nil }
         guard let lastAt = text.lastIndex(of: "@") else { return nil }
         if lastAt > text.startIndex {
             let prev = text[text.index(before: lastAt)]
-            if !prev.isWhitespace && !prev.isNewline { return nil }
+            if isEmailLikePrefix(prev) { return nil }
         }
         let after = text[text.index(after: lastAt)...]
         if after.contains(where: { $0.isWhitespace || $0.isNewline }) { return nil }
@@ -1869,17 +1936,22 @@ struct ChatView: View {
     private func scheduleMentionSearch(for text: String) {
         mentionDebounce?.cancel()
         guard let token = activeMentionToken(in: text) else {
+            activeMentionQuery = nil
+            isSearchingMentions = false
             if !mentionHits.isEmpty { mentionHits = [] }
             return
         }
+        activeMentionQuery = token
+        isSearchingMentions = true
         mentionDebounce = Task {
-            try? await Task.sleep(nanoseconds: 180_000_000)
+            try? await Task.sleep(nanoseconds: 160_000_000)
             guard !Task.isCancelled else { return }
             let hits = (try? await APIClient.shared.fsSearch(query: token)) ?? []
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 if activeMentionToken(in: input) == token {
                     mentionHits = hits
+                    isSearchingMentions = false
                 }
             }
         }
@@ -1892,6 +1964,8 @@ struct ChatView: View {
             appendMentionPath(hit.path)
         }
         mentionHits = []
+        activeMentionQuery = nil
+        isSearchingMentions = false
     }
 
     private func appendMentionPath(_ path: String) {
@@ -1903,48 +1977,86 @@ struct ChatView: View {
     @ViewBuilder
     private var fileMentionBar: some View {
         let visibleHits = Array(mentionHits.prefix(8))
-        if !visibleHits.isEmpty {
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(visibleHits) { hit in
-                        let icon = MessageRow.fileIconInfo(for: hit.name)
-                        Button {
-                            applyMentionHit(hit)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: icon.symbol)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(icon.color)
-                                    .frame(width: 24, height: 24)
-                                    .background(icon.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        if activeMentionQuery != nil && (!visibleHits.isEmpty || isSearchingMentions || !(activeMentionQuery ?? "").isEmpty) {
+            VStack(spacing: 0) {
+                if !visibleHits.isEmpty {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(visibleHits) { hit in
+                                let icon = MessageRow.fileIconInfo(for: hit.name)
+                                Button {
+                                    applyMentionHit(hit)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: icon.symbol)
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundStyle(icon.color)
+                                            .frame(width: 24, height: 24)
+                                            .background(icon.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(hit.name)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(hit.relPath)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(hit.name)
+                                                .font(.system(size: 13.5, weight: .semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text(hit.relPath)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+
+                                        Spacer(minLength: 4)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
 
-                                Spacer(minLength: 4)
+                                if hit.id != visibleHits.last?.id {
+                                    Divider().opacity(0.3).padding(.leading, 48)
+                                }
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if hit.id != visibleHits.last?.id {
-                            Divider().opacity(0.3).padding(.leading, 48)
                         }
                     }
+                    .frame(maxHeight: min(CGFloat(visibleHits.count) * 50, 220))
+                } else if isSearchingMentions {
+                    HStack(spacing: 8) {
+                        ProgressView().scaleEffect(0.72)
+                        Text("正在检索工作区文件…")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                } else {
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                        Text("未找到匹配「\(activeMentionQuery ?? "")」的文件")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("浏览目录") {
+                            activeMentionQuery = nil
+                            mentionHits = []
+                            dismissKeyboard()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                                chatToolSheet = .fileBrowser
+                            }
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(appearance.accent)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                 }
             }
-            .frame(maxHeight: min(CGFloat(visibleHits.count) * 50, 220))
             .background(Color(.secondarySystemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
@@ -1979,7 +2091,7 @@ struct ChatView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(appearance.accent)
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
                 .padding(.bottom, 2)
@@ -2031,7 +2143,7 @@ struct ChatView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.accentColor.opacity(0.07))
+                .background(appearance.accent.opacity(0.07))
             }
 
             // 附件预览
@@ -2134,15 +2246,16 @@ struct ChatView: View {
                 .disabled(state.isUploadingAttachments || isImportingFiles)
                 .accessibilityLabel("添加附件")
 
+                let composerFontSize = max(14.5, min(20, appearance.bodySize))
                 TextField("", text: $input, axis: .vertical)
-                    .font(.system(size: 16.5))
+                    .font(.system(size: composerFontSize))
                     .lineLimit(1...5)
                     .focused($inputFocused)
                     .padding(.vertical, 9)
                     .overlay(alignment: .leading) {
                         if input.isEmpty {
                             Text("询问 Antigravity")
-                                .font(.system(size: 16.5))
+                                .font(.system(size: composerFontSize))
                                 .foregroundStyle(Color(.placeholderText))
                                 .allowsHitTesting(false)
                         }
@@ -2327,13 +2440,13 @@ struct ChatView: View {
                     _ = speech.stopRecording()
                 }
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(appearance.accent)
                 .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(speech.isTranscribing ? Color.accentColor.opacity(0.08) : Color.red.opacity(0.06))
+        .background(speech.isTranscribing ? appearance.accent.opacity(0.08) : Color.red.opacity(0.06))
     }
 
     private var isQueueMode: Bool {
@@ -2561,10 +2674,10 @@ struct ChatView: View {
                                 } label: {
                                     Text(opt.label)
                                         .font(.system(size: 12, weight: selected ? .semibold : .regular, design: .monospaced))
-                                        .foregroundStyle(selected ? .white : .primary)
+                                        .foregroundStyle(selected ? appearance.onAccent : .primary)
                                         .padding(.horizontal, 11)
                                         .padding(.vertical, 5)
-                                        .background(selected ? Color.accentColor : Color(.secondarySystemBackground), in: Capsule())
+                                        .background(selected ? appearance.accent : Color(.secondarySystemBackground), in: Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -2597,7 +2710,7 @@ struct ChatView: View {
                                 if state.model == m.id {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(appearance.accent)
                                 }
                             }
                             .padding(.horizontal, 18)
@@ -2699,7 +2812,7 @@ struct ChatView: View {
                                 Spacer(minLength: 4)
                                 Image(systemName: "play.circle.fill")
                                     .font(.system(size: 20))
-                                    .foregroundStyle(entry.independentPool ? Color.accentColor : Color.secondary)
+                                    .foregroundStyle(entry.independentPool ? appearance.accent : Color.secondary)
                             }
                             .padding(.horizontal, 18)
                             .frame(height: 58)
@@ -2851,7 +2964,7 @@ struct ChatView: View {
                             Text("添加或管理 Google 账号")
                                 .font(.system(size: 14.5, weight: .medium))
                         }
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(appearance.accent)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
                     }

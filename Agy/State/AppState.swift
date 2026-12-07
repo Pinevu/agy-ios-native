@@ -114,6 +114,7 @@ final class AppState: ObservableObject {
     var sessionModels: [String: String] = [:]
     var hasLoadedRemoteModels = false
     @Published var toast: String?
+    private var toastSeq: Int = 0
     @Published var loadingSession: String?
 
     @Published var appearanceMode: String =
@@ -750,10 +751,16 @@ final class AppState: ObservableObject {
     // MARK: - 提示与小组件快照同步
 
     func showToast(_ s: String) {
+        toastSeq &+= 1
+        let seq = toastSeq
         toast = s
+        GlobalOverlayWindowManager.shared.updateToast(s)
         Task {
             try? await Task.sleep(nanoseconds: 2_400_000_000)
-            if toast == s { toast = nil }
+            if toastSeq == seq {
+                toast = nil
+                GlobalOverlayWindowManager.shared.updateToast(nil)
+            }
         }
     }
 

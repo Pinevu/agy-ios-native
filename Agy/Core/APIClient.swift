@@ -669,14 +669,17 @@ final class APIClient {
         }
     }
 
-    // MARK: - VPS 工作区文件管理 & 远程终端（v2.7.0）
+    // MARK: - VPS 工作区文件管理 & 远程终端（v2.8.0）
 
-    func fsList(path: String? = nil) async throws -> FSListResponse {
-        var q: [URLQueryItem]? = nil
+    func fsList(path: String? = nil, query: String? = nil) async throws -> FSListResponse {
+        var q: [URLQueryItem] = []
         if let path, !path.isEmpty {
-            q = [URLQueryItem(name: "path", value: path)]
+            q.append(URLQueryItem(name: "path", value: path))
         }
-        return try await send("api/fs/list", queryItems: q, timeout: 15, as: FSListResponse.self)
+        if let query, !query.isEmpty {
+            q.append(URLQueryItem(name: "q", value: query))
+        }
+        return try await send("api/fs/list", queryItems: q.isEmpty ? nil : q, timeout: 15, as: FSListResponse.self)
     }
 
     func fsRead(path: String) async throws -> FSReadResponse {
@@ -688,8 +691,10 @@ final class APIClient {
         )
     }
 
-    func fsWrite(path: String, content: String) async throws -> FSWriteResponse {
-        let body = try JSONSerialization.data(withJSONObject: ["path": path, "content": content])
+    func fsWrite(path: String, content: String, createOnly: Bool = false) async throws -> FSWriteResponse {
+        var payload: [String: Any] = ["path": path, "content": content]
+        if createOnly { payload["create_only"] = true }
+        let body = try JSONSerialization.data(withJSONObject: payload)
         return try await send("api/fs/write", method: "POST", body: body, timeout: 25, as: FSWriteResponse.self)
     }
 
@@ -712,26 +717,37 @@ final class APIClient {
         return r.items ?? []
     }
 
+    /// 流式下载远端文件至临时磁盘文件（零整文件内存缓冲，安全支持百兆大文件）
     func downloadRemoteFile(path: String) async throws -> URL {
         guard let url = imageURL(path: path, width: 0) else {
             throw APIError.server("无效文件路径")
         }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 120
+        req.timeoutInterval = 180
         if let t = token, !t.isEmpty {
             req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
         }
-        let (data, resp) = try await uploadSession.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw APIError.server("无响应") }
-        if http.statusCode == 401 { throw APIError.unauthorized }
+        let (tempURL, resp) = try await uploadSession.download(for: req)
+        let fm = FileManager.default
+        guard let http = resp as? HTTPURLResponse else {
+            try? fm.removeItem(at: tempURL)
+            throw APIError.server("无响应")
+        }
+        if http.statusCode == 401 {
+            try? fm.removeItem(at: tempURL)
+            throw APIError.unauthorized
+        }
         if http.statusCode >= 400 {
-            let msg = (try? decoder.decode(ErrorBody.self, from: data))?.error ?? "HTTP \(http.statusCode)"
+            let errData = (try? Data(contentsOf: tempURL)) ?? Data()
+            try? fm.removeItem(at: tempURL)
+            let msg = (try? decoder.decode(ErrorBody.self, from: errData))?.error ?? "HTTP \(http.statusCode)"
             throw APIError.server(msg)
         }
         let name = (path as NSString).lastPathComponent.isEmpty ? "download.bin" : (path as NSString).lastPathComponent
-        let dest = FileManager.default.temporaryDirectory
+        let dest = fm.temporaryDirectory
             .appendingPathComponent("agy_dl_\(UUID().uuidString.prefix(6))_\(name)")
-        try data.write(to: dest, options: .atomic)
+        try? fm.removeItem(at: dest)
+        try fm.moveItem(at: tempURL, to: dest)
         return dest
     }
 

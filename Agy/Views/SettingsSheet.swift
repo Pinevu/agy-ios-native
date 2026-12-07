@@ -96,7 +96,7 @@ struct SettingsSheet: View {
 
                             Text("切换")
                                 .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(appearance.accent)
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.tertiary)
@@ -219,8 +219,7 @@ struct SettingsSheet: View {
                         settingsRow(
                             title: "聊天字号",
                             icon: "textformat.size",
-                            tint: .blue,
-                            badge: appearance.fontScale.label
+                            tint: .blue
                         )
                     }
 
@@ -230,6 +229,7 @@ struct SettingsSheet: View {
                                 title: "主题强调色",
                                 icon: "paintpalette.fill",
                                 tint: appearance.accentTheme.color,
+                                iconColor: appearance.onAccent,
                                 badge: appearance.accentTheme.label
                             )
                         }
@@ -271,12 +271,13 @@ struct SettingsSheet: View {
                 }
 
                 // 4. 灵动岛与隐私安全
-                Section("灵动岛与隐私安全") {
+                Section {
                     Toggle(isOn: $state.liveActivityEnabled) {
                         settingsRow(
                             title: "任务灵动岛",
                             icon: "capsule.inset.filled",
-                            tint: .blue
+                            tint: .blue,
+                            badge: AgySharedStore.hasEmbeddedWidgetExtension ? nil : "当前包已剥离"
                         )
                     }
 
@@ -328,6 +329,13 @@ struct SettingsSheet: View {
                             icon: appLock.biometryIcon,
                             tint: .green
                         )
+                    }
+                } header: {
+                    Text("灵动岛与隐私安全")
+                } footer: {
+                    if !AgySharedStore.hasEmbeddedWidgetExtension {
+                        Text("当前安装的签名包未包含 Widget 扩展（个人单包签名已剥离 PlugIns），灵动岛与桌面小组件不可用；本地任务完成通知与生物识别应用锁可正常使用。")
+                            .font(.system(size: 11.5))
                     }
                 }
 
@@ -441,6 +449,7 @@ struct SettingsSheet: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
+                            capTag("灵动岛扩展", active: AgySharedStore.hasEmbeddedWidgetExtension)
                             capTag("App Group", active: AgySharedStore.resolvedAppGroupId != nil)
                             capTag("大内存上限", active: info.hasIncreasedMemory)
                             capTag("时效通知", active: info.hasTimeSensitiveNotifications)
@@ -563,6 +572,19 @@ struct SettingsSheet: View {
         }
     }
 
+    private func normalizedInstanceURL(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        guard !trimmed.isEmpty,
+              let parsed = URL(string: trimmed),
+              let scheme = parsed.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = parsed.host, !host.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     private func importConfigBackup() {
         NativeDocumentPicker.shared.present(allowsMultipleSelection: false) { urls in
             guard let url = urls.first else { return }
@@ -574,43 +596,67 @@ struct SettingsSheet: View {
                     state.showToast("备份文件格式无效")
                     return
                 }
-                var restoredCount = 0
-                if let mode = obj["appearance_mode"] as? String {
+                var restoredSettings = 0
+                var addedInstances = 0
+                let validModes: Set<String> = ["system", "light", "dark"]
+                if let mode = obj["appearance_mode"] as? String, validModes.contains(mode) {
                     state.appearanceMode = mode
-                    restoredCount += 1
+                    restoredSettings += 1
                 }
                 if let fs = obj["font_scale"] as? Int, let lv = FontScaleLevel(rawValue: fs) {
                     appearance.fontScale = lv
-                    restoredCount += 1
+                    restoredSettings += 1
                 }
                 if let at = obj["accent_theme"] as? String, let th = AccentTheme(rawValue: at) {
                     appearance.accentTheme = th
-                    restoredCount += 1
+                    restoredSettings += 1
                 }
                 if let la = obj["live_activity_enabled"] as? Bool {
                     state.liveActivityEnabled = la
+                    restoredSettings += 1
                 }
                 if let lp = obj["live_activity_privacy"] as? Bool {
                     state.liveActivityPrivacyMode = lp
+                    restoredSettings += 1
                 }
                 if let rawInsts = obj["instances"] as? [[String: Any]] {
-                    var added = 0
+                    var existingNorm = Set(state.instances.compactMap { normalizedInstanceURL($0.url)?.lowercased() })
+                    var existingIds = Set(state.instances.map(\.id))
                     for item in rawInsts {
-                        guard let name = item["name"] as? String,
-                              let u = item["url"] as? String,
-                              !u.isEmpty else { continue }
-                        if !state.instances.contains(where: { $0.url == u }) {
-                            let id = (item["id"] as? String) ?? UUID().uuidString
-                            state.instances.append(AppState.Instance(id: id, name: name, url: u))
-                            added += 1
+                        guard let rawUrl = item["url"] as? String,
+                              let normUrl = normalizedInstanceURL(rawUrl) else { continue }
+                        let key = normUrl.lowercased()
+                        guard !existingNorm.contains(key) else { continue }
+                        let rawName = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let name = rawName.isEmpty ? (URL(string: normUrl)?.host ?? normUrl) : rawName
+                        var candId = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if candId.isEmpty || existingIds.contains(candId) {
+                            candId = UUID().uuidString
                         }
+                        state.instances.append(AppState.Instance(id: candId, name: name, url: normUrl))
+                        existingNorm.insert(key)
+                        existingIds.insert(candId)
+                        addedInstances += 1
                     }
-                    restoredCount += added
+                }
+                if let targetInstId = obj["current_instance_id"] as? String,
+                   let matched = state.instances.first(where: { $0.id == targetInstId }) {
+                    restoredSettings += 1
+                    if matched.id != state.currentInstanceId {
+                        Task { await state.switchInstance(matched) }
+                    }
                 }
                 if url.path.contains("/tmp/") {
                     try? FileManager.default.removeItem(at: url)
                 }
-                state.showToast("已恢复配置备份（含 \(restoredCount) 项设置/实例）")
+                let total = restoredSettings + addedInstances
+                if total == 0 {
+                    state.showToast("备份文件中未检测到可恢复的有效项")
+                } else if addedInstances > 0 {
+                    state.showToast("已恢复 \(restoredSettings) 项设置并新增 \(addedInstances) 个实例")
+                } else {
+                    state.showToast("已恢复 \(restoredSettings) 项客户端设置")
+                }
             } catch {
                 state.showToast("导入备份失败：\(error.localizedDescription)")
             }
@@ -631,11 +677,11 @@ struct SettingsSheet: View {
         .background(Color(.tertiarySystemFill), in: Capsule())
     }
 
-    private func settingsRow(title: String, icon: String, tint: Color, badge: String? = nil) -> some View {
+    private func settingsRow(title: String, icon: String, tint: Color, iconColor: Color = .white, badge: String? = nil) -> some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(iconColor)
                 .frame(width: 28, height: 28)
                 .background(tint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 

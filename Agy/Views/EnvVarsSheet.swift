@@ -5,6 +5,7 @@ import UIKit
 struct EnvVarsSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
     var embedded: Bool = false
     var onClose: (() -> Void)? = nil
 
@@ -58,7 +59,7 @@ struct EnvVarsSheet: View {
                         HStack(spacing: 10) {
                             Image(systemName: "eye.trianglebadge.exclamationmark")
                                 .font(.system(size: 16))
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(appearance.accent)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("隐私脱敏模式")
@@ -131,7 +132,7 @@ struct EnvVarsSheet: View {
                             } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: exists ? "checkmark.circle.fill" : "plus.circle")
-                                        .foregroundStyle(exists ? Color.green : Color.accentColor)
+                                        .foregroundStyle(exists ? Color.green : appearance.accent)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(preset.key)
                                             .font(.system(size: 13.5, weight: .semibold, design: .monospaced))

@@ -4,6 +4,7 @@ import SwiftUI
 struct JobsSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     @State private var editingJob: ScheduledJob?
     @State private var showCreate = false
@@ -109,10 +110,10 @@ struct JobsSheet: View {
             } label: {
                 Label("新建定时任务", systemImage: "plus")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(appearance.onAccent)
                     .padding(.horizontal, 18)
                     .frame(height: 40)
-                    .background(Color.accentColor, in: Capsule())
+                    .background(appearance.accent, in: Capsule())
             }
             .padding(.top, 6)
         }
@@ -162,7 +163,7 @@ struct JobsSheet: View {
                     } label: {
                         Text("看回放")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(appearance.accent)
                     }
                     .buttonStyle(.plain)
                 }
@@ -172,9 +173,9 @@ struct JobsSheet: View {
                 } label: {
                     Image(systemName: "play.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(appearance.onAccent)
                         .frame(width: 26, height: 26)
-                        .background(Color.accentColor, in: Circle())
+                        .background(appearance.accent, in: Circle())
                 }
                 .buttonStyle(.plain)
 
@@ -212,6 +213,7 @@ struct JobsSheet: View {
 struct JobEditorSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     let existing: ScheduledJob?
 
@@ -253,10 +255,10 @@ struct JobEditorSheet: View {
                                 } label: {
                                     Text(p.label)
                                         .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(cron == p.expr ? .white : .primary)
+                                        .foregroundStyle(cron == p.expr ? appearance.onAccent : .primary)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
-                                        .background(cron == p.expr ? Color.accentColor : Color(.secondarySystemBackground),
+                                        .background(cron == p.expr ? appearance.accent : Color(.secondarySystemBackground),
                                                     in: Capsule())
                                 }
                                 .buttonStyle(.plain)

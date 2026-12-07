@@ -1,11 +1,35 @@
 import SwiftUI
 import UIKit
 
+/// 带真实完成回调的相册保存助手（避免静默丢弃权限拒绝/写入失败错误）
+private final class PhotoAlbumSaver: NSObject {
+    private static var active: [ObjectIdentifier: PhotoAlbumSaver] = [:]
+    private let completion: (Error?) -> Void
+
+    init(completion: @escaping (Error?) -> Void) {
+        self.completion = completion
+    }
+
+    func save(_ image: UIImage) {
+        Self.active[ObjectIdentifier(self)] = self
+        UIImageWriteToSavedPhotosAlbum(image, self, #selector(handleSave(_:didFinishSavingWithError:contextInfo:)), nil)
+    }
+
+    @objc private func handleSave(_ image: UIImage, didFinishSavingWithError error: Error?, contextInfo: UnsafeRawPointer?) {
+        let cb = completion
+        Self.active.removeValue(forKey: ObjectIdentifier(self))
+        DispatchQueue.main.async {
+            cb(error)
+        }
+    }
+}
+
 /// 对标 OpenMinis ChatShareSelectionView + ChatTurnScreenshot：
 /// 自由勾选对话回合，使用 iOS 16 原生 ImageRenderer 生成高清品牌长图，一键保存相册或分享。
 struct ChatShareCardSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     struct ShareTurn: Identifiable {
         let id = UUID()
@@ -36,39 +60,42 @@ struct ChatShareCardSheet: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    // 顶部快捷操作栏
-                    HStack(spacing: 8) {
-                        Button("最近一轮") {
-                            if let last = turns.last { selectedIds = [last.id] }
+                    // 顶部快捷操作栏（横向可滚动，防止 iPhone SE 等窄屏按钮拥挤截断）
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Button("最近一轮") {
+                                if let last = turns.last { selectedIds = [last.id] }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button("全选 (\(turns.count))") {
+                                selectedIds = Set(turns.map(\.id))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                darkPoster.toggle()
+                            } label: {
+                                Label(darkPoster ? "深色卡片" : "浅色卡片", systemImage: darkPoster ? "moon.fill" : "sun.max.fill")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                includeBranding.toggle()
+                            } label: {
+                                Label(includeBranding ? "显示底栏" : "隐藏底栏", systemImage: includeBranding ? "checkmark.square.fill" : "square")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button("全选 (\(turns.count))") {
-                            selectedIds = Set(turns.map(\.id))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Spacer()
-
-                        Button {
-                            darkPoster.toggle()
-                        } label: {
-                            Label(darkPoster ? "深色卡片" : "浅色卡片", systemImage: darkPoster ? "moon.fill" : "sun.max.fill")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Toggle("底栏", isOn: $includeBranding)
-                            .labelsHidden()
-                        Text("底栏")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
 
                     Divider().opacity(0.4)
 
@@ -81,7 +108,7 @@ struct ChatShareCardSheet: View {
                                 HStack(alignment: .top, spacing: 11) {
                                     Image(systemName: picked ? "checkmark.circle.fill" : "circle")
                                         .font(.system(size: 20))
-                                        .foregroundStyle(picked ? Color.accentColor : Color(.tertiaryLabel))
+                                        .foregroundStyle(picked ? appearance.accent : Color(.tertiaryLabel))
                                         .padding(.top, 2)
 
                                     VStack(alignment: .leading, spacing: 4) {
@@ -111,35 +138,41 @@ struct ChatShareCardSheet: View {
                     }
                     .listStyle(.plain)
 
-                    // 底部操作栏
+                    // 底部操作栏（显式强调色 + 自适应前景色，彻底消除极简灰深色模式白底白字）
                     HStack(spacing: 12) {
                         Button {
                             renderAndSaveToPhotos()
                         } label: {
                             Label("保存到相册", systemImage: "square.and.arrow.down")
                                 .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(.primary)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
+                                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.plain)
                         .disabled(selectedTurns.isEmpty || isRendering)
+                        .opacity(selectedTurns.isEmpty || isRendering ? 0.5 : 1)
 
                         Button {
                             renderAndShare()
                         } label: {
-                            if isRendering {
-                                ProgressView().tint(.white)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
-                            } else {
-                                Label("分享长图 (\(selectedTurns.count))", systemImage: "square.and.arrow.up")
-                                    .font(.system(size: 14.5, weight: .semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
+                            Group {
+                                if isRendering {
+                                    ProgressView().tint(appearance.onAccent)
+                                } else {
+                                    Label("分享长图 (\(selectedTurns.count))", systemImage: "square.and.arrow.up")
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundStyle(appearance.onAccent)
+                                }
                             }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(appearance.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.plain)
                         .disabled(selectedTurns.isEmpty || isRendering)
+                        .opacity(selectedTurns.isEmpty || isRendering ? 0.5 : 1)
                     }
                     .padding(14)
                     .background(Color(.secondarySystemBackground))
@@ -212,64 +245,130 @@ struct ChatShareCardSheet: View {
         return out
     }
 
+    /// 限制单张长图最大回合数与总字符预算，防止超长会话位图爆内存崩溃
+    private func cappedTurnsForPoster(_ source: [ShareTurn]) -> (turns: [ShareTurn], truncated: Bool) {
+        let maxTurns = 15
+        let maxTotalChars = 12_000
+        var out: [ShareTurn] = []
+        var used = 0
+        var truncated = source.count > maxTurns
+
+        for turn in source.prefix(maxTurns) {
+            let remain = maxTotalChars - used
+            if remain <= 200 {
+                truncated = true
+                break
+            }
+            let u = turn.userText.count > 800 ? String(turn.userText.prefix(800)) + "…" : turn.userText
+            let aBudget = max(400, min(3200, remain - u.count))
+            let a: String
+            if turn.assistantText.count > aBudget {
+                a = String(turn.assistantText.prefix(aBudget)) + "\n\n……（单轮较长已节选）"
+                truncated = true
+            } else {
+                a = turn.assistantText
+            }
+            out.append(ShareTurn(index: turn.index, userText: u, assistantText: a, toolCount: turn.toolCount))
+            used += u.count + a.count
+        }
+        return (out, truncated)
+    }
+
     @MainActor
     private func renderCardImage() -> UIImage? {
+        let capped = cappedTurnsForPoster(selectedTurns)
         let cardView = SharePosterView(
             title: state.currentSession.map { state.title(of: $0) } ?? "Antigravity 对话",
             modelName: state.currentModelName,
-            turns: selectedTurns,
+            turns: capped.turns,
+            truncatedNotice: capped.truncated,
             includeBranding: includeBranding,
-            darkTheme: darkPoster
+            darkTheme: darkPoster,
+            accentTheme: appearance.accentTheme
         )
+        .environment(\.colorScheme, darkPoster ? .dark : .light)
+
         let renderer = ImageRenderer(content: cardView)
         renderer.scale = 2.0
         return renderer.uiImage
     }
 
     private func renderAndSaveToPhotos() {
+        guard !isRendering else { return }
         isRendering = true
-        defer { isRendering = false }
-        guard let img = renderCardImage() else {
-            state.showToast("长图渲染失败")
-            return
+        Task { @MainActor in
+            await Task.yield()
+            guard let img = renderCardImage() else {
+                isRendering = false
+                state.showToast("长图渲染失败")
+                return
+            }
+            let saver = PhotoAlbumSaver { err in
+                isRendering = false
+                if let err {
+                    state.showToast("保存相册失败，请检查相册写入权限（\(err.localizedDescription)）")
+                } else {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    state.showToast("已保存高清长图到相册")
+                    dismiss()
+                }
+            }
+            saver.save(img)
         }
-        UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        state.showToast("已保存高清长图到相册")
-        dismiss()
     }
 
     private func renderAndShare() {
+        guard !isRendering else { return }
         isRendering = true
-        defer { isRendering = false }
-        guard let img = renderCardImage(), let png = img.pngData() else {
-            state.showToast("长图渲染失败")
-            return
-        }
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Antigravity_Share_\(Int(Date().timeIntervalSince1970)).png")
-        do {
-            try png.write(to: url, options: .atomic)
-            shareImageURL = url
-        } catch {
-            state.showToast("导出失败：\(error.localizedDescription)")
+        Task { @MainActor in
+            await Task.yield()
+            guard let img = renderCardImage() else {
+                isRendering = false
+                state.showToast("长图渲染失败")
+                return
+            }
+            let png = await Task.detached(priority: .userInitiated) {
+                img.pngData()
+            }.value
+            isRendering = false
+            guard let png else {
+                state.showToast("长图编码失败")
+                return
+            }
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("Antigravity_Share_\(Int(Date().timeIntervalSince1970)).png")
+            do {
+                try png.write(to: url, options: .atomic)
+                shareImageURL = url
+            } catch {
+                state.showToast("导出失败：\(error.localizedDescription)")
+            }
         }
     }
 }
 
-/// 离屏渲染的精美长图海报布局（支持 Markdown 排版 + 浅色/深色双风格，纯 SwiftUI 零异步布局空白）
+/// 离屏渲染的精美长图海报布局（同步支持 Markdown + 行内数学公式 Unicode 化 + 主题强调色 + 浅/深双色方案）
 private struct SharePosterView: View {
     let title: String
     let modelName: String
     let turns: [ChatShareCardSheet.ShareTurn]
+    let truncatedNotice: Bool
     let includeBranding: Bool
     let darkTheme: Bool
+    let accentTheme: AccentTheme
+
+    private var posterAccent: Color {
+        if accentTheme == .graphite {
+            return darkTheme ? Color(red: 0.86, green: 0.88, blue: 0.92) : Color(red: 0.18, green: 0.20, blue: 0.24)
+        }
+        return accentTheme.color
+    }
 
     private var bgColor: Color { darkTheme ? Color(red: 0.09, green: 0.10, blue: 0.12) : Color.white }
     private var primaryInk: Color { darkTheme ? Color(red: 0.93, green: 0.94, blue: 0.96) : Color(red: 0.12, green: 0.13, blue: 0.16) }
     private var secondaryInk: Color { darkTheme ? Color(red: 0.62, green: 0.65, blue: 0.72) : Color(red: 0.45, green: 0.47, blue: 0.52) }
     private var codeBg: Color { darkTheme ? Color.white.opacity(0.08) : Color(red: 0.95, green: 0.96, blue: 0.98) }
-    private var bubbleBg: Color { darkTheme ? Color.blue.opacity(0.24) : Color.blue.opacity(0.11) }
+    private var bubbleBg: Color { darkTheme ? posterAccent.opacity(0.22) : posterAccent.opacity(0.11) }
     private var bubbleInk: Color { darkTheme ? Color.white : Color(red: 0.08, green: 0.12, blue: 0.22) }
 
     var body: some View {
@@ -313,15 +412,18 @@ private struct SharePosterView: View {
                     }
 
                     if !turn.assistantText.isEmpty {
-                        let clipped = turn.assistantText.count > 4000
-                            ? String(turn.assistantText.prefix(4000)) + "\n\n……（内容较长已节选）"
-                            : turn.assistantText
-                        posterMarkdown(clipped)
+                        posterMarkdown(turn.assistantText)
                     }
                 }
                 if turn.id != turns.last?.id {
                     Divider().opacity(darkTheme ? 0.18 : 0.25)
                 }
+            }
+
+            if truncatedNotice {
+                Text("提示：因所选对话较长，海报已自动节选关键内容以保证清晰度。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(secondaryInk)
             }
 
             if includeBranding {
@@ -377,7 +479,7 @@ private struct SharePosterView: View {
                     }
                 case .quote(let t):
                     HStack(alignment: .top, spacing: 8) {
-                        RoundedRectangle(cornerRadius: 1.5).fill(Color.blue.opacity(0.6)).frame(width: 3)
+                        RoundedRectangle(cornerRadius: 1.5).fill(posterAccent.opacity(0.65)).frame(width: 3)
                         posterInline(t, size: 13.5, weight: .regular, color: secondaryInk)
                     }
                 case .code(let lang, let code):
@@ -420,12 +522,36 @@ private struct SharePosterView: View {
     }
 
     private func posterInline(_ text: String, size: CGFloat, weight: Font.Weight, color: Color? = nil) -> some View {
-        let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        let attr = (try? AttributedString(markdown: text, options: opts)) ?? AttributedString(text)
-        return Text(attr)
-            .font(.system(size: size, weight: weight))
+        let segs = InlineParser.parse(text)
+        var out = AttributedString()
+        let baseColor = color ?? primaryInk
+        for seg in segs {
+            switch seg {
+            case .text(let t, let bold, let code):
+                var a = AttributedString(t)
+                if code {
+                    a.font = .system(size: max(11.5, size - 1.5), design: .monospaced)
+                    a.foregroundColor = posterAccent
+                    a.backgroundColor = codeBg
+                } else {
+                    a.font = .system(size: size, weight: bold ? .semibold : weight)
+                    a.foregroundColor = baseColor
+                }
+                out.append(a)
+            case .math(let tex):
+                var a = AttributedString(LatexToUnicode.convert(tex))
+                a.font = .system(size: size + 0.5, design: .serif)
+                a.foregroundColor = baseColor
+                out.append(a)
+            case .image(let p):
+                var a = AttributedString("[\((p as NSString).lastPathComponent)]")
+                a.font = .system(size: max(11.5, size - 1.5), design: .monospaced)
+                a.foregroundColor = secondaryInk
+                out.append(a)
+            }
+        }
+        return Text(out)
             .lineSpacing(4)
-            .foregroundStyle(color ?? primaryInk)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

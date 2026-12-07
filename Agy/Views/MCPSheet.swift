@@ -5,6 +5,7 @@ import UIKit
 struct MCPSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
     var embedded: Bool = false
     var onClose: (() -> Void)? = nil
 
@@ -152,8 +153,8 @@ struct MCPSheet: View {
                                     .font(.system(size: 13, weight: .semibold))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
-                                    .background(Color.accentColor, in: Capsule())
-                                    .foregroundStyle(.white)
+                                    .background(appearance.accent, in: Capsule())
+                                    .foregroundStyle(appearance.onAccent)
                             }
                             .buttonStyle(.borderless)
 
@@ -274,10 +275,10 @@ struct MCPSheet: View {
                         Text("测试")
                             .font(.system(size: 11.5, weight: .medium))
                     }
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(appearance.accent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.1), in: Capsule())
+                    .background(appearance.accent.opacity(0.1), in: Capsule())
                 }
                 .buttonStyle(.borderless)
             }
@@ -330,10 +331,10 @@ struct MCPSheet: View {
                                     } else {
                                         Text("一键添加")
                                             .font(.system(size: 12.5, weight: .semibold))
-                                            .foregroundStyle(.white)
+                                            .foregroundStyle(appearance.onAccent)
                                             .padding(.horizontal, 11)
                                             .padding(.vertical, 5)
-                                            .background(Color.accentColor, in: Capsule())
+                                            .background(appearance.accent, in: Capsule())
                                     }
                                 }
                                 .buttonStyle(.borderless)
@@ -420,6 +421,7 @@ private struct KVPairDraft: Identifiable {
 private struct MCPFormSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     let existing: MCPServerItem?
 
@@ -683,10 +685,10 @@ private struct MCPFormSheet: View {
             } label: {
                 Text("$变量")
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(appearance.accent)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .background(appearance.accent.opacity(0.12), in: Capsule())
             }
             .buttonStyle(.borderless)
         }
@@ -865,6 +867,7 @@ private struct MCPJSONImportSheet: View {
 private struct MCPProbeSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     let server: MCPServerItem
     @State private var probing = true
@@ -925,7 +928,7 @@ private struct MCPProbeSheet: View {
                                         HStack {
                                             Image(systemName: "wrench.and.screwdriver")
                                                 .font(.system(size: 11.5))
-                                                .foregroundStyle(Color.accentColor)
+                                                .foregroundStyle(appearance.accent)
                                             Text(tool.name)
                                                 .font(.system(size: 14, weight: .semibold, design: .monospaced))
                                             Spacer()

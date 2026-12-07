@@ -7,6 +7,7 @@ import UIKit
 struct AccountsSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     var embedded: Bool = false
     var dismissOnSwitch: Bool = false
@@ -279,14 +280,14 @@ struct AccountsSheet: View {
                 HStack(spacing: 10) {
                     ZStack {
                         Circle()
-                            .fill(acct.active ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemFill))
+                            .fill(acct.active ? appearance.accent.opacity(0.16) : Color(.tertiarySystemFill))
                             .frame(width: 34, height: 34)
                         if switchingId == acct.id {
                             ProgressView().scaleEffect(0.75)
                         } else {
                             Image(systemName: acct.active ? "checkmark.circle.fill" : "person.crop.circle")
                                 .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(acct.active ? Color.accentColor : Color.secondary)
+                                .foregroundStyle(acct.active ? appearance.accent : Color.secondary)
                         }
                     }
 
@@ -300,10 +301,10 @@ struct AccountsSheet: View {
                             if acct.active {
                                 Text("当前")
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(appearance.onAccent)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
-                                    .background(Color.accentColor, in: Capsule())
+                                    .background(appearance.accent, in: Capsule())
                             }
 
                             if let plan = acct.plan, !plan.isEmpty, plan != "-" {
@@ -409,6 +410,7 @@ struct AccountsSheet: View {
 private struct OAuthLoginSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     @State private var sessionId: String? = nil
     @State private var authURL: URL? = nil
@@ -465,11 +467,14 @@ private struct OAuthLoginSheet: View {
                                 } label: {
                                     Label("在 App 内打开登录", systemImage: "safari.fill")
                                         .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(appearance.onAccent)
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 9)
+                                        .background(appearance.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(.plain)
                                 .disabled(isExpired)
+                                .opacity(isExpired ? 0.45 : 1)
 
                                 Button {
                                     UIApplication.shared.open(url)

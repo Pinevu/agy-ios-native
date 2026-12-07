@@ -4,6 +4,7 @@ import SwiftUI
 struct SkillsSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     @State private var tab = 0 // 0 = 已安装, 1 = 社区目录
     @State private var loadingInstalled = false
@@ -302,10 +303,10 @@ struct SkillsSheet: View {
                                 } label: {
                                     Text("安装")
                                         .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(appearance.onAccent)
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 5)
-                                        .background(Color.accentColor, in: Capsule())
+                                        .background(appearance.accent, in: Capsule())
                                 }
                                 .buttonStyle(.borderless)
                             }

@@ -14,7 +14,12 @@ struct FileBrowserSheet: View {
     @State private var parentPath: String? = nil
     @State private var roots: [FSRootItem] = []
     @State private var entries: [FSEntryItem] = []
+    @State private var totalCount: Int = 0
+    @State private var isTruncated: Bool = false
+    @State private var isCurrentDirWritable: Bool = true
     @State private var filterText: String = ""
+    @State private var serverFilterQuery: String = ""
+    @State private var filterSearchTask: Task<Void, Never>? = nil
     @State private var isLoading = false
     @State private var errorText: String? = nil
 
@@ -30,6 +35,23 @@ struct FileBrowserSheet: View {
     @State private var newFileName = ""
     @State private var deletingEntry: FSEntryItem? = nil
     @ObservedObject private var appearance = AppearanceSettings.shared
+
+    /// 最长匹配根目录高亮，避免 _uploads 同时点亮「工作区」与「上传文件」
+    private var activeRootPath: String? {
+        roots
+            .filter { currentPath == $0.path || currentPath.hasPrefix($0.path + "/") }
+            .max(by: { $0.path.count < $1.path.count })?
+            .path
+    }
+
+    private func canDelete(_ entry: FSEntryItem) -> Bool {
+        guard isCurrentDirWritable else { return false }
+        let p = entry.path.hasSuffix("/") ? String(entry.path.dropLast()) : entry.path
+        if roots.contains(where: { $0.path == p }) { return false }
+        if p == "/opt/agy-web" || p.hasPrefix("/opt/agy-web/") { return false }
+        if p.hasSuffix("/agy-web-run") || p.hasSuffix("/agy-web-run/_uploads") { return false }
+        return true
+    }
 
     private var filteredEntries: [FSEntryItem] {
         let kw = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -57,6 +79,16 @@ struct FileBrowserSheet: View {
                 await loadDir(initialPath)
             }
         }
+        .onChange(of: filterText) { newVal in
+            guard isTruncated || !serverFilterQuery.isEmpty else { return }
+            filterSearchTask?.cancel()
+            let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            filterSearchTask = Task {
+                try? await Task.sleep(nanoseconds: 240_000_000)
+                guard !Task.isCancelled else { return }
+                await loadDir(currentPath.isEmpty ? nil : currentPath, query: trimmed.isEmpty ? nil : trimmed)
+            }
+        }
         .sheet(item: $editingFile) { entry in
             RemoteFileEditorSheet(
                 entry: entry,
@@ -66,7 +98,7 @@ struct FileBrowserSheet: View {
                     if !embedded { dismiss() }
                 } : nil,
                 onSaved: {
-                    Task { await loadDir(currentPath) }
+                    Task { await loadDir(currentPath, query: serverFilterQuery.isEmpty ? nil : serverFilterQuery) }
                 }
             )
             .environmentObject(state)
@@ -144,7 +176,7 @@ struct FileBrowserSheet: View {
                 let target = (currentPath as NSString).appendingPathComponent(name)
                 Task {
                     do {
-                        let r = try await APIClient.shared.fsWrite(path: target, content: "")
+                        let r = try await APIClient.shared.fsWrite(path: target, content: "", createOnly: true)
                         if r.ok == true {
                             state.showToast("已创建 \(name)")
                             await loadDir(currentPath)
@@ -172,7 +204,7 @@ struct FileBrowserSheet: View {
                     do {
                         _ = try await APIClient.shared.fsDelete(path: entry.path)
                         state.showToast("已删除 \(entry.name)")
-                        await loadDir(currentPath)
+                        await loadDir(currentPath, query: serverFilterQuery.isEmpty ? nil : serverFilterQuery)
                     } catch {
                         state.showToast("删除失败：\(error.localizedDescription)")
                     }
@@ -185,13 +217,15 @@ struct FileBrowserSheet: View {
 
     private var contentBody: some View {
         VStack(spacing: 0) {
-            // 快捷根目录切换条
+            // 快捷根目录切换条（最长匹配唯一高亮）
             if !roots.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(roots) { root in
-                            let active = currentPath == root.path || currentPath.hasPrefix(root.path + "/")
+                            let active = root.path == activeRootPath
                             Button {
+                                filterText = ""
+                                serverFilterQuery = ""
                                 Task { await loadDir(root.path) }
                             } label: {
                                 HStack(spacing: 5) {
@@ -220,13 +254,15 @@ struct FileBrowserSheet: View {
             HStack(spacing: 8) {
                 if let p = parentPath {
                     Button {
+                        filterText = ""
+                        serverFilterQuery = ""
                         Task { await loadDir(p) }
                     } label: {
                         Image(systemName: "arrow.up.left")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(appearance.accent)
                             .frame(width: 26, height: 26)
-                            .background(Color.accentColor.opacity(0.12), in: Circle())
+                            .background(appearance.accent.opacity(0.12), in: Circle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -239,12 +275,37 @@ struct FileBrowserSheet: View {
 
                 Spacer(minLength: 4)
 
+                if !isCurrentDirWritable {
+                    Text("只读")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+
                 if isDownloading {
                     ProgressView().scaleEffect(0.72)
                 }
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 6)
+
+            if isTruncated {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(appearance.accent)
+                    Text("目录共 \(totalCount) 项，当前展示前 \(entries.count) 项；输入关键词可服务端实时检索")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(appearance.accent.opacity(0.07))
+            }
 
             Divider().opacity(0.4)
 
@@ -320,41 +381,45 @@ struct FileBrowserSheet: View {
                                     Label("下载 / 分享文件", systemImage: "square.and.arrow.up")
                                 }
                             }
-                            Button(role: .destructive) {
-                                deletingEntry = entry
-                            } label: {
-                                Label("删除", systemImage: "trash")
+                            if canDelete(entry) {
+                                Button(role: .destructive) {
+                                    deletingEntry = entry
+                                } label: {
+                                    Label(entry.isSymlink == true ? "移除软链接" : "删除", systemImage: "trash")
+                                }
                             }
                         }
                     }
                 }
                 .listStyle(.plain)
                 .refreshable {
-                    await loadDir(currentPath.isEmpty ? nil : currentPath)
+                    await loadDir(currentPath.isEmpty ? nil : currentPath, query: serverFilterQuery.isEmpty ? nil : serverFilterQuery)
                 }
             }
         }
-        .searchable(text: $filterText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "筛选当前目录文件名")
+        .searchable(text: $filterText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: isTruncated ? "服务端搜索当前目录文件名" : "筛选当前目录文件名")
         .navigationTitle("VPS 工作区文件")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Menu {
-                    Button {
-                        showNewFileAlert = true
+                if isCurrentDirWritable {
+                    Menu {
+                        Button {
+                            showNewFileAlert = true
+                        } label: {
+                            Label("新建文件", systemImage: "doc.badge.plus")
+                        }
+                        Button {
+                            showNewFolderAlert = true
+                        } label: {
+                            Label("新建文件夹", systemImage: "folder.badge.plus")
+                        }
                     } label: {
-                        Label("新建文件", systemImage: "doc.badge.plus")
+                        Image(systemName: "plus")
                     }
-                    Button {
-                        showNewFolderAlert = true
-                    } label: {
-                        Label("新建文件夹", systemImage: "folder.badge.plus")
-                    }
-                } label: {
-                    Image(systemName: "plus")
                 }
                 Button {
-                    Task { await loadDir(currentPath.isEmpty ? nil : currentPath) }
+                    Task { await loadDir(currentPath.isEmpty ? nil : currentPath, query: serverFilterQuery.isEmpty ? nil : serverFilterQuery) }
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -367,7 +432,7 @@ struct FileBrowserSheet: View {
             ? ("folder.fill", .blue)
             : (entry.isImage ? ("photo.fill", .pink) : MessageRow.fileIconInfo(for: entry.name))
         let sizeText = entry.isDir
-            ? "文件夹"
+            ? (entry.isSymlink == true ? "文件夹链接" : "文件夹")
             : ByteCountFormatter.string(fromByteCount: Int64(max(0, entry.size)), countStyle: .file)
         let dateText = Date(timeIntervalSince1970: entry.mtime).formatted(date: .abbreviated, time: .shortened)
 
@@ -430,16 +495,24 @@ struct FileBrowserSheet: View {
         .padding(.vertical, 2)
     }
 
-    private func loadDir(_ path: String?) async {
+    private func loadDir(_ path: String?, query: String? = nil) async {
         isLoading = true
         errorText = nil
+        serverFilterQuery = query ?? ""
         do {
-            let r = try await APIClient.shared.fsList(path: path)
+            let r = try await APIClient.shared.fsList(path: path, query: query)
             if r.ok == true {
                 currentPath = r.path ?? ""
                 parentPath = r.parent
                 if let rs = r.roots, !rs.isEmpty { roots = rs }
                 entries = r.items ?? []
+                totalCount = r.total ?? entries.count
+                isTruncated = r.truncated ?? false
+                if let w = r.writable {
+                    isCurrentDirWritable = w
+                } else {
+                    isCurrentDirWritable = !(currentPath == "/opt/agy-web" || currentPath.hasPrefix("/opt/agy-web/"))
+                }
             } else {
                 errorText = r.error ?? "加载目录失败"
             }
@@ -452,6 +525,7 @@ struct FileBrowserSheet: View {
     private func openEntry(_ entry: FSEntryItem) {
         if entry.isDir {
             filterText = ""
+            serverFilterQuery = ""
             Task { await loadDir(entry.path) }
         } else if entry.isImage {
             previewImagePath = entry.path
@@ -496,7 +570,7 @@ struct FileBrowserSheet: View {
     }
 }
 
-/// 在线代码/文本查看与编辑器
+/// 在线代码/文本查看与编辑器（>512KB / 只读目录支持流畅滚动与选区复制；编辑态带未保存修改防误关拦截）
 private struct RemoteFileEditorSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
@@ -510,10 +584,13 @@ private struct RemoteFileEditorSheet: View {
     @State private var isLoading = true
     @State private var isSaving = false
     @State private var truncated = false
+    @State private var isWritable = true
     @State private var errorText: String? = nil
     @State private var webPreview: WebPreviewContent? = nil
+    @State private var showDiscardAlert = false
 
-    private var isDirty: Bool { content != original }
+    private var isReadOnly: Bool { truncated || !isWritable }
+    private var isDirty: Bool { !isReadOnly && content != original }
 
     var body: some View {
         NavigationStack {
@@ -544,7 +621,19 @@ private struct RemoteFileEditorSheet: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "info.circle.fill")
                                     .foregroundStyle(.orange)
-                                Text("文件超过 512KB，仅展示前段内容（只读保护）")
+                                Text("文件超过 512KB，仅展示前段内容（只读可滚动复制）")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Color.orange.opacity(0.09))
+                        } else if !isWritable {
+                            HStack(spacing: 6) {
+                                Image(systemName: "lock.fill")
+                                    .foregroundStyle(.orange)
+                                Text("服务端核心目录受只读保护（支持自由滚动与复制）")
                                     .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
                                 Spacer()
@@ -554,21 +643,38 @@ private struct RemoteFileEditorSheet: View {
                             .background(Color.orange.opacity(0.09))
                         }
 
-                        TextEditor(text: $content)
-                            .font(.system(size: 13, design: .monospaced))
-                            .autocorrectionDisabled(true)
-                            .textInputAutocapitalization(.never)
-                            .disabled(truncated)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                        if isReadOnly {
+                            ScrollView {
+                                Text(content)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                            }
+                        } else {
+                            TextEditor(text: $content)
+                                .font(.system(size: 13, design: .monospaced))
+                                .autocorrectionDisabled(true)
+                                .textInputAutocapitalization(.never)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                        }
                     }
                 }
             }
-            .navigationTitle(entry.name)
+            .navigationTitle(isDirty ? "\(entry.name) •" : entry.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") {
+                        if isDirty {
+                            showDiscardAlert = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
                     if entry.isHtml && !isLoading && errorText == nil {
@@ -591,9 +697,9 @@ private struct RemoteFileEditorSheet: View {
                         }
                     }
 
-                    if !truncated && !isLoading && errorText == nil {
+                    if !isReadOnly && !isLoading && errorText == nil {
                         Button {
-                            Task { await save() }
+                            Task { _ = await save() }
                         } label: {
                             if isSaving {
                                 ProgressView().scaleEffect(0.75)
@@ -612,7 +718,23 @@ private struct RemoteFileEditorSheet: View {
             .sheet(item: $webPreview) { c in
                 WebPreviewSheet(content: c)
             }
+            .alert("放弃未保存的修改？", isPresented: $showDiscardAlert) {
+                Button("继续编辑", role: .cancel) {}
+                Button("保存并关闭") {
+                    Task {
+                        if await save() {
+                            dismiss()
+                        }
+                    }
+                }
+                Button("放弃修改", role: .destructive) {
+                    dismiss()
+                }
+            } message: {
+                Text("「\(entry.name)」有尚未保存的更改。")
+            }
         }
+        .interactiveDismissDisabled(isDirty)
     }
 
     private func load() async {
@@ -624,6 +746,7 @@ private struct RemoteFileEditorSheet: View {
                 content = r.content ?? ""
                 original = content
                 truncated = r.truncated ?? false
+                isWritable = r.writable ?? !(entry.path == "/opt/agy-web" || entry.path.hasPrefix("/opt/agy-web/"))
             } else {
                 errorText = r.error ?? "读取失败"
             }
@@ -633,20 +756,23 @@ private struct RemoteFileEditorSheet: View {
         isLoading = false
     }
 
-    private func save() async {
+    @discardableResult
+    private func save() async -> Bool {
         isSaving = true
+        defer { isSaving = false }
         do {
             let r = try await APIClient.shared.fsWrite(path: entry.path, content: content)
             if r.ok == true {
                 original = content
                 state.showToast("已保存 \(entry.name)")
                 onSaved?()
+                return true
             } else {
                 state.showToast(r.error ?? "保存失败")
             }
         } catch {
             state.showToast("保存失败：\(error.localizedDescription)")
         }
-        isSaving = false
+        return false
     }
 }

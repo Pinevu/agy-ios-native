@@ -4,6 +4,7 @@ import SwiftUI
 struct InstancesSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     @State private var newName = ""
     @State private var newURL = ""
@@ -34,7 +35,7 @@ struct InstancesSheet: View {
                                     Image(systemName: inst.id == state.currentInstanceId
                                           ? "largecircle.fill.circle" : "circle")
                                         .foregroundStyle(inst.id == state.currentInstanceId
-                                                         ? Color.accentColor : Color.secondary)
+                                                         ? appearance.accent : Color.secondary)
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(inst.name)
