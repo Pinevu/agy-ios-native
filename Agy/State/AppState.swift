@@ -23,6 +23,12 @@ struct DraftTransferUndo {
     let prevToDraft: String
 }
 
+struct LiveVoiceTaskHook {
+    let userBubbleId: UUID
+    let onStep: (String) -> Void
+    let continuation: CheckedContinuation<String, Never>
+}
+
 /// 核心全局状态（按职责拆分至 AppState+Sessions / AppState+Streaming / AppState+JobsAndSkills）
 @MainActor
 final class AppState: ObservableObject {
@@ -86,6 +92,7 @@ final class AppState: ObservableObject {
     var draftSessionKey = "draft-\(UUID().uuidString)"
     var assistantIndex: Int?
     var titleMemo: [String: (stamp: Double, text: String)] = [:]
+    var liveVoiceHooks: [String: LiveVoiceTaskHook] = [:]
     /// 切换实例世代号：所有异步响应返回时必须比对世代号，杜绝旧实例的延迟回包污染新实例
     var instanceEpoch: Int = 0
     @Published var lastQuotaSnapshot: QuotaResponse?
@@ -455,6 +462,13 @@ final class AppState: ObservableObject {
 
         endBackgroundGraceTask()
         LiveActivityManager.shared.endAllImmediately()
+        if !liveVoiceHooks.isEmpty {
+            let pending = liveVoiceHooks
+            liveVoiceHooks.removeAll()
+            for (_, hook) in pending {
+                hook.continuation.resume(returning: "会话已切换或退出")
+            }
+        }
     }
 
     func logout() {

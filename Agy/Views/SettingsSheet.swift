@@ -19,6 +19,7 @@ struct SettingsSheet: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appLock: AppLockManager
     @ObservedObject private var speech = SpeechManager.shared
+    @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
     @ObservedObject private var localNotify = LocalNotificationManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
     @Environment(\.dismiss) private var dismiss
@@ -192,10 +193,10 @@ struct SettingsSheet: View {
                 Section("语音与外观") {
                     NavigationLink(value: SettingsRoute.voice) {
                         settingsRow(
-                            title: "语音服务 (TTS / STT)",
+                            title: "语音服务 (Live / TTS / STT)",
                             icon: "waveform",
                             tint: .pink,
-                            badge: speech.activeVoiceSummaryBadge ?? "系统"
+                            badge: voiceSummaryBadge
                         )
                     }
 
@@ -546,7 +547,19 @@ struct SettingsSheet: View {
         }
     }
 
+    private var voiceSummaryBadge: String {
+        var tags: [String] = []
+        if liveVoice.isConfigured {
+            tags.append("Live")
+        }
+        if let legacy = speech.activeVoiceSummaryBadge {
+            tags.append(legacy)
+        }
+        return tags.isEmpty ? "系统" : tags.joined(separator: " · ")
+    }
+
     private func exportConfigBackup() {
+        let rt = RealtimeVoiceManager.shared.config
         let payload: [String: Any] = [
             "exported_at": ISO8601DateFormatter().string(from: Date()),
             "app_version": appVersionText,
@@ -557,6 +570,18 @@ struct SettingsSheet: View {
             "live_activity_privacy": state.liveActivityPrivacyMode,
             "current_instance_id": state.currentInstanceId,
             "instances": state.instances.map { ["id": $0.id, "name": $0.name, "url": $0.url] },
+            "realtime_voice": [
+                "base_url": rt.baseURL,
+                "model": rt.model,
+                "voice": rt.voice,
+                "sample_rate": rt.sampleRate,
+                "routing_mode": rt.routingMode.rawValue,
+                "vad_threshold": rt.vadThreshold,
+                "silence_duration_ms": rt.silenceDurationMs,
+                "show_captions": rt.showCaptionsByDefault,
+                "prefer_speaker": rt.preferSpeaker,
+                "custom_instructions": rt.customInstructions
+            ]
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else {
             state.showToast("导出备份失败")
@@ -618,6 +643,24 @@ struct SettingsSheet: View {
                 if let lp = obj["live_activity_privacy"] as? Bool {
                     state.liveActivityPrivacyMode = lp
                     restoredSettings += 1
+                }
+                if let rtObj = obj["realtime_voice"] as? [String: Any] {
+                    var cfg = RealtimeVoiceManager.shared.config
+                    var rtChanged = false
+                    if let u = rtObj["base_url"] as? String { cfg.baseURL = u; rtChanged = true }
+                    if let m = rtObj["model"] as? String { cfg.model = m; rtChanged = true }
+                    if let v = rtObj["voice"] as? String, !v.isEmpty { cfg.voice = v; rtChanged = true }
+                    if let sr = rtObj["sample_rate"] as? Int, (sr == 16000 || sr == 24000) { cfg.sampleRate = sr; rtChanged = true }
+                    if let rm = rtObj["routing_mode"] as? String, let parsed = RealtimeRoutingMode(rawValue: rm) { cfg.routingMode = parsed; rtChanged = true }
+                    if let vt = rtObj["vad_threshold"] as? Double, vt >= 0.3 && vt <= 0.95 { cfg.vadThreshold = vt; rtChanged = true }
+                    if let sd = rtObj["silence_duration_ms"] as? Int, sd >= 250 && sd <= 2000 { cfg.silenceDurationMs = sd; rtChanged = true }
+                    if let sc = rtObj["show_captions"] as? Bool { cfg.showCaptionsByDefault = sc; rtChanged = true }
+                    if let ps = rtObj["prefer_speaker"] as? Bool { cfg.preferSpeaker = ps; rtChanged = true }
+                    if let ci = rtObj["custom_instructions"] as? String { cfg.customInstructions = ci; rtChanged = true }
+                    if rtChanged {
+                        RealtimeVoiceManager.shared.config = cfg
+                        restoredSettings += 1
+                    }
                 }
                 if let rawInsts = obj["instances"] as? [[String: Any]] {
                     var existingNorm = Set(state.instances.compactMap { normalizedInstanceURL($0.url)?.lowercased() })

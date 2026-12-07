@@ -1,16 +1,26 @@
 import SwiftUI
 import UIKit
 
-/// 自定义 TTS 朗读模型与 STT 语音转录模型配置页（兼容 OpenAI / 硅基流动 / Groq / Fish Audio / 本地网关）
+/// 实时语音 Live、自定义 TTS 朗读与 STT 语音转录配置页（兼容 xAI Grok Voice / OpenAI Realtime / 硅基流动 / Groq / Fish Audio / 本地网关）
 struct VoiceSettingsSheet: View {
     @EnvironmentObject var state: AppState
     @ObservedObject private var speech = SpeechManager.shared
+    @ObservedObject private var live = RealtimeVoiceManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
     @Environment(\.dismiss) private var dismiss
     var embedded: Bool = false
     var onClose: (() -> Void)? = nil
 
-    @State private var tab = 0 // 0 = TTS 朗读, 1 = STT 语音转录
+    @State private var tab: Int // 0 = 实时语音 Live, 1 = TTS 朗读, 2 = STT 语音转录
+
+    // 实时语音 Live 草稿状态
+    @State private var liveDraft = RealtimeVoiceConfig()
+    @State private var liveKey = ""
+    @State private var showLiveKey = false
+    @State private var loadingLiveModels = false
+    @State private var liveModelsError: String? = nil
+    @State private var testingLiveWS = false
+    @State private var liveTestStatus: (ok: Bool, text: String)? = nil
 
     // TTS 草稿状态
     @State private var ttsDraft = CustomTTSConfig()
@@ -29,6 +39,28 @@ struct VoiceSettingsSheet: View {
     @State private var sttTestStatus: (ok: Bool, text: String)? = nil
 
     @State private var dirty = false
+
+    init(embedded: Bool = false, initialTab: Int = 0, onClose: (() -> Void)? = nil) {
+        self.embedded = embedded
+        self.onClose = onClose
+        _tab = State(initialValue: initialTab)
+    }
+
+    private struct LivePreset: Identifiable {
+        let id: String
+        let title: String
+        let baseURL: String
+        let model: String
+        let voice: String
+    }
+
+    private static let livePresets: [LivePreset] = [
+        LivePreset(id: "openai-rt", title: "OpenAI Realtime", baseURL: "https://api.openai.com/v1", model: "gpt-realtime", voice: "alloy"),
+        LivePreset(id: "openai-4o-rt", title: "OpenAI 4o-realtime", baseURL: "https://api.openai.com/v1", model: "gpt-4o-realtime-preview", voice: "coral"),
+        LivePreset(id: "xai-grok", title: "xAI Grok Voice", baseURL: "https://api.x.ai/v1", model: "grok-voice-latest", voice: "Ara")
+    ]
+
+    private static let liveQuickVoices = ["Ara", "Rex", "Sal", "Eve", "Leo", "Una", "alloy", "coral", "verse", "shimmer"]
 
     private struct TTSPreset: Identifiable {
         let id: String
@@ -93,8 +125,9 @@ struct VoiceSettingsSheet: View {
     private var voiceBody: some View {
             VStack(spacing: 0) {
                 Picker("模块", selection: $tab) {
-                    Text("朗读模型 (TTS)").tag(0)
-                    Text("语音转录 (STT)").tag(1)
+                    Text("实时语音").tag(0)
+                    Text("朗读 TTS").tag(1)
+                    Text("转录 STT").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
@@ -102,6 +135,8 @@ struct VoiceSettingsSheet: View {
                 .background(Color(.systemGroupedBackground))
 
                 if tab == 0 {
+                    liveForm
+                } else if tab == 1 {
                     ttsForm
                 } else {
                     sttForm
@@ -146,6 +181,8 @@ struct VoiceSettingsSheet: View {
     }
 
     private func loadFromManager() {
+        liveDraft = live.config
+        liveKey = live.apiKey
         ttsDraft = speech.ttsConfig
         ttsKey = speech.ttsAPIKey
         sttDraft = speech.sttConfig
@@ -154,6 +191,8 @@ struct VoiceSettingsSheet: View {
     }
 
     private func saveAll() {
+        live.config = liveDraft
+        live.apiKey = liveKey
         speech.ttsConfig = ttsDraft
         speech.ttsAPIKey = ttsKey
         speech.sttConfig = sttDraft
@@ -163,7 +202,367 @@ struct VoiceSettingsSheet: View {
         state.showToast("语音配置已保存")
     }
 
-    // MARK: - Tab 0: TTS 朗读配置
+    // MARK: - Tab 0: 实时语音 Live 配置（全动态模型切换 + WebSocket 连通性验证）
+
+    private var liveForm: some View {
+        Form {
+            Section {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Self.livePresets) { p in
+                            Button {
+                                liveDraft.baseURL = p.baseURL
+                                liveDraft.model = p.model
+                                liveDraft.voice = p.voice
+                                dirty = true
+                            } label: {
+                                Text(p.title)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(appearance.accent)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(appearance.accent.opacity(0.11), in: Capsule())
+                            }
+                            .buttonStyle(.borderless)
+                        }
+
+                        if !ttsDraft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button {
+                                liveDraft.baseURL = ttsDraft.baseURL
+                                if liveKey.isEmpty && !ttsKey.isEmpty { liveKey = ttsKey }
+                                dirty = true
+                            } label: {
+                                Text("复用 TTS 网关")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("快捷预设")
+            } footer: {
+                Text("支持任意兼容 OpenAI / xAI Realtime WebSocket 协议的网关与模型，配置后点聊天框右下角波形图标即可进入全双工实时语音对话。")
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Base URL（自动推导 wss://.../v1/realtime，也可直接填 wss:// 地址）")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    TextField("https://api.openai.com/v1 或自定义网关", text: $liveDraft.baseURL)
+                        .font(.system(size: 14, design: .monospaced))
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onChange(of: liveDraft.baseURL) { _ in dirty = true }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("API Key（安全存储于系统 Keychain）")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    if showLiveKey {
+                        TextField("sk-... / 自定义 Key", text: $liveKey)
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: liveKey) { _ in dirty = true }
+                    } else {
+                        SecureField("sk-... / 自定义 Key", text: $liveKey)
+                            .font(.system(size: 13.5, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: liveKey) { _ in dirty = true }
+                    }
+                    HStack(spacing: 14) {
+                        Button {
+                            showLiveKey.toggle()
+                        } label: {
+                            Label(showLiveKey ? "隐藏" : "显示", systemImage: showLiveKey ? "eye.slash" : "eye")
+                                .font(.system(size: 12.5))
+                        }
+                        .buttonStyle(.borderless)
+
+                        Button {
+                            if let s = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                                liveKey = s
+                                dirty = true
+                            }
+                        } label: {
+                            Label("粘贴", systemImage: "doc.on.clipboard")
+                                .font(.system(size: 12.5))
+                        }
+                        .buttonStyle(.borderless)
+
+                        Spacer()
+
+                        if liveKey.isEmpty && !ttsKey.isEmpty {
+                            Button("复用 TTS Key") {
+                                liveKey = ttsKey
+                                dirty = true
+                            }
+                            .font(.system(size: 12.5))
+                            .buttonStyle(.borderless)
+                        } else if liveKey.isEmpty && !sttKey.isEmpty {
+                            Button("复用 STT Key") {
+                                liveKey = sttKey
+                                dirty = true
+                            }
+                            .font(.system(size: 12.5))
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            } header: {
+                Text("接口与鉴权")
+            } footer: {
+                if let ws = liveDraft.resolvedWebSocketURL?.absoluteString {
+                    Text("实际 WebSocket 端点：\(ws)")
+                } else {
+                    Text("请输入有效的 https:// 或 wss:// 网关地址")
+                        .foregroundStyle(liveDraft.trimmedBaseURL.isEmpty ? Color.secondary : Color.red)
+                }
+            }
+
+            Section {
+                HStack(spacing: 8) {
+                    Text("模型 ID")
+                        .frame(width: 64, alignment: .leading)
+                    TextField("如 grok-voice-latest / gpt-realtime", text: $liveDraft.model)
+                        .font(.system(size: 14, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onChange(of: liveDraft.model) { _ in dirty = true }
+
+                    Button {
+                        Task { await fetchLiveModels() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if loadingLiveModels {
+                                ProgressView().scaleEffect(0.7)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                            }
+                            Text(loadingLiveModels ? "拉取中" : "拉取模型")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundStyle(appearance.accent)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(loadingLiveModels || liveDraft.resolvedModelsURL == nil)
+                }
+
+                if let err = liveModelsError {
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.red)
+                }
+
+                if !liveDraft.cachedModels.isEmpty {
+                    let topChoices = Array(liveDraft.cachedModels.prefix(8))
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 7) {
+                            ForEach(topChoices, id: \.self) { m in
+                                let active = (liveDraft.trimmedModel == m)
+                                Button {
+                                    liveDraft.model = m
+                                    dirty = true
+                                } label: {
+                                    Text(m)
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(active ? appearance.onAccent : .primary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(active ? appearance.accent : Color(.tertiarySystemFill), in: Capsule())
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    if liveDraft.cachedModels.count > 1 {
+                        Picker("从网关全部模型选择 (\(liveDraft.cachedModels.count))", selection: Binding(
+                            get: { liveDraft.cachedModels.contains(liveDraft.model) ? liveDraft.model : "" },
+                            set: { v in
+                                if !v.isEmpty {
+                                    liveDraft.model = v
+                                    dirty = true
+                                }
+                            }
+                        )) {
+                            Text("请选择…").tag("")
+                            ForEach(liveDraft.cachedModels, id: \.self) { m in
+                                Text(m).tag(m)
+                            }
+                        }
+                        .font(.system(size: 14))
+                    }
+                }
+
+                HStack {
+                    Text("音色名")
+                        .frame(width: 64, alignment: .leading)
+                    TextField("如 Ara / Rex / alloy / coral", text: $liveDraft.voice)
+                        .font(.system(size: 14, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onChange(of: liveDraft.voice) { _ in dirty = true }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(Self.liveQuickVoices, id: \.self) { v in
+                            let active = (liveDraft.voice.caseInsensitiveCompare(v) == .orderedSame)
+                            Button {
+                                liveDraft.voice = v
+                                dirty = true
+                            } label: {
+                                Text(v)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(active ? appearance.onAccent : .secondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(active ? appearance.accent : Color(.tertiarySystemFill), in: Capsule())
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Picker("PCM 采样率", selection: $liveDraft.sampleRate) {
+                    Text("24000 Hz（推荐标准）").tag(24000)
+                    Text("16000 Hz（省流量）").tag(16000)
+                }
+                .onChange(of: liveDraft.sampleRate) { _ in dirty = true }
+            } header: {
+                Text("动态模型与音色")
+            } footer: {
+                Text("点击「拉取模型」会自动查询网关 /v1/models 并将语音/实时模型排在前列，随时切换不锁死。")
+            }
+
+            Section {
+                Picker("Antigravity 桥接模式", selection: $liveDraft.routingMode) {
+                    ForEach(RealtimeRoutingMode.allCases) { m in
+                        Text(m.label).tag(m)
+                    }
+                }
+                .onChange(of: liveDraft.routingMode) { _ in dirty = true }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("VAD 人声检测阈值")
+                        Spacer()
+                        Text(String(format: "%.2f", liveDraft.vadThreshold))
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $liveDraft.vadThreshold, in: 0.35...0.95, step: 0.05)
+                        .onChange(of: liveDraft.vadThreshold) { _ in dirty = true }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("停顿断句时长")
+                        Spacer()
+                        Text("\(liveDraft.silenceDurationMs) ms")
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(liveDraft.silenceDurationMs) },
+                            set: { liveDraft.silenceDurationMs = Int($0); dirty = true }
+                        ),
+                        in: 300...1200,
+                        step: 50
+                    )
+                }
+
+                Toggle("默认开启实时字幕", isOn: $liveDraft.showCaptionsByDefault)
+                    .onChange(of: liveDraft.showCaptionsByDefault) { _ in dirty = true }
+
+                Toggle("默认扬声器外放（硬件回声消除）", isOn: $liveDraft.preferSpeaker)
+                    .onChange(of: liveDraft.preferSpeaker) { _ in dirty = true }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("补充语音指令（可选）")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    TextField("例如：称呼我为老板、回答尽量控制在两句话内", text: $liveDraft.customInstructions, axis: .vertical)
+                        .font(.system(size: 14))
+                        .lineLimit(1...3)
+                        .onChange(of: liveDraft.customInstructions) { _ in dirty = true }
+                }
+            } header: {
+                Text("对话桥接与交互偏好")
+            } footer: {
+                Text(liveDraft.routingMode.detail)
+            }
+
+            Section("连通性实测") {
+                Button {
+                    Task { await runLiveWSTest() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if testingLiveWS {
+                            ProgressView().scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "bolt.horizontal.circle.fill")
+                        }
+                        Text(testingLiveWS ? "正在握手测试…" : "测试 Realtime WebSocket 连通性")
+                            .fontWeight(.semibold)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(testingLiveWS || !liveDraft.isConfigured)
+
+                if let st = liveTestStatus {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: st.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(st.ok ? Color.green : Color.red)
+                        Text(st.text)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(st.ok ? Color.secondary : Color.red)
+                    }
+                }
+            }
+        }
+    }
+
+    private func fetchLiveModels() async {
+        loadingLiveModels = true
+        liveModelsError = nil
+        let res = await live.fetchAvailableModels(baseURL: liveDraft.baseURL, apiKey: liveKey)
+        loadingLiveModels = false
+        if let err = res.error {
+            liveModelsError = err
+        } else {
+            liveDraft.cachedModels = res.models
+            if liveDraft.trimmedModel.isEmpty, let first = res.models.first {
+                liveDraft.model = first
+            }
+            dirty = true
+            state.showToast("已拉取 \(res.models.count) 个可用模型")
+        }
+    }
+
+    private func runLiveWSTest() async {
+        testingLiveWS = true
+        liveTestStatus = nil
+        let res = await live.testConnection(config: liveDraft, apiKey: liveKey)
+        testingLiveWS = false
+        liveTestStatus = (res.ok, res.detail)
+    }
+
+    // MARK: - Tab 1: TTS 朗读配置
 
     private var ttsForm: some View {
         Form {
@@ -261,7 +660,14 @@ struct VoiceSettingsSheet: View {
 
                             Spacer()
 
-                            if !sttKey.isEmpty && ttsKey.isEmpty {
+                            if !liveKey.isEmpty && ttsKey.isEmpty {
+                                Button("复用 Live Key") {
+                                    ttsKey = liveKey
+                                    dirty = true
+                                }
+                                .font(.system(size: 12.5))
+                                .buttonStyle(.borderless)
+                            } else if !sttKey.isEmpty && ttsKey.isEmpty {
                                 Button("复用 STT Key") {
                                     ttsKey = sttKey
                                     dirty = true
@@ -498,7 +904,14 @@ struct VoiceSettingsSheet: View {
 
                             Spacer()
 
-                            if !ttsKey.isEmpty && sttKey.isEmpty {
+                            if !liveKey.isEmpty && sttKey.isEmpty {
+                                Button("复用 Live Key") {
+                                    sttKey = liveKey
+                                    dirty = true
+                                }
+                                .font(.system(size: 12.5))
+                                .buttonStyle(.borderless)
+                            } else if !ttsKey.isEmpty && sttKey.isEmpty {
                                 Button("复用 TTS Key") {
                                     sttKey = ttsKey
                                     dirty = true

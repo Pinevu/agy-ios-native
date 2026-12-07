@@ -424,6 +424,147 @@ extension AppState {
         return true
     }
 
+    // MARK: - 实时语音 Live 桥接执行（同步写入当前会话并回传最终结论给语音层）
+
+    func executeLiveVoiceTask(prompt rawPrompt: String, onStep: @escaping (String) -> Void) async -> String {
+        let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return "指令为空，未执行任何操作。" }
+        guard currentRunningTask == nil else {
+            return "当前会话已有另一个 Antigravity 任务正在执行，请告知用户稍等片刻或先在聊天页停止当前任务。"
+        }
+
+        let bubbleId = UUID()
+        items.append(ChatItem(id: bubbleId,
+                              kind: .user(text: prompt, attachments: [], remotePaths: []),
+                              rawText: prompt))
+        assistantIndex = nil
+
+        do {
+            let r = try await api.run(
+                prompt: prompt,
+                model: model,
+                conversationId: conversationId,
+                sessionId: currentSession?.id,
+                effort: reasoningEffort.isEmpty ? nil : reasoningEffort,
+                mode: agentMode == "auto" ? nil : agentMode,
+                resume: false
+            )
+            if let c = r.conversationId { conversationId = c }
+            rememberModel(model, forSessionId: currentSession?.id ?? r.conversationId ?? r.id, conversationId: r.conversationId ?? conversationId)
+            lastActiveTaskId = r.id
+            if let idx = items.firstIndex(where: { $0.id == bubbleId }) {
+                items[idx].taskId = r.id
+            }
+            let sid = activeSessionKey
+            let now = Date()
+            if liveActivityEnabled {
+                LiveActivityManager.shared.start(
+                    title: displayTitleForCurrent(fallback: prompt),
+                    sessionKey: sid,
+                    step: "语音任务执行中…",
+                    startedAt: now,
+                    subagentCount: max(0, running.count)
+                )
+            }
+            running[r.id] = RunningTask(
+                taskId: r.id,
+                sessionId: sid,
+                conversationId: conversationId,
+                title: String(prompt.prefix(18)),
+                startedAt: now,
+                accountEmail: activeAccount?.email
+            )
+            taskBuffers[r.id] = items
+            listen(taskId: r.id)
+            syncWidgetSnapshot()
+
+            let taskId = r.id
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
+                    if Task.isCancelled {
+                        cont.resume(returning: "")
+                        return
+                    }
+                    liveVoiceHooks[taskId] = LiveVoiceTaskHook(
+                        userBubbleId: bubbleId,
+                        onStep: onStep,
+                        continuation: cont
+                    )
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.cancelLiveVoiceHook(taskId: taskId)
+                }
+            }
+        } catch let apiErr as APIError {
+            if case .unauthorized = apiErr {
+                api.setToken(nil)
+                isLoggedIn = false
+                return "Antigravity 登录已过期，请让用户重新登录后再试。"
+            }
+            items.append(ChatItem(kind: .error(text: apiErr.localizedDescription)))
+            return "执行失败：\(apiErr.localizedDescription)"
+        } catch {
+            items.append(ChatItem(kind: .error(text: error.localizedDescription)))
+            return "执行失败：\(error.localizedDescription)"
+        }
+    }
+
+    func cancelLiveVoiceHook(taskId: String) {
+        guard let hook = liveVoiceHooks.removeValue(forKey: taskId) else { return }
+        hook.continuation.resume(returning: "")
+    }
+
+    func resolveLiveVoiceHook(taskId: String, items buf: [ChatItem]) {
+        guard let hook = liveVoiceHooks.removeValue(forKey: taskId) else { return }
+        let slice: ArraySlice<ChatItem>
+        if let idx = buf.firstIndex(where: { $0.id == hook.userBubbleId }) {
+            let next = buf.index(after: idx)
+            slice = next < buf.endIndex ? buf[next...] : []
+        } else {
+            slice = buf.suffix(8)
+        }
+
+        var assistantParts: [String] = []
+        var noteParts: [String] = []
+        var errorParts: [String] = []
+        var imageCount = 0
+        for item in slice {
+            switch item.kind {
+            case .assistant(let t):
+                let clean = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { assistantParts.append(clean) }
+            case .note(let t):
+                let clean = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { noteParts.append(clean) }
+            case .error(let t):
+                let clean = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { errorParts.append(clean) }
+            case .images(let arr):
+                imageCount += arr.count
+            default:
+                break
+            }
+        }
+
+        var summary = assistantParts.joined(separator: "\n\n")
+        if summary.isEmpty && !noteParts.isEmpty {
+            summary = noteParts.joined(separator: "\n")
+        }
+        if !errorParts.isEmpty {
+            let errText = "执行中出现提示或错误：" + errorParts.joined(separator: "；")
+            summary = summary.isEmpty ? errText : summary + "\n" + errText
+        }
+        if imageCount > 0 {
+            let imgHint = "已生成 \(imageCount) 张图片并展示在聊天记录中。"
+            summary = summary.isEmpty ? imgHint : summary + "\n" + imgHint
+        }
+        if summary.isEmpty {
+            summary = "Antigravity 已执行完毕，详细记录已同步到当前文字会话。"
+        }
+        hook.continuation.resume(returning: summary)
+    }
+
     /// 在原会话上下文中无缝续接执行（支持切换到其他有额度的模型接管）
     func resumeInterruptedSession(switchingToModel newModelId: String? = nil) async {
         guard !isCurrentTaskRunning else {
@@ -622,6 +763,7 @@ extension AppState {
 
         var buf = taskBuffers[taskId] ?? (activeSessionKey == sid ? items : [])
         finalizeRunningTools(in: &buf)
+        resolveLiveVoiceHook(taskId: taskId, items: buf)
         sessionItems[sid] = buf
         if let convId, !convId.isEmpty { sessionItems[convId] = buf }
         if activeSessionKey == sid {
@@ -969,6 +1111,7 @@ extension AppState {
                 if n.contains("subagent") || n == "swarm" || n == "run_workflow" {
                     running[taskId]?.subagentCount += 1
                 }
+                liveVoiceHooks[taskId]?.onStep(ToolDescribe.title(n))
                 buf.append(ChatItem(kind: .tool(name: n, input: ev.params ?? ev.text ?? "", output: nil, seconds: nil, running: true)))
             }
         case "tool_done":
@@ -1041,6 +1184,7 @@ extension AppState {
                 if n.contains("subagent") || n == "swarm" || n == "run_workflow" {
                     running[taskId]?.subagentCount += 1
                 }
+                liveVoiceHooks[taskId]?.onStep(ToolDescribe.title(n))
                 LiveActivityManager.shared.update(
                     step: ToolDescribe.title(n),
                     subagentCount: running[taskId]?.subagentCount ?? 0

@@ -277,6 +277,7 @@ struct ChatView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var router: DeepLinkRouter
     @ObservedObject private var speech = SpeechManager.shared
+    @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
 
     @State private var showDrawer = false
@@ -292,6 +293,7 @@ struct ChatView: View {
     @State private var showResumeModelPicker = false
     @State private var showResumeAccountPicker = false
     @State private var showAccountsManager = false
+    @State private var showLiveVoice = false
     @State private var showPhotoPicker = false
     @State private var showCamera = false
     @State private var isImportingFiles = false
@@ -573,6 +575,10 @@ struct ChatView: View {
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker(image: $capturedImage)
                 .ignoresSafeArea()
+        }
+        .fullScreenCover(isPresented: $showLiveVoice) {
+            LiveVoiceOverlayView()
+                .environmentObject(state)
         }
         .onChange(of: capturedImage) { img in
             guard let img else { return }
@@ -889,6 +895,15 @@ struct ChatView: View {
                 }
 
                 Menu {
+                    Button {
+                        dismissKeyboard()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                            showLiveVoice = true
+                        }
+                    } label: {
+                        Label("实时语音对话 (Live)", systemImage: "waveform.and.mic")
+                    }
+
                     Button {
                         dismissKeyboard()
                         let opening = !showChatSearch
@@ -1605,6 +1620,21 @@ struct ChatView: View {
         guard let q = activeSlashQuery else { return [] }
         var all: [SlashMenuItem] = [
             SlashMenuItem(
+                id: "cmd-live",
+                trigger: "/live",
+                title: "实时语音对话 (Live)",
+                subtitle: liveVoice.isConfigured ? "当前模型：\(liveVoice.config.shortModelLabel) · 全双工自由打断" : "配置任意 Realtime 语音网关，边聊边调 Antigravity",
+                icon: "waveform.and.mic",
+                tag: liveVoice.isConfigured ? "Live" : "去配置",
+                tagColor: .cyan
+            ) {
+                input = ""
+                dismissKeyboard()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                    showLiveVoice = true
+                }
+            },
+            SlashMenuItem(
                 id: "cmd-files",
                 trigger: "/files",
                 title: "VPS 工作区文件浏览器",
@@ -2300,7 +2330,7 @@ struct ChatView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("语音输入")
 
-                // 发送 / 排队 / 停止键
+                // 发送 / 排队 / 停止 / Gemini Live 实时语音入口键
                 Button {
                     if state.isUploadingAttachments { return }
                     if speech.isRecording {
@@ -2311,7 +2341,9 @@ struct ChatView: View {
                     let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
                     let empty = trimmed.isEmpty && state.attachments.isEmpty
                     if empty && !state.isCurrentTaskRunning {
-                        inputFocused = true
+                        dismissKeyboard()
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        showLiveVoice = true
                         return
                     }
                     inputFocused = false
@@ -2341,6 +2373,10 @@ struct ChatView: View {
                             ProgressView()
                                 .tint(appearance.onAccent)
                                 .scaleEffect(0.72)
+                        } else if isIdleEmptyComposer {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 15.5, weight: .bold))
+                                .foregroundStyle(appearance.onAccent)
                         } else {
                             Image(systemName: isQueueMode ? "arrow.up.to.line" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
                                 .font(.system(size: 15, weight: .bold))
@@ -2353,6 +2389,7 @@ struct ChatView: View {
                 }
                 .disabled(state.isUploadingAttachments)
                 .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel(isIdleEmptyComposer ? "开启实时语音对话" : (state.isCurrentTaskRunning ? "停止" : "发送"))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -2449,6 +2486,13 @@ struct ChatView: View {
         .background(speech.isTranscribing ? appearance.accent.opacity(0.08) : Color.red.opacity(0.06))
     }
 
+    private var isIdleEmptyComposer: Bool {
+        !state.isCurrentTaskRunning &&
+        !state.isUploadingAttachments &&
+        input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        state.attachments.isEmpty
+    }
+
     private var isQueueMode: Bool {
         state.isCurrentTaskRunning &&
         (!input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !state.attachments.isEmpty)
@@ -2458,14 +2502,12 @@ struct ChatView: View {
         if state.isUploadingAttachments { return appearance.accent.opacity(0.78) }
         if isQueueMode { return appearance.accent }
         if state.isCurrentTaskRunning { return .red }
-        let empty = input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && state.attachments.isEmpty
-        return empty ? Color(.systemGray3) : appearance.accent
+        return appearance.accent
     }
 
     private var sendButtonIconColor: Color {
         if state.isCurrentTaskRunning && !isQueueMode { return .white }
-        let empty = input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && state.attachments.isEmpty
-        return empty ? .white : appearance.onAccent
+        return appearance.onAccent
     }
 
     // MARK: - 运行中弹层 & 模型弹层
