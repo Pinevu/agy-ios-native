@@ -10,6 +10,7 @@ struct MessageActions {
     var resumeContinue: (() -> Void)?
     var resumeSwitchModel: (() -> Void)?
     var resumeSwitchAccount: (() -> Void)?
+    var inspectTool: ((ToolInspectPayload) -> Void)?
 
     static let none = MessageActions()
 }
@@ -25,6 +26,7 @@ struct MessageRow: View {
     var isLoadingTTS: Bool = false
     /// 点按弹出的消息菜单，挂在列表外层，避免每行一个 dialog
     @Binding var assistantMenu: ChatItem?
+    @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var copiedBody = false
 
     var body: some View {
@@ -60,7 +62,19 @@ struct MessageRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .tool(let name, let input, let output, let seconds, let running):
-            ToolCardView(name: name, input: input, output: output, seconds: seconds, running: running)
+            ToolCardView(
+                name: name,
+                input: input,
+                output: output,
+                seconds: seconds,
+                running: running,
+                onInspect: actions.inspectTool != nil ? {
+                    actions.inspectTool?(ToolInspectPayload(
+                        entries: [.init(name: name, input: input, output: output, seconds: seconds, running: running)],
+                        initialIndex: 0
+                    ))
+                } : nil
+            )
 
         case .usage:
             EmptyView()
@@ -422,7 +436,7 @@ struct MessageRow: View {
                     Spacer(minLength: 48)
 
                     Text(text)
-                        .font(.system(size: 16.5))
+                        .font(.system(size: appearance.bodySize))
                         .lineSpacing(3)
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
@@ -467,8 +481,29 @@ struct MessageRow: View {
 struct ToolGroupView: View {
     let items: [ChatItem]
     let isLiveGroup: Bool
+    var onInspectTool: ((ToolInspectPayload) -> Void)? = nil
 
     @State private var expanded = false
+
+    private var allToolEntries: [ToolInspectPayload.Entry] {
+        items.compactMap { it in
+            if case .tool(let name, let input, let output, let seconds, let running) = it.kind {
+                return ToolInspectPayload.Entry(name: name, input: input, output: output, seconds: seconds, running: running)
+            }
+            return nil
+        }
+    }
+
+    private func toolEntryIndex(for itemId: UUID) -> Int {
+        var idx = 0
+        for it in items {
+            if case .tool = it.kind {
+                if it.id == itemId { return idx }
+                idx += 1
+            }
+        }
+        return 0
+    }
 
     private var toolStats: (count: Int, runningCount: Int, totalSeconds: Double, latestName: String) {
         var count = 0
@@ -605,7 +640,19 @@ struct ToolGroupView: View {
                         .padding(.top, 3)
                         .padding(.leading, 2)
                     case .tool(let name, let input, let output, let seconds, let running):
-                        ToolCardView(name: name, input: input, output: output, seconds: seconds, running: running)
+                        ToolCardView(
+                            name: name,
+                            input: input,
+                            output: output,
+                            seconds: seconds,
+                            running: running,
+                            onInspect: onInspectTool != nil ? {
+                                onInspectTool?(ToolInspectPayload(
+                                    entries: allToolEntries,
+                                    initialIndex: toolEntryIndex(for: child.id)
+                                ))
+                            } : nil
+                        )
                     default:
                         EmptyView()
                     }
@@ -623,6 +670,7 @@ struct ToolCardView: View {
     let output: String?
     let seconds: Double?
     let running: Bool
+    var onInspect: (() -> Void)? = nil
 
     @State private var expanded = false
     @State private var copiedOutput = false
@@ -687,9 +735,22 @@ struct ToolCardView: View {
             if expanded {
                 Divider().opacity(0.35)
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
+                    HStack(spacing: 10) {
                         sectionLabel(name)
                         Spacer()
+                        if let onInspect {
+                            Button {
+                                onInspect()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    Text("全屏详情")
+                                }
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                            }
+                            .buttonStyle(.plain)
+                        }
                         if let o = output, !o.isEmpty {
                             Button {
                                 UIPasteboard.general.string = o

@@ -4,6 +4,8 @@ import UIKit
 private enum SettingsRoute: Hashable {
     case accounts
     case usage
+    case files
+    case terminal
     case skills
     case mcp
     case env
@@ -18,6 +20,7 @@ struct SettingsSheet: View {
     @EnvironmentObject var appLock: AppLockManager
     @ObservedObject private var speech = SpeechManager.shared
     @ObservedObject private var localNotify = LocalNotificationManager.shared
+    @ObservedObject private var appearance = AppearanceSettings.shared
     @Environment(\.dismiss) private var dismiss
 
     var onClose: (() -> Void)? = nil
@@ -28,6 +31,7 @@ struct SettingsSheet: View {
     @State private var path: [SettingsRoute] = []
     @State private var showInstances = false
     @State private var cacheSizeText = ""
+    @State private var backupExportURL: URL? = nil
 
     private var appVersionText: String {
         let ver = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.5.0"
@@ -122,6 +126,22 @@ struct SettingsSheet: View {
 
                 // 2. AI Agent 扩展功能
                 Section("AI Agent 功能") {
+                    NavigationLink(value: SettingsRoute.files) {
+                        settingsRow(
+                            title: "VPS 工作区文件",
+                            icon: "folder.fill",
+                            tint: .blue
+                        )
+                    }
+
+                    NavigationLink(value: SettingsRoute.terminal) {
+                        settingsRow(
+                            title: "VPS 远程终端",
+                            icon: "terminal.fill",
+                            tint: .gray
+                        )
+                    }
+
                     NavigationLink(value: SettingsRoute.skills) {
                         settingsRow(
                             title: "技能商店",
@@ -190,6 +210,64 @@ struct SettingsSheet: View {
                             tint: .orange
                         )
                     }
+
+                    Picker(selection: $appearance.fontScale) {
+                        ForEach(FontScaleLevel.allCases) { lv in
+                            Text(lv.label).tag(lv)
+                        }
+                    } label: {
+                        settingsRow(
+                            title: "聊天字号",
+                            icon: "textformat.size",
+                            tint: .blue,
+                            badge: appearance.fontScale.label
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            settingsRow(
+                                title: "主题强调色",
+                                icon: "paintpalette.fill",
+                                tint: appearance.accentTheme.color,
+                                badge: appearance.accentTheme.label
+                            )
+                        }
+                        HStack(spacing: 12) {
+                            ForEach(AccentTheme.allCases) { theme in
+                                let selected = appearance.accentTheme == theme
+                                Button {
+                                    appearance.accentTheme = theme
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                } label: {
+                                    ZStack {
+                                        Circle()
+                                            .fill(theme.color)
+                                            .frame(width: 28, height: 28)
+                                        if selected {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 12, weight: .bold))
+                                                .foregroundStyle(theme == .graphite ? Color(.systemBackground) : .white)
+                                        }
+                                    }
+                                    .padding(2)
+                                    .overlay(
+                                        Circle().stroke(selected ? theme.color : Color.clear, lineWidth: 2)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(theme.label)
+                            }
+                            Spacer()
+                        }
+                        .padding(.leading, 40)
+
+                        Text("字号预览：Antigravity 实时排版效果")
+                            .font(.system(size: appearance.bodySize))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 40)
+                    }
+                    .padding(.vertical, 4)
                 }
 
                 // 4. 灵动岛与隐私安全
@@ -265,6 +343,21 @@ struct SettingsSheet: View {
                             .font(.system(size: 13, design: .monospaced))
                             .foregroundStyle(.primary)
                     }
+
+                    Button {
+                        exportConfigBackup()
+                    } label: {
+                        HStack {
+                            Text("导出客户端配置备份")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("JSON")
+                                .font(.system(size: 12.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.borderless)
 
                     Button {
                         ImageCache.shared.clearAll()
@@ -371,6 +464,10 @@ struct SettingsSheet: View {
                     AccountsSheet(embedded: true)
                 case .usage:
                     QuotaSheet(embedded: true)
+                case .files:
+                    FileBrowserSheet(embedded: true)
+                case .terminal:
+                    TerminalSheet(embedded: true)
                 case .skills:
                     SkillsSheet(embedded: true)
                 case .mcp:
@@ -414,6 +511,40 @@ struct SettingsSheet: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+            .sheet(isPresented: Binding(
+                get: { backupExportURL != nil },
+                set: { if !$0 { backupExportURL = nil } }
+            )) {
+                if let url = backupExportURL {
+                    ActivityShareSheet(items: [url])
+                }
+            }
+        }
+    }
+
+    private func exportConfigBackup() {
+        let payload: [String: Any] = [
+            "exported_at": ISO8601DateFormatter().string(from: Date()),
+            "app_version": appVersionText,
+            "appearance_mode": state.appearanceMode,
+            "font_scale": appearance.fontScale.rawValue,
+            "accent_theme": appearance.accentTheme.rawValue,
+            "live_activity_enabled": state.liveActivityEnabled,
+            "live_activity_privacy": state.liveActivityPrivacyMode,
+            "current_instance_id": state.currentInstanceId,
+            "instances": state.instances.map { ["id": $0.id, "name": $0.name, "url": $0.url] },
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) else {
+            state.showToast("导出备份失败")
+            return
+        }
+        let dst = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Antigravity_Config_\(Int(Date().timeIntervalSince1970)).json")
+        do {
+            try data.write(to: dst, options: .atomic)
+            backupExportURL = dst
+        } catch {
+            state.showToast("导出失败：\(error.localizedDescription)")
         }
     }
 

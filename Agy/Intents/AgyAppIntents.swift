@@ -71,6 +71,58 @@ struct GetAgyRunningStatusIntent: AppIntent {
     }
 }
 
+/// 对标 OpenMinis QuickTaskIntent：后台无界面向 VPS 提问并把回答文本直接返回给苹果快捷指令编排
+struct QuickAskAgyIntent: AppIntent {
+    static var title: LocalizedStringResource = "静默向 Antigravity 提问并返回文本"
+    static var description = IntentDescription("不打开 App，直接把问题发给当前 VPS 实例并把回复文本返回给后续快捷指令操作")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "提问内容")
+    var prompt: String
+
+    func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .result(value: "", dialog: "提问内容不能为空。")
+        }
+        let api = APIClient.shared
+        guard api.isLoggedIn else {
+            let msg = "请先打开 Antigravity 并登录后端实例。"
+            return .result(value: msg, dialog: IntentDialog(stringLiteral: msg))
+        }
+
+        let modelKey = "agy_model::" + api.baseURLString
+        let model = UserDefaults.standard.string(forKey: modelKey)
+            ?? UserDefaults.standard.string(forKey: "agy_model")
+            ?? "gemini-3.8-flash-high"
+
+        do {
+            let run = try await api.run(prompt: trimmed, model: model, conversationId: nil, sessionId: nil)
+            let deadline = Date().addingTimeInterval(26)
+            var latestText = ""
+            while Date() < deadline {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                if let events = try? await api.replay(run.id) {
+                    var chunks: [String] = []
+                    var ended = false
+                    for ev in events {
+                        if ev.type == "text", let t = ev.text { chunks.append(t) }
+                        if ev.type == "end" { ended = true }
+                    }
+                    latestText = chunks.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+                    if ended { break }
+                }
+            }
+            let out = latestText.isEmpty ? "任务已在后台启动（ID: \(run.id)），请稍后在 App 查看完整结果。" : latestText
+            let spoken = out.count > 220 ? String(out.prefix(220)) + "…" : out
+            return .result(value: out, dialog: IntentDialog(stringLiteral: spoken))
+        } catch {
+            let msg = "请求失败：\(error.localizedDescription)"
+            return .result(value: msg, dialog: IntentDialog(stringLiteral: msg))
+        }
+    }
+}
+
 @available(iOS 17.0, *)
 struct AgyShortcutsProvider: AppShortcutsProvider {
     static var shortcutTileColor: ShortcutTileColor { .orange }

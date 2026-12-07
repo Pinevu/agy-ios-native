@@ -668,4 +668,83 @@ final class APIClient {
             }
         }
     }
+
+    // MARK: - VPS 工作区文件管理 & 远程终端（v2.7.0）
+
+    func fsList(path: String? = nil) async throws -> FSListResponse {
+        var q: [URLQueryItem]? = nil
+        if let path, !path.isEmpty {
+            q = [URLQueryItem(name: "path", value: path)]
+        }
+        return try await send("api/fs/list", queryItems: q, timeout: 15, as: FSListResponse.self)
+    }
+
+    func fsRead(path: String) async throws -> FSReadResponse {
+        return try await send(
+            "api/fs/read",
+            queryItems: [URLQueryItem(name: "path", value: path)],
+            timeout: 20,
+            as: FSReadResponse.self
+        )
+    }
+
+    func fsWrite(path: String, content: String) async throws -> FSWriteResponse {
+        let body = try JSONSerialization.data(withJSONObject: ["path": path, "content": content])
+        return try await send("api/fs/write", method: "POST", body: body, timeout: 25, as: FSWriteResponse.self)
+    }
+
+    func fsMkdir(path: String) async throws -> FSWriteResponse {
+        let body = try JSONSerialization.data(withJSONObject: ["path": path])
+        return try await send("api/fs/mkdir", method: "POST", body: body, timeout: 15, as: FSWriteResponse.self)
+    }
+
+    func fsDelete(path: String) async throws -> EmptyResponse {
+        let body = try JSONSerialization.data(withJSONObject: ["path": path])
+        return try await send("api/fs/delete", method: "POST", body: body, timeout: 20, as: EmptyResponse.self)
+    }
+
+    func fsSearch(query: String, root: String? = nil) async throws -> [FSSearchHit] {
+        var items = [URLQueryItem(name: "q", value: query)]
+        if let root, !root.isEmpty {
+            items.append(URLQueryItem(name: "root", value: root))
+        }
+        let r = try await send("api/fs/search", queryItems: items, timeout: 10, as: FSSearchResponse.self)
+        return r.items ?? []
+    }
+
+    func downloadRemoteFile(path: String) async throws -> URL {
+        guard let url = imageURL(path: path, width: 0) else {
+            throw APIError.server("无效文件路径")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 120
+        if let t = token, !t.isEmpty {
+            req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, resp) = try await uploadSession.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw APIError.server("无响应") }
+        if http.statusCode == 401 { throw APIError.unauthorized }
+        if http.statusCode >= 400 {
+            let msg = (try? decoder.decode(ErrorBody.self, from: data))?.error ?? "HTTP \(http.statusCode)"
+            throw APIError.server(msg)
+        }
+        let name = (path as NSString).lastPathComponent.isEmpty ? "download.bin" : (path as NSString).lastPathComponent
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy_dl_\(UUID().uuidString.prefix(6))_\(name)")
+        try data.write(to: dest, options: .atomic)
+        return dest
+    }
+
+    func terminalExec(cmd: String, cwd: String? = nil, timeout: Int = 30) async throws -> TerminalExecResponse {
+        var payload: [String: Any] = ["cmd": cmd, "timeout": timeout]
+        if let cwd, !cwd.isEmpty { payload["cwd"] = cwd }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await send(
+            "api/terminal/exec",
+            method: "POST",
+            body: body,
+            timeout: TimeInterval(timeout + 10),
+            as: TerminalExecResponse.self
+        )
+    }
 }

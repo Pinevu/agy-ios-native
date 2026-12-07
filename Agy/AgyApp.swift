@@ -23,6 +23,7 @@ struct AgyApp: App {
     @StateObject private var state = AppState()
     @StateObject private var router = DeepLinkRouter.shared
     @StateObject private var appLock = AppLockManager.shared
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     var body: some Scene {
         WindowGroup {
@@ -31,6 +32,7 @@ struct AgyApp: App {
                 .environmentObject(router)
                 .environmentObject(appLock)
                 .preferredColorScheme(state.colorScheme)
+                .tint(appearance.accentTheme.color)
                 .onOpenURL { url in
                     router.handle(url: url)
                 }

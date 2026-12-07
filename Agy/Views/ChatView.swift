@@ -177,10 +177,29 @@ private func sameChatKind(_ a: ChatItemKind, _ b: ChatItemKind) -> Bool {
     }
 }
 
+private enum ChatToolSheet: Identifiable {
+    case fileBrowser
+    case terminal
+    case sessionUsage
+    case shareCard
+    case toolDetail(ToolInspectPayload)
+
+    var id: String {
+        switch self {
+        case .fileBrowser: return "files"
+        case .terminal: return "terminal"
+        case .sessionUsage: return "usage"
+        case .shareCard: return "share"
+        case .toolDetail(let p): return "tool-\(p.id.uuidString)"
+        }
+    }
+}
+
 private struct ChatUnitRow: View, Equatable {
     let unit: ChatDisplayUnit
     let isLive: Bool
     let canRecover: Bool
+    let isSearchHighlighted: Bool
     let speakingItemId: UUID?
     let loadingTTSItemId: UUID?
     let menu: ChatItem?
@@ -188,7 +207,10 @@ private struct ChatUnitRow: View, Equatable {
     let actions: MessageActions
 
     static func == (a: ChatUnitRow, b: ChatUnitRow) -> Bool {
-        guard a.isLive == b.isLive, a.canRecover == b.canRecover, a.menu?.id == b.menu?.id else { return false }
+        guard a.isLive == b.isLive,
+              a.canRecover == b.canRecover,
+              a.isSearchHighlighted == b.isSearchHighlighted,
+              a.menu?.id == b.menu?.id else { return false }
         switch (a.unit, b.unit) {
         case (.single(let x), .single(let y)):
             let aSpeak = a.speakingItemId == x.id
@@ -208,19 +230,38 @@ private struct ChatUnitRow: View, Equatable {
     }
 
     var body: some View {
-        switch unit {
-        case .single(let item):
-            MessageRow(
-                item: item,
-                isLive: isLive,
-                canRecover: canRecover,
-                actions: actions,
-                isSpeaking: speakingItemId == item.id,
-                isLoadingTTS: loadingTTSItemId == item.id,
-                assistantMenu: Binding(get: { menu }, set: { onMenu($0) })
-            )
-        case .toolGroup(_, let groupItems, let isLiveGroup):
-            ToolGroupView(items: groupItems, isLiveGroup: isLiveGroup)
+        Group {
+            switch unit {
+            case .single(let item):
+                MessageRow(
+                    item: item,
+                    isLive: isLive,
+                    canRecover: canRecover,
+                    actions: actions,
+                    isSpeaking: speakingItemId == item.id,
+                    isLoadingTTS: loadingTTSItemId == item.id,
+                    assistantMenu: Binding(get: { menu }, set: { onMenu($0) })
+                )
+            case .toolGroup(_, let groupItems, let isLiveGroup):
+                ToolGroupView(
+                    items: groupItems,
+                    isLiveGroup: isLiveGroup,
+                    onInspectTool: actions.inspectTool
+                )
+            }
+        }
+        .padding(isSearchHighlighted ? 6 : 0)
+        .background {
+            if isSearchHighlighted {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.08))
+            }
+        }
+        .overlay {
+            if isSearchHighlighted {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.accentColor.opacity(0.55), lineWidth: 1.4)
+            }
         }
     }
 }
@@ -250,6 +291,12 @@ struct ChatView: View {
     @State private var isImportingFiles = false
     @State private var showTransferSheet = false
     @State private var exportFileURL: URL?
+    @State private var chatToolSheet: ChatToolSheet? = nil
+    @State private var showChatSearch = false
+    @State private var chatSearchQuery = ""
+    @State private var chatSearchIndex = 0
+    @State private var mentionHits: [FSSearchHit] = []
+    @State private var mentionDebounce: Task<Void, Never>? = nil
 
     /// 孤立本地输入草稿，避免打字时整张消息列表重算
     @State private var input: String = ""
@@ -414,7 +461,14 @@ struct ChatView: View {
         }
         .onChange(of: state.currentSession?.id) { newSid in
             editingItem = nil
+            showChatSearch = false
+            chatSearchQuery = ""
+            chatSearchIndex = 0
+            mentionHits = []
             input = state.savedDraft(for: newSid)
+        }
+        .onChange(of: input) { newVal in
+            scheduleMentionSearch(for: newVal)
         }
         .onChange(of: router.pending) { _ in
             consumePendingDeepLink()
@@ -481,6 +535,34 @@ struct ChatView: View {
         )) {
             if let url = exportFileURL {
                 ActivityShareSheet(items: [url])
+            }
+        }
+        .sheet(item: $chatToolSheet) { sheet in
+            switch sheet {
+            case .fileBrowser:
+                FileBrowserSheet(onMentionPath: { path in
+                    appendMentionPath(path)
+                })
+                .environmentObject(state)
+            case .terminal:
+                TerminalSheet(onSendOutputToChat: { snippet in
+                    input = input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? snippet
+                        : input + "\n\n" + snippet
+                })
+                .environmentObject(state)
+            case .sessionUsage:
+                SessionUsageSheet()
+                    .environmentObject(state)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            case .shareCard:
+                ChatShareCardSheet()
+                    .environmentObject(state)
+            case .toolDetail(let payload):
+                ToolDetailSheet(payload: payload)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
             }
         }
         .fullScreenCover(isPresented: $showCamera) {
@@ -801,6 +883,76 @@ struct ChatView: View {
                     .accessibilityLabel("查看运行中任务")
                 }
 
+                Menu {
+                    Button {
+                        dismissKeyboard()
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            showChatSearch.toggle()
+                            if !showChatSearch {
+                                chatSearchQuery = ""
+                                chatSearchIndex = 0
+                            }
+                        }
+                    } label: {
+                        Label(showChatSearch ? "关闭会话搜索" : "搜索本会话", systemImage: "magnifyingglass")
+                    }
+
+                    Button {
+                        dismissKeyboard()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                            chatToolSheet = .fileBrowser
+                        }
+                    } label: {
+                        Label("VPS 文件浏览器", systemImage: "folder")
+                    }
+
+                    Button {
+                        dismissKeyboard()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                            chatToolSheet = .terminal
+                        }
+                    } label: {
+                        Label("VPS 远程终端", systemImage: "terminal")
+                    }
+
+                    Divider()
+
+                    Button {
+                        dismissKeyboard()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                            chatToolSheet = .sessionUsage
+                        }
+                    } label: {
+                        Label("本会话统计", systemImage: "chart.bar.xaxis")
+                    }
+
+                    Button {
+                        dismissKeyboard()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                            chatToolSheet = .shareCard
+                        }
+                    } label: {
+                        Label("生成分享长图", systemImage: "photo.on.rectangle.angled")
+                    }
+
+                    if let s = state.currentSession {
+                        Button {
+                            Task {
+                                exportFileURL = await state.exportSession(s, format: "md")
+                            }
+                        } label: {
+                            Label("导出 Markdown", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("更多工具")
+
                 Button {
                     dismissKeyboard()
                     state.saveDraft(input, for: state.currentSession?.id)
@@ -853,40 +1005,145 @@ struct ChatView: View {
 
     // MARK: - 消息列表
 
+    private func unitMatchesQuery(_ unit: ChatDisplayUnit, lowerQuery kw: String) -> Bool {
+        guard !kw.isEmpty else { return false }
+        func itemMatches(_ it: ChatItem) -> Bool {
+            switch it.kind {
+            case .user(let t, _, let paths):
+                return t.lowercased().contains(kw) || paths.contains { $0.lowercased().contains(kw) }
+            case .assistant(let t), .note(let t), .thought(let t), .error(let t):
+                return t.lowercased().contains(kw)
+            case .tool(let name, let inp, let out, _, _):
+                return name.lowercased().contains(kw) || inp.lowercased().contains(kw) || (out?.lowercased().contains(kw) ?? false)
+            default:
+                return false
+            }
+        }
+        switch unit {
+        case .single(let it): return itemMatches(it)
+        case .toolGroup(_, let items, _): return items.contains(where: itemMatches)
+        }
+    }
+
     private var messageList: some View {
         ScrollViewReader { proxy in
-            List {
-                if state.items.isEmpty {
-                    Group {
-                        if state.loadingSession != nil {
-                            loadingState
-                        } else {
-                            emptyState
+            let units = displayUnits
+            let kw = showChatSearch ? chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : ""
+            let matchedIds: [UUID] = kw.isEmpty ? [] : units.filter { unitMatchesQuery($0, lowerQuery: kw) }.map(\.id)
+            let activeSearchId: UUID? = matchedIds.isEmpty ? nil : matchedIds[max(0, min(chatSearchIndex, matchedIds.count - 1))]
+
+            VStack(spacing: 0) {
+                if showChatSearch {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                        TextField("搜索本会话内容…", text: $chatSearchQuery)
+                            .font(.system(size: 14))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .submitLabel(.search)
+                            .onSubmit {
+                                if let id = activeSearchId {
+                                    stickBottom = false
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        proxy.scrollTo(id, anchor: .center)
+                                    }
+                                }
+                            }
+
+                        if !kw.isEmpty {
+                            Text(matchedIds.isEmpty ? "0" : "\(min(chatSearchIndex + 1, matchedIds.count))/\(matchedIds.count)")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Button {
+                            guard !matchedIds.isEmpty else { return }
+                            chatSearchIndex = (chatSearchIndex - 1 + matchedIds.count) % matchedIds.count
+                            stickBottom = false
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(matchedIds[chatSearchIndex], anchor: .center)
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 12, weight: .semibold))
+                                .frame(width: 26, height: 26)
+                        }
+                        .disabled(matchedIds.isEmpty)
+
+                        Button {
+                            guard !matchedIds.isEmpty else { return }
+                            chatSearchIndex = (chatSearchIndex + 1) % matchedIds.count
+                            stickBottom = false
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(matchedIds[chatSearchIndex], anchor: .center)
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 12, weight: .semibold))
+                                .frame(width: 26, height: 26)
+                        }
+                        .disabled(matchedIds.isEmpty)
+
+                        Button("完成") {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                showChatSearch = false
+                                chatSearchQuery = ""
+                                chatSearchIndex = 0
+                            }
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemBackground))
+                    .overlay(alignment: .bottom) { Divider().opacity(0.35) }
+                    .onChange(of: chatSearchQuery) { _ in
+                        chatSearchIndex = 0
+                        let nextKw = chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if !nextKw.isEmpty, let first = units.first(where: { unitMatchesQuery($0, lowerQuery: nextKw) }) {
+                            stickBottom = false
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(first.id, anchor: .center)
+                            }
                         }
                     }
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
                 }
 
-                let units = displayUnits
-                let lastId = units.last?.id
-                ForEach(units) { unit in
-                    ChatUnitRow(
-                        unit: unit,
-                        isLive: state.isCurrentTaskRunning && lastId == unit.id,
-                        canRecover: !state.isCurrentTaskRunning && lastId == unit.id,
-                        speakingItemId: speech.speakingItemId,
-                        loadingTTSItemId: speech.loadingTTSItemId,
-                        menu: assistantMenu,
-                        onMenu: { assistantMenu = $0 },
-                        actions: rowActions
-                    )
-                    .equatable()
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                }
+                List {
+                    if state.items.isEmpty {
+                        Group {
+                            if state.loadingSession != nil {
+                                loadingState
+                            } else {
+                                emptyState
+                            }
+                        }
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
+                    }
+
+                    let lastId = units.last?.id
+                    ForEach(units) { unit in
+                        ChatUnitRow(
+                            unit: unit,
+                            isLive: state.isCurrentTaskRunning && lastId == unit.id,
+                            canRecover: !state.isCurrentTaskRunning && lastId == unit.id,
+                            isSearchHighlighted: activeSearchId == unit.id,
+                            speakingItemId: speech.speakingItemId,
+                            loadingTTSItemId: speech.loadingTTSItemId,
+                            menu: assistantMenu,
+                            onMenu: { assistantMenu = $0 },
+                            actions: rowActions
+                        )
+                        .equatable()
+                        .id(unit.id)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    }
 
                 if state.isCurrentTaskRunning {
                     HStack(spacing: 7) {
@@ -990,6 +1247,7 @@ struct ChatView: View {
             .onAppear {
                 forceScrollToBottom(proxy)
             }
+            }
         }
     }
 
@@ -1019,6 +1277,10 @@ struct ChatView: View {
             resumeSwitchAccount: {
                 inputFocused = false
                 showResumeAccountPicker = true
+            },
+            inspectTool: { payload in
+                dismissKeyboard()
+                chatToolSheet = .toolDetail(payload)
             }
         )
     }
@@ -1552,9 +1814,117 @@ struct ChatView: View {
         }
     }
 
+    // MARK: - @ 工作区文件提及补全（对标 OpenMinis MentionMenu）
+
+    private func activeMentionToken(in text: String) -> String? {
+        guard !text.hasPrefix("/") else { return nil }
+        guard let lastAt = text.lastIndex(of: "@") else { return nil }
+        if lastAt > text.startIndex {
+            let prev = text[text.index(before: lastAt)]
+            if !prev.isWhitespace && !prev.isNewline { return nil }
+        }
+        let after = text[text.index(after: lastAt)...]
+        if after.contains(where: { $0.isWhitespace || $0.isNewline }) { return nil }
+        if after.count > 48 { return nil }
+        return String(after)
+    }
+
+    private func scheduleMentionSearch(for text: String) {
+        mentionDebounce?.cancel()
+        guard let token = activeMentionToken(in: text) else {
+            if !mentionHits.isEmpty { mentionHits = [] }
+            return
+        }
+        mentionDebounce = Task {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            let hits = (try? await APIClient.shared.fsSearch(query: token)) ?? []
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if activeMentionToken(in: input) == token {
+                    mentionHits = hits
+                }
+            }
+        }
+    }
+
+    private func applyMentionHit(_ hit: FSSearchHit) {
+        if let lastAt = input.lastIndex(of: "@") {
+            input = String(input[..<lastAt]) + hit.path + " "
+        } else {
+            appendMentionPath(hit.path)
+        }
+        mentionHits = []
+    }
+
+    private func appendMentionPath(_ path: String) {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        input = trimmed.isEmpty ? "\(path) " : "\(input) \(path) "
+        inputFocused = true
+    }
+
+    @ViewBuilder
+    private var fileMentionBar: some View {
+        let visibleHits = Array(mentionHits.prefix(8))
+        if !visibleHits.isEmpty {
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(visibleHits) { hit in
+                        let icon = MessageRow.fileIconInfo(for: hit.name)
+                        Button {
+                            applyMentionHit(hit)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: icon.symbol)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(icon.color)
+                                    .frame(width: 24, height: 24)
+                                    .background(icon.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(hit.name)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(hit.relPath)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+
+                                Spacer(minLength: 4)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if hit.id != visibleHits.last?.id {
+                            Divider().opacity(0.3).padding(.leading, 48)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: min(CGFloat(visibleHits.count) * 50, 220))
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(Color.primary.opacity(0.1), lineWidth: 0.8)
+            )
+            .shadow(color: .black.opacity(0.08), radius: 10, y: -2)
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+    }
+
     private var composer: some View {
         VStack(spacing: 0) {
             slashCommandBar
+            fileMentionBar
 
             // 编辑态提示条
             if let editing = editingItem {

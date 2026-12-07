@@ -7,6 +7,7 @@ struct MarkdownView: View {
     let text: String
     /// 正在流式输出：用 SwiftUI 渲染保证高度同步、贴底跟手；结束后再切 UIKit 提供选择
     var isLive: Bool = false
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     var body: some View {
         // MarkdownParser.parse 内置 O(1) NSCache 缓存；直接同步读取可彻底消除
@@ -101,12 +102,7 @@ struct MarkdownView: View {
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
-        switch level {
-        case 1: return 22
-        case 2: return 19
-        case 3: return 17
-        default: return 15.5
-        }
+        appearance.headingSize(level)
     }
 }
 
@@ -188,6 +184,7 @@ struct CalloutView: View {
 struct ParagraphView: View {
     let text: String
     var isLive: Bool = false
+    @ObservedObject private var appearance = AppearanceSettings.shared
 
     private var segs: [InlineSeg] { InlineParser.parse(text) }
 
@@ -202,15 +199,17 @@ struct ParagraphView: View {
 
     private var attributed: AttributedString {
         var out = AttributedString()
+        let bodyPt = appearance.bodySize
+        let codePt = appearance.inlineCodeSize
         for seg in segs {
             guard case .text(let t, let bold, let code) = seg else { continue }
             var a = AttributedString(t)
             if code {
-                a.font = .system(size: 14.5, design: .monospaced)
+                a.font = .system(size: codePt, design: .monospaced)
                 a.foregroundColor = .accentColor
                 a.backgroundColor = Color(.secondarySystemBackground)
             } else {
-                a.font = .system(size: 16.5, weight: bold ? .semibold : .regular)
+                a.font = .system(size: bodyPt, weight: bold ? .semibold : .regular)
             }
             out.append(a)
         }
@@ -227,21 +226,24 @@ struct ParagraphView: View {
     /// 把公式转成 Unicode 后拼进 AttributedString，用系统字体排
     private var attributedWithMath: AttributedString {
         var out = AttributedString()
+        let bodyPt = appearance.bodySize
+        let codePt = appearance.inlineCodeSize
+        let mathPt = appearance.mathSize
         for seg in segs {
             switch seg {
             case .text(let t, let bold, let code):
                 var a = AttributedString(t)
                 if code {
-                    a.font = .system(size: 14.5, design: .monospaced)
+                    a.font = .system(size: codePt, design: .monospaced)
                     a.foregroundColor = .accentColor
                 } else {
-                    a.font = .system(size: 16.5, weight: bold ? .semibold : .regular)
+                    a.font = .system(size: bodyPt, weight: bold ? .semibold : .regular)
                 }
                 out.append(a)
             case .math(let tex):
                 var a = AttributedString(LatexToUnicode.convert(tex))
                 // 公式用衬线体，与正文区分开
-                a.font = .system(size: 17, design: .serif)
+                a.font = .system(size: mathPt, design: .serif)
                 a.foregroundColor = .primary
                 out.append(a)
             case .image:
@@ -329,15 +331,45 @@ struct ParagraphView: View {
 struct CodeBlockView: View {
     let lang: String
     let code: String
+    @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var copied = false
+    @State private var previewContent: WebPreviewContent? = nil
+
+    private var previewKind: WebPreviewContent? {
+        let low = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low == "svg" || trimmed.hasPrefix("<svg") {
+            return .svg(code: code, title: "SVG 实时预览")
+        }
+        if low == "html" || low == "htm" || trimmed.hasPrefix("<!doctype html") || trimmed.hasPrefix("<html") {
+            return .html(code: code, title: "HTML 实时预览")
+        }
+        return nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
                 Text(lang.isEmpty ? "CODE" : lang.uppercased())
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.secondary)
                 Spacer()
+                if let p = previewKind {
+                    Button {
+                        previewContent = p
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "play.rectangle.fill")
+                            Text("预览")
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
                 Button {
                     UIPasteboard.general.string = code
                     copied = true
@@ -360,7 +392,7 @@ struct CodeBlockView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
-                    .font(.system(size: 12.5, design: .monospaced))
+                    .font(.system(size: appearance.codeBlockSize, design: .monospaced))
                     .lineSpacing(3)
                     .foregroundStyle(.primary)
                     .textSelection(.enabled)
@@ -373,6 +405,9 @@ struct CodeBlockView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(Color(.separator).opacity(0.24), lineWidth: 0.5)
         )
+        .sheet(item: $previewContent) { c in
+            WebPreviewSheet(content: c)
+        }
     }
 }
 

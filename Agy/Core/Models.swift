@@ -803,3 +803,104 @@ struct ChatItem: Identifiable {
     /// 原文（不含附件路径），编辑时回填
     var rawText: String? = nil
 }
+
+// MARK: - VPS 工作区文件浏览器 & 远程终端（对标 OpenMinis FileBrowser + Terminal）
+
+struct FSRootItem: Decodable, Identifiable, Hashable {
+    let name: String
+    let path: String
+    let icon: String?
+    var id: String { path }
+}
+
+struct FSEntryItem: Decodable, Identifiable, Hashable {
+    let name: String
+    let path: String
+    let isDir: Bool
+    let size: Int
+    let mtime: Double
+    let ext: String
+    let isImage: Bool
+    let isHtml: Bool
+    let isText: Bool
+
+    var id: String { path }
+
+    enum CodingKeys: String, CodingKey {
+        case name, path, size, mtime, ext
+        case isDir = "is_dir"
+        case isImage = "is_image"
+        case isHtml = "is_html"
+        case isText = "is_text"
+    }
+}
+
+struct FSListResponse: Decodable {
+    let ok: Bool?
+    let path: String?
+    let parent: String?
+    let roots: [FSRootItem]?
+    let items: [FSEntryItem]?
+    let error: String?
+}
+
+struct FSReadResponse: Decodable {
+    let ok: Bool?
+    let path: String?
+    let name: String?
+    let ext: String?
+    let size: Int?
+    let mtime: Double?
+    let truncated: Bool?
+    let content: String?
+    let error: String?
+}
+
+struct FSWriteResponse: Decodable {
+    let ok: Bool?
+    let path: String?
+    let size: Int?
+    let mtime: Double?
+    let error: String?
+}
+
+struct FSSearchHit: Decodable, Identifiable, Hashable {
+    let name: String
+    let path: String
+    let relPath: String
+    let isDir: Bool?
+    let size: Int?
+    let ext: String?
+
+    var id: String { path }
+
+    enum CodingKeys: String, CodingKey {
+        case name, path, size, ext
+        case relPath = "rel_path"
+        case isDir = "is_dir"
+    }
+}
+
+struct FSSearchResponse: Decodable {
+    let ok: Bool?
+    let root: String?
+    let query: String?
+    let items: [FSSearchHit]?
+    let error: String?
+}
+
+struct TerminalExecResponse: Decodable {
+    let ok: Bool?
+    let exitCode: Int?
+    let output: String?
+    let cwd: String?
+    let durationMs: Int?
+    let truncated: Bool?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, output, cwd, truncated, error
+        case exitCode = "exit_code"
+        case durationMs = "duration_ms"
+    }
+}
