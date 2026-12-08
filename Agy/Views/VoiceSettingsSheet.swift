@@ -530,7 +530,7 @@ struct VoiceSettingsSheet: View {
                             get: { Double(liveDraft.silenceDurationMs) },
                             set: { liveDraft.silenceDurationMs = Int($0); dirty = true }
                         ),
-                        in: 300...1200,
+                        in: 200...1200,
                         step: 50
                     )
                 }

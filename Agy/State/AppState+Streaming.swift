@@ -526,6 +526,29 @@ extension AppState {
         hook.continuation.resume(returning: "")
     }
 
+    private func hasAssistantOutputForLiveHook(taskId: String, items buf: [ChatItem]) -> Bool {
+        guard let hook = liveVoiceHooks[taskId] else { return false }
+        let isUserItem: (ChatItem) -> Bool = { item in
+            if case .user = item.kind { return true }
+            return false
+        }
+        let startIdx: Int?
+        if let idx = buf.lastIndex(where: { $0.taskId == taskId && isUserItem($0) }) {
+            startIdx = buf.index(after: idx)
+        } else if let idx = buf.firstIndex(where: { $0.id == hook.userBubbleId }) {
+            startIdx = buf.index(after: idx)
+        } else {
+            startIdx = nil
+        }
+        guard let s = startIdx, s < buf.endIndex else { return false }
+        for item in buf[s...] {
+            if case .assistant(let t) = item.kind, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
     func resolveLiveVoiceHook(taskId: String, items buf: [ChatItem]) {
         guard let hook = liveVoiceHooks.removeValue(forKey: taskId) else { return }
         // P0-8: 优先通过 taskId 定位本轮用户消息，其次查 userBubbleId，最后严格截断在最后一个 .user 之后，绝不误读上一轮历史回复
@@ -785,7 +808,10 @@ extension AppState {
 
         var buf = taskBuffers[taskId] ?? (activeSessionKey == sid ? items : [])
         finalizeRunningTools(in: &buf)
-        let deferLiveHookToReconcile = needsImmediateReconcile && (liveVoiceHooks[taskId] != nil)
+        // v6.10.3: 仅在本地缓冲尚未收到任何正文时才延迟到 reconcileWithRetry，避免白等 600~2500ms
+        let deferLiveHookToReconcile = needsImmediateReconcile
+            && (liveVoiceHooks[taskId] != nil)
+            && !hasAssistantOutputForLiveHook(taskId: taskId, items: buf)
         if !deferLiveHookToReconcile {
             resolveLiveVoiceHook(taskId: taskId, items: buf)
         }

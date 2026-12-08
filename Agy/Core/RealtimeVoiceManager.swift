@@ -48,7 +48,7 @@ struct RealtimeVoiceConfig: Codable, Equatable {
     var routingMode: RealtimeRoutingMode = .smartBridge
     var customInstructions: String = ""
     var vadThreshold: Double = 0.72
-    var silenceDurationMs: Int = 550
+    var silenceDurationMs: Int = 300
     var showCaptionsByDefault: Bool = true
     var preferSpeaker: Bool = true
     var cachedModels: [String] = []
@@ -388,8 +388,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.isInterrupted = false
             self.targetSampleRate = Double(max(8000, min(48000, sampleRate)))
             self.preferSpeaker = preferSpeaker
-            self.chunkByteThreshold = max(1600, Int(self.targetSampleRate * 0.06) * 2)
-            self.prebufferThresholdFrames = max(800, Int(self.targetSampleRate * 0.08))
+            self.chunkByteThreshold = max(960, Int(self.targetSampleRate * 0.03) * 2)
+            self.prebufferThresholdFrames = max(480, Int(self.targetSampleRate * 0.04))
             self.onMicChunk = onMicChunk
             self.onPlaybackLevel = onPlaybackLevel
             self.onPlaybackFinished = onPlaybackFinished
@@ -992,6 +992,7 @@ final class RealtimeVoiceManager: ObservableObject {
     static let shared = RealtimeVoiceManager()
 
     private static let configKey = "agy_realtime_voice_config_v1"
+    private static let vadMigratedV6103Key = "agy_rt_vad_migrated_v6103"
     private static let apiKeyAccount = "agy_custom_realtime_api_key"
 
     @Published var config: RealtimeVoiceConfig {
@@ -1048,6 +1049,7 @@ final class RealtimeVoiceManager: ObservableObject {
     private var isResponseInProgress = false
     private var activeResponseId: String? = nil
     private var pendingToolOutputs: [(callId: String, output: String)] = []
+    private var toolsTemporarilyStrippedForTurn2 = false
     private var activeAssistantCaptionId: UUID? = nil
     private var pendingContextSummary: String = ""
     private var sessionUpdateSent = false
@@ -1065,11 +1067,22 @@ final class RealtimeVoiceManager: ObservableObject {
 
     private init() {
         if let d = UserDefaults.standard.data(forKey: Self.configKey),
-           let decoded = try? JSONDecoder().decode(RealtimeVoiceConfig.self, from: d) {
+           var decoded = try? JSONDecoder().decode(RealtimeVoiceConfig.self, from: d) {
+            // v6.10.3 一次性低延迟迁移：将旧版默认 550ms VAD 自动优化为 300ms（保留用户自定义其他值）
+            if !UserDefaults.standard.bool(forKey: Self.vadMigratedV6103Key) {
+                UserDefaults.standard.set(true, forKey: Self.vadMigratedV6103Key)
+                if decoded.silenceDurationMs == 550 {
+                    decoded.silenceDurationMs = 300
+                    if let updated = try? JSONEncoder().encode(decoded) {
+                        UserDefaults.standard.set(updated, forKey: Self.configKey)
+                    }
+                }
+            }
             self.config = decoded
             self.preferSpeaker = decoded.preferSpeaker
             self.showCaptions = decoded.showCaptionsByDefault
         } else {
+            UserDefaults.standard.set(true, forKey: Self.vadMigratedV6103Key)
             self.config = RealtimeVoiceConfig()
         }
     }
@@ -1266,6 +1279,7 @@ final class RealtimeVoiceManager: ObservableObject {
         pendingToolOutputs.removeAll()
         isResponseInProgress = false
         activeResponseId = nil
+        toolsTemporarilyStrippedForTurn2 = false
         connectedServerModel = nil
         reconnectAttempts = 0
         callStartedAt = Date()
@@ -1284,6 +1298,7 @@ final class RealtimeVoiceManager: ObservableObject {
         lastHTTPStatusCode = nil
         isResponseInProgress = false
         activeResponseId = nil
+        toolsTemporarilyStrippedForTurn2 = false
         phase = isReconnect ? .reconnecting(attempt: reconnectAttempts) : .connecting
         UIApplication.shared.isIdleTimerDisabled = true
 
@@ -1551,6 +1566,7 @@ final class RealtimeVoiceManager: ObservableObject {
         isAudioPlaying = false
         isResponseInProgress = false
         activeResponseId = nil
+        toolsTemporarilyStrippedForTurn2 = false
         audioLevel = 0
         activeAgentStep = nil
         activeAssistantCaptionId = nil
@@ -1586,6 +1602,7 @@ final class RealtimeVoiceManager: ObservableObject {
         isAudioPlaying = false
         activeAssistantCaptionId = nil
         sendJSON(["type": "response.cancel"])
+        restoreToolsAfterTurn2IfNeeded()
         if activeAgentStep == nil && phase.isActiveSession {
             phase = .listening
         }
@@ -1678,6 +1695,7 @@ final class RealtimeVoiceManager: ObservableObject {
             audioPipeline.interruptPlayback()
             isAudioPlaying = false
             activeAssistantCaptionId = nil
+            restoreToolsAfterTurn2IfNeeded()
             if activeAgentStep == nil {
                 phase = .userSpeaking
             }
@@ -1755,8 +1773,12 @@ final class RealtimeVoiceManager: ObservableObject {
                 appendCaption(role: .system, text: "回复失败：\(reason)")
             }
 
-            // P1-2: 若工具结果在上一轮响应结束前就已返回并排队，此刻安全触发播报
-            flushPendingToolOutputsIfReady()
+            // P1-2: 若工具结果在上一轮响应结束前就已返回并排队，此刻安全触发 Turn 2 快速播报；否则若刚结束 Turn 2 则恢复 tools 定义
+            if !pendingToolOutputs.isEmpty {
+                flushPendingToolOutputsIfReady()
+            } else {
+                restoreToolsAfterTurn2IfNeeded()
+            }
 
             if !isAudioPlaying && activeAgentStep == nil && pendingToolOutputs.isEmpty && phase.isActiveSession {
                 phase = .listening
@@ -1834,9 +1856,10 @@ final class RealtimeVoiceManager: ObservableObject {
             ]
 
         case .xaiNested:
-            // 实测验证：xAI Grok Voice 3.0 需同时在 audio.input.turn_detection 与顶层写入 VAD/voice 才真实生效
+            // v6.10.3: 实测 grok-voice-3.0 显式指定 reasoning.effort="none" 可大幅降低推理与 Turn 2 首包延迟
             sessionDict["voice"] = config.trimmedVoice
             sessionDict["turn_detection"] = turnDetection
+            sessionDict["reasoning"] = ["effort": "none"]
             sessionDict["audio"] = [
                 "input": [
                     "format": ["type": "audio/pcm", "rate": rate],
@@ -1962,53 +1985,67 @@ final class RealtimeVoiceManager: ObservableObject {
                 self.phase = .thinking
             }
 
-            let maxLen = 3200
+            let maxLen = 1800
             let trimmedResult: String
             if result.count > maxLen {
-                trimmedResult = String(result.prefix(maxLen)) + "\n…（完整内容与代码已写入当前文字聊天记录，请用简洁口语向用户汇报重点）"
+                trimmedResult = String(result.prefix(maxLen)) + "…（完整内容已写入聊天记录，请用一两句简洁口语汇报核心结论）"
             } else {
                 trimmedResult = result
             }
             self.appendCaption(role: .agent, text: "执行完成，正在口语播报…")
-
-            let payloadObj: [String: Any] = [
-                "status": "completed",
-                "result": trimmedResult,
-                "hint": "请用自然简短的口语向用户总结核心结果；如有详细代码或长日志，告知用户已同步保存在文字对话中。"
-            ]
-            let jsonOut: String
-            if let d = try? JSONSerialization.data(withJSONObject: payloadObj),
-               let s = String(data: d, encoding: .utf8) {
-                jsonOut = s
-            } else {
-                jsonOut = trimmedResult
-            }
-            self.enqueueOrSendToolOutput(callId: callId, output: jsonOut)
+            self.enqueueOrSendToolOutput(callId: callId, output: trimmedResult)
         }
         activeToolTasks[callId] = task
     }
 
-    /// P1-2: 若语音层仍在吐上一轮安抚语，排队等 response.done 后再发 response.create，杜绝 conversation_already_has_active_response
+    /// v6.10.3: 工具结果 Turn 2 强制 reasoning.effort="none" 并临时去掉 tools 定义（流水线发送不额外等往返），消除 3s+ 工具推理等待
     private func enqueueOrSendToolOutput(callId: String, output: String) {
-        sendJSON([
-            "type": "conversation.item.create",
-            "item": [
-                "type": "function_call_output",
-                "call_id": callId,
-                "output": output
-            ]
-        ])
         if isResponseInProgress {
             pendingToolOutputs.append((callId, output))
         } else {
-            sendJSON(["type": "response.create"])
+            dispatchToolResultTurn2(items: [(callId, output)])
         }
     }
 
     private func flushPendingToolOutputsIfReady() {
         guard !isResponseInProgress, !pendingToolOutputs.isEmpty else { return }
+        let items = pendingToolOutputs
         pendingToolOutputs.removeAll()
+        dispatchToolResultTurn2(items: items)
+    }
+
+    private func dispatchToolResultTurn2(items: [(callId: String, output: String)]) {
+        guard !items.isEmpty else { return }
+        // 1. 流水线临时剥离 tools 并锁定 reasoning.effort="none"，避免语音层在播报工具结果时陷入 3s+ 重思考/二次工具规划
+        if config.routingMode != .voiceOnly {
+            var fastSession: [String: Any] = ["tools": []]
+            if protocolFlavor == .xaiNested {
+                fastSession["reasoning"] = ["effort": "none"]
+            } else if protocolFlavor == .openaiGA {
+                fastSession["type"] = "realtime"
+            }
+            sendJSON(["type": "session.update", "session": fastSession])
+            toolsTemporarilyStrippedForTurn2 = true
+        }
+        // 2. 紧接着写入 function_call_output 并触发播报
+        for entry in items {
+            sendJSON([
+                "type": "conversation.item.create",
+                "item": [
+                    "type": "function_call_output",
+                    "call_id": entry.callId,
+                    "output": entry.output
+                ]
+            ])
+        }
         sendJSON(["type": "response.create"])
+    }
+
+    private func restoreToolsAfterTurn2IfNeeded() {
+        guard toolsTemporarilyStrippedForTurn2 else { return }
+        toolsTemporarilyStrippedForTurn2 = false
+        guard phase.isActiveSession, sessionUpdateSent, config.routingMode != .voiceOnly else { return }
+        sendSessionUpdate(flavor: protocolFlavor, epoch: connectionEpoch)
     }
 
     private func sendJSON(_ dict: [String: Any]) {
