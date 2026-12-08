@@ -343,6 +343,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var playbackEngine: AVAudioEngine?
     private var playbackPlayerNode: AVAudioPlayerNode?
     private var playbackRunning: Bool = false
+    private var playbackSpeakerGate: SpeakerVerificationGate?
 
     private var targetSampleRate: Double = 24000
     private var preferSpeaker: Bool = true
@@ -428,6 +429,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.onAudioError = onAudioError
             self.playbackQueue.sync {
                 self.prebufferThresholdFrames = prebufFrames
+                self.playbackSpeakerGate = speakerGate
                 self.onPlaybackLevel = onPlaybackLevel
                 self.onPlaybackFinished = onPlaybackFinished
             }
@@ -454,10 +456,11 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         }
     }
 
-    /// 新回复开始时复位播报流预缓冲状态
+    /// 新回复开始时复位播报流预缓冲状态，并立即关闭上轮声纹放行窗防止 AI 自激回声
     func beginAssistantAudioTurn() {
         playbackQueue.async { [weak self] in
             guard let self else { return }
+            self.playbackSpeakerGate?.closeTurnForAssistantReply()
             self.turnAudioStreamDone = false
             self.pcmCarryByte = nil
             if self.scheduledBuffers == 0 {
@@ -551,6 +554,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     player.play()
                 }
             }
+            self.playbackSpeakerGate?.setAssistantSpeaking(false)
             self.onPlaybackLevel?(0)
         }
     }
@@ -570,6 +574,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.onRouteChanged = nil
             self.onAudioError = nil
             self.playbackQueue.sync {
+                self.playbackSpeakerGate = nil
                 self.onPlaybackLevel = nil
                 self.onPlaybackFinished = nil
             }
@@ -626,6 +631,9 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             emitPlaybackLevelThrottled(rms)
         }
         scheduledBuffers += 1
+        // 同步向声纹门禁反馈当前扬声器电平并标记播报中（音频线程直接同步，零 MainActor 延迟）
+        playbackSpeakerGate?.setAssistantSpeaking(true)
+        playbackSpeakerGate?.setPlaybackLevel(rms)
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
             self.playbackQueue.async {
@@ -634,14 +642,17 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 if self.scheduledBuffers == 0 {
                     if self.turnAudioStreamDone && self.prebufferQueue.isEmpty {
                         self.hasStartedTurnPlayback = false
+                        self.playbackSpeakerGate?.setAssistantSpeaking(false)
                         self.onPlaybackLevel?(0)
                         self.onPlaybackFinished?()
                     } else if !self.prebufferQueue.isEmpty {
                         self.flushPrebufferLocked()
                     } else {
+                        self.playbackSpeakerGate?.setPlaybackLevel(0.04)
                         self.onPlaybackLevel?(0.06)
                     }
                 } else {
+                    self.playbackSpeakerGate?.setPlaybackLevel(rms)
                     self.emitPlaybackLevelThrottled(rms)
                 }
             }
@@ -694,7 +705,11 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         stopEngineLocked(deactivateSession: false)
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+            let hasExt = externalRouteDisplayNameLocked() != nil
+            let catOpts: AVAudioSession.CategoryOptions = (preferSpeaker && !hasExt)
+                ? [.allowBluetooth, .defaultToSpeaker]
+                : [.allowBluetooth]
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: catOpts)
             try session.setPreferredSampleRate(targetSampleRate)
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
@@ -1897,6 +1912,7 @@ final class RealtimeVoiceManager: ObservableObject {
             let rid = (obj["response"] as? [String: Any])?["id"] as? String
                 ?? obj["response_id"] as? String
             activeResponseId = rid
+            SpeakerVerificationManager.shared.realtimeGate.closeTurnForAssistantReply()
             audioPipeline.beginAssistantAudioTurn()
 
         case "input_audio_buffer.speech_started":
@@ -1906,6 +1922,7 @@ final class RealtimeVoiceManager: ObservableObject {
             }
             audioPipeline.interruptPlayback()
             isAudioPlaying = false
+            SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
             activeAssistantCaptionId = nil
             restoreToolsAfterTurn2IfNeeded()
             if activeAgentStep == nil {
@@ -1913,6 +1930,8 @@ final class RealtimeVoiceManager: ObservableObject {
             }
 
         case "input_audio_buffer.speech_stopped":
+            // 服务端已确认用户本轮说完，立刻关闭声纹放行窗，防止紧随其后的 AI 播报声漏回 server_vad
+            SpeakerVerificationManager.shared.realtimeGate.closeTurnForAssistantReply()
             if activeAgentStep == nil {
                 phase = .thinking
             }

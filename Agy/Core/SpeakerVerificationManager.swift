@@ -764,6 +764,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private var graceWindowSeconds: CFTimeInterval = 6.0
     private var profile: VoiceprintProfile? = nil
     private var isAssistantSpeaking: Bool = false
+    private var currentPlaybackLevel: Float = 0
 
     // 实时门控状态（由 stateLock 保护）
     private var state: GateState = .gatedIdle
@@ -780,9 +781,9 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private var chunksSinceLastVerify: Int = 0
     private var lastVerifiedTime: CFTimeInterval = 0
 
-    /// 30ms 切片本地能量双门槛（滞回防抖：AI 安静时灵敏捕获自然语速，AI 播报时略微抬高防残余回声误触发）
+    /// 30ms 切片本地能量双门槛（滞回防抖：AI 安静时灵敏捕获自然语速，AI 播报时随扬声器电平动态抬高抑制回声）
     private let onsetNormThresholdIdle: Float = 0.024
-    private let onsetNormThresholdDuringPlayback: Float = 0.045
+    private let onsetNormThresholdDuringPlayback: Float = 0.055
     private let sustainNormThreshold: Float = 0.015
     /// 渐进式三阶段验证样本数（严格对应预热固定桶 T=36 / T=80 / T=160）
     private let stage1Samples16k: Int = 6000    // 0.375s -> T=36
@@ -794,10 +795,10 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private let maxPreRollChunks: Int = 6
     /// 预缓冲原始 PCM 切片上限（最多 60 片 ≈ 1.80s，确保 Stage 2/3 通过时完整保留整句开头）
     private let maxPendingChunks: Int = 60
-    /// 机主说完后透传尾静音切片数（36 × 30ms ≈ 1.08s，确保远端 server_vad 顺利完成断句）
-    private let trailingSilencePassLimit: Int = 36
-    /// 拦截他人声音后的静音复位切片数（10 × 30ms ≈ 300ms）
-    private let blockedSilenceResetLimit: Int = 10
+    /// 机主说完后透传尾静音切片数（18 × 30ms = 540ms，充分覆盖 300ms server_vad 且在 AI 开声前及时关窗防回声）
+    private let trailingSilencePassLimit: Int = 18
+    /// 拦截他人声音后的静音复位切片数（8 × 30ms ≈ 240ms）
+    private let blockedSilenceResetLimit: Int = 8
 
     var onVerificationEvent: ((VoiceprintCheckLog, SpeakerInferenceMetrics) -> Void)?
     /// 当后台 verifyQueue 放行待发音频时通知音频采集队列立刻拉取发送（无需等下一个 30ms 切片）
@@ -818,8 +819,41 @@ final class SpeakerVerificationGate: @unchecked Sendable {
 
     func setAssistantSpeaking(_ speaking: Bool) {
         configLock.lock()
+        let wasSpeaking = self.isAssistantSpeaking
         self.isAssistantSpeaking = speaking
+        if !speaking {
+            self.currentPlaybackLevel = 0
+        }
         configLock.unlock()
+
+        if speaking && !wasSpeaking {
+            // AI 开始发声：立刻关闭上轮敞开的 .verifiedPass，杜绝 AI 扬声器声音借道回流 server_vad 引发自激复读循环
+            closeTurnForAssistantReply()
+        } else if !speaking && wasSpeaking {
+            // AI 播报结束：若因播报回声处于 .blockedOther，立刻复位为 .gatedIdle，机主无需等待即可直接开口
+            stateLock.lock()
+            if state == .blockedOther {
+                sessionGeneration &+= 1
+                resetTurnLocked()
+            }
+            stateLock.unlock()
+        }
+    }
+
+    func setPlaybackLevel(_ level: Float) {
+        configLock.lock()
+        self.currentPlaybackLevel = max(0, min(1.0, level))
+        configLock.unlock()
+    }
+
+    /// 服务端确认用户说完（speech_stopped）或 AI 开始生成/播报（response.created / audio delta）时立刻关闭放行窗
+    func closeTurnForAssistantReply() {
+        stateLock.lock()
+        if state == .verifiedPass {
+            sessionGeneration &+= 1
+            resetTurnLocked()
+        }
+        stateLock.unlock()
     }
 
     /// 复位单轮语音门控状态（保留宽限期时间戳）
@@ -882,6 +916,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         let curGrace = self.graceWindowSeconds
         let curProfile = self.profile
         let aiSpeaking = self.isAssistantSpeaking
+        let playLevel = self.currentPlaybackLevel
         configLock.unlock()
 
         guard isGateActive, let prof = curProfile, prof.isValid else {
@@ -900,10 +935,14 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         }
         let effectiveLevel = max(normLevel, min(1.0, chunkRMS * 4.5))
 
-        let onsetThresh = aiSpeaking ? onsetNormThresholdDuringPlayback : onsetNormThresholdIdle
+        // AI 播报期间按扬声器实时响度动态抬高起振门槛，过滤残余扬声器回声同时保留清晰机主打断
+        let onsetThresh: Float = aiSpeaking
+            ? max(onsetNormThresholdDuringPlayback, playLevel * 0.28)
+            : onsetNormThresholdIdle
+        let sustainThresh: Float = aiSpeaking ? max(0.028, playLevel * 0.16) : sustainNormThreshold
         let isOnsetSpeech = effectiveLevel >= onsetThresh
-        let isSustainedSpeech = effectiveLevel >= sustainNormThreshold
-        let withinGrace = (lastVerifiedTime > 0) && ((now - lastVerifiedTime) <= curGrace)
+        let isSustainedSpeech = effectiveLevel >= sustainThresh
+        let withinGrace = !aiSpeaking && (lastVerifiedTime > 0) && ((now - lastVerifiedTime) <= curGrace)
         let effectiveThreshold = withinGrace ? max(0.26, curThreshold - 0.05) : curThreshold
 
         switch state {
@@ -957,7 +996,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                                 profile: prof,
                                 threshold: effectiveThreshold,
                                 normLevel: effectiveLevel,
-                                reason: .shortUtteranceEnd
+                                reason: .shortUtteranceEnd,
+                                duringPlayback: aiSpeaking
                             )
                         } else {
                             resetTurnLocked()
@@ -978,7 +1018,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         profile: prof,
                         threshold: effectiveThreshold,
                         normLevel: effectiveLevel,
-                        reason: .stage1Fast
+                        reason: .stage1Fast,
+                        duringPlayback: aiSpeaking
                     )
                 } else if pendingStage == 1 && speechWindow16k.count >= stage2Samples16k {
                     pendingStage = 2
@@ -987,7 +1028,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         profile: prof,
                         threshold: effectiveThreshold,
                         normLevel: effectiveLevel,
-                        reason: .stage2Confirm
+                        reason: .stage2Confirm,
+                        duringPlayback: aiSpeaking
                     )
                 } else if pendingStage == 2 && speechWindow16k.count >= stage3Samples16k {
                     pendingStage = 3
@@ -996,7 +1038,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         profile: prof,
                         threshold: effectiveThreshold,
                         normLevel: effectiveLevel,
-                        reason: .stage3Final
+                        reason: .stage3Final,
+                        duringPlayback: aiSpeaking
                     )
                 }
             }
@@ -1041,6 +1084,11 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             }
 
         case .blockedOther:
+            // 始终维护 180ms 句首环形缓冲，确保机主在他人/AI回声之后开口切回时首字不丢失
+            preRollChunks.append(pcm16Chunk)
+            if preRollChunks.count > maxPreRollChunks {
+                preRollChunks.removeFirst(preRollChunks.count - maxPreRollChunks)
+            }
             if !isSustainedSpeech {
                 trailingSilenceChunks += 1
                 if trailingSilenceChunks >= blockedSilenceResetLimit {
@@ -1051,16 +1099,17 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             trailingSilenceChunks = 0
             appendToSpeechWindow(samples16kNow)
             chunksSinceLastVerify += 1
-            // 他人说完后若机主紧接着开口，每 ~420ms（14 切片）使用最长可达 0.82s(T=80) 的有效窗口异步复核
-            if chunksSinceLastVerify >= 14 && !isInferenceInFlight && speechWindow16k.count >= stage1Samples16k {
+            // 拦截态下每 ~300ms（10 切片）优先用最新 0.38s(T=36) 干净尾部窗口复核，避免被前面残留的 AI 回声稀释机主得分
+            if chunksSinceLastVerify >= 10 && !isInferenceInFlight && speechWindow16k.count >= stage1Samples16k {
                 chunksSinceLastVerify = 0
-                let winLen = speechWindow16k.count >= stage2Samples16k ? stage2Samples16k : stage1Samples16k
+                let winLen = aiSpeaking ? stage1Samples16k : (speechWindow16k.count >= stage2Samples16k ? stage2Samples16k : stage1Samples16k)
                 dispatchAsyncVerifyLocked(
                     samples: Array(speechWindow16k.suffix(winLen)),
                     profile: prof,
                     threshold: effectiveThreshold,
                     normLevel: effectiveLevel,
-                    reason: .blockedSwitchCheck
+                    reason: .blockedSwitchCheck,
+                    duringPlayback: aiSpeaking
                 )
             }
             return []
@@ -1072,7 +1121,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         profile: VoiceprintProfile,
         threshold: Float,
         normLevel: Float,
-        reason: VerifyReason
+        reason: VerifyReason,
+        duringPlayback: Bool = false
     ) {
         isInferenceInFlight = true
         let gen = sessionGeneration
@@ -1093,6 +1143,9 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             let detail = emb.map { SpeakerCAMPPModel.scoreEmbeddingDetail($0, against: profile) }
 
             let reasonLabel: String = {
+                if duringPlayback && reason != .periodicPassRecheck {
+                    return "播报回声/打断"
+                }
                 switch reason {
                 case .stage1Fast: return "实时S1"
                 case .stage2Confirm: return "实时S2"
@@ -1188,6 +1241,12 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                     self.state = .verifiedPass
                     self.trailingSilenceChunks = 0
                     self.chunksSinceLastVerify = 0
+                    if !self.preRollChunks.isEmpty {
+                        self.readyBurstChunks = self.preRollChunks
+                        self.readyBurstNormLevel = normLevel
+                        self.preRollChunks.removeAll(keepingCapacity: true)
+                        shouldWakeup = true
+                    }
                 }
                 notifyLog = VoiceprintCheckLog(
                     timestamp: Date(), source: reasonLabel, passed: ok,
@@ -1371,12 +1430,15 @@ final class SpeakerVerificationManager: ObservableObject {
                 if !log.passed {
                     self.filteredNonOwnerCount += 1
                     self.lastFilteredAt = Date()
-                    self.showTransientFilteredAlert = true
-                    self.filteredAlertClearTask?.cancel()
-                    self.filteredAlertClearTask = Task { @MainActor [weak self] in
-                        try? await Task.sleep(nanoseconds: 3_500_000_000)
-                        guard !Task.isCancelled else { return }
-                        self?.showTransientFilteredAlert = false
+                    // 若是 AI 播报期间被门禁静默拦下的扬声器回声，写入诊断日志即可，避免顶部频繁闪橙色误导用户
+                    if !log.source.contains("播报回声") {
+                        self.showTransientFilteredAlert = true
+                        self.filteredAlertClearTask?.cancel()
+                        self.filteredAlertClearTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 3_500_000_000)
+                            guard !Task.isCancelled else { return }
+                            self?.showTransientFilteredAlert = false
+                        }
                     }
                 } else {
                     self.filteredAlertClearTask?.cancel()
