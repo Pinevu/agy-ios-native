@@ -53,46 +53,15 @@ struct LiveVoiceOverlayView: View {
 
                 VStack(spacing: 0) {
                     topBar
-                        .padding(.horizontal, 18)
-                        .padding(.top, 8)
-                        .layoutPriority(2)
-
-                    if live.isConfigured, let title = boundSessionDisplayTitle {
-                        Button {
-                            minimizeOrClose()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "bubble.left.and.bubble.right.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(phaseColors[0])
-                                Text("续聊 · \(title)")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.76))
-                                    .lineLimit(1)
-                                if live.isCallOngoing {
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.45))
-                                }
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 4.5)
-                            .background(.white.opacity(0.08), in: Capsule())
-                            .overlay(Capsule().stroke(.white.opacity(0.11), lineWidth: 0.5))
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 24)
+                        .padding(.horizontal, 16)
                         .padding(.top, 6)
                         .layoutPriority(2)
-                        .accessibilityLabel("返回聊天页查看会话「\(title)」，通话保持在悬浮按钮中")
-                    }
 
-                    if live.isConfigured && speakerVerify.isEffectivelyActive {
-                        voiceprintGatePill
-                            .padding(.horizontal, 24)
-                            .padding(.top, 5)
+                    if live.isConfigured {
+                        topSubStatusRow
+                            .padding(.horizontal, 18)
+                            .padding(.top, 8)
                             .layoutPriority(2)
-                            .transition(.opacity.combined(with: .scale(scale: 0.95)))
                     }
 
                     if !live.isConfigured {
@@ -153,6 +122,7 @@ struct LiveVoiceOverlayView: View {
                 .animation(.spring(response: 0.40, dampingFraction: 0.86), value: hasCaptions)
                 .animation(.spring(response: 0.38, dampingFraction: 0.86), value: expanded)
                 .animation(.easeOut(duration: 0.22), value: hasAgentPill)
+                .animation(.easeInOut(duration: 0.24), value: speakerVerify.showTransientFilteredAlert)
             }
         }
         .preferredColorScheme(.dark)
@@ -255,53 +225,62 @@ struct LiveVoiceOverlayView: View {
         showSettings = true
     }
 
-    /// 端侧声纹门禁状态胶囊（仅在开启且已注册声纹时显示，拦截旁人声音时高亮提醒）
-    private var voiceprintGatePill: some View {
-        let isFilteredAlert = !speakerVerify.lastRealtimePassed && speakerVerify.filteredNonOwnerCount > 0
-        let scoreText: String = {
-            guard let s = speakerVerify.lastRealtimeScore else { return "" }
-            return String(format: " · %.2f", s)
-        }()
-        let labelText: String = {
-            if isFilteredAlert {
-                let cnt = speakerVerify.filteredNonOwnerCount
-                return cnt > 1
-                    ? "已拦截非机主人声 ×\(cnt)\(scoreText)"
-                    : "已拦截非机主人声\(scoreText)"
+    /// 顶部精简单行副状态条：将「会话上下文」与「瞬态声纹拦截提醒」合二为一，彻底消除三层堆叠感
+    @ViewBuilder
+    private var topSubStatusRow: some View {
+        let showFilterBanner = speakerVerify.isEffectivelyActive && speakerVerify.showTransientFilteredAlert
+        if showFilterBanner {
+            let scoreText = speakerVerify.lastRealtimeScore.map { String(format: " · %.2f", $0) } ?? ""
+            Button {
+                openLiveSettingsSafely(initialTab: 3)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "hand.raised.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.orange)
+                    Text("已过滤非机主人声\(scoreText)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.orange.opacity(0.95))
+                        .lineLimit(1)
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.orange.opacity(0.70))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Color.orange.opacity(0.16), in: Capsule())
+                .overlay(Capsule().stroke(Color.orange.opacity(0.38), lineWidth: 0.6))
             }
-            if let s = speakerVerify.lastRealtimeScore {
-                return String(format: "声纹门禁已验证机主 · %.2f", s)
+            .buttonStyle(.plain)
+            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            .accessibilityLabel("已过滤非机主人声，点击调整声纹阈值")
+        } else if let title = boundSessionDisplayTitle {
+            Button {
+                minimizeOrClose()
+            } label: {
+                HStack(spacing: 5.5) {
+                    Image(systemName: "bubble.left.and.bubble.right.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(phaseColors[0])
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
+                    if live.isCallOngoing {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.42))
+                    }
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 4.5)
+                .background(.white.opacity(0.06), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.10), lineWidth: 0.5))
             }
-            return "声纹门禁守护中（仅响应机主）"
-        }()
-
-        return Button {
-            openLiveSettingsSafely(initialTab: 3)
-        } label: {
-            HStack(spacing: 5.5) {
-                Image(systemName: isFilteredAlert ? "hand.raised.fill" : "checkmark.shield.fill")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(isFilteredAlert ? Color.orange : Color.mint)
-                Text(labelText)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(isFilteredAlert ? Color.orange.opacity(0.95) : .white.opacity(0.76))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(
-                (isFilteredAlert ? Color.orange.opacity(0.18) : Color.mint.opacity(0.12)),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule().stroke(
-                    isFilteredAlert ? Color.orange.opacity(0.45) : Color.mint.opacity(0.28),
-                    lineWidth: 0.6
-                )
-            )
+            .buttonStyle(.plain)
+            .transition(.opacity)
+            .accessibilityLabel("返回聊天页查看会话「\(title)」，通话保持在悬浮按钮中")
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(labelText)，点击进入声纹门禁设置")
     }
 
     // MARK: - 动态氛围背景
@@ -364,82 +343,114 @@ struct LiveVoiceOverlayView: View {
         }
     }
 
-    // MARK: - 顶部栏
+    // MARK: - 顶部栏（左右对称玻璃图标 + 居中模型胶囊，内联声纹盾牌状态）
 
     private var topBar: some View {
-        HStack(spacing: 8) {
-            Button {
-                minimizeOrClose()
-            } label: {
-                Image(systemName: live.isCallOngoing ? "pip.enter" : "chevron.down")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.90))
-                    .frame(width: 38, height: 38)
-                    .background(.white.opacity(0.11), in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.14), lineWidth: 0.6))
+        let isAlerting = speakerVerify.isEffectivelyActive && speakerVerify.showTransientFilteredAlert
+        return HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Button {
+                    minimizeOrClose()
+                } label: {
+                    Image(systemName: live.isCallOngoing ? "pip.enter" : "chevron.down")
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.90))
+                        .frame(width: 36, height: 36)
+                        .background(.white.opacity(0.09), in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.13), lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(live.isCallOngoing ? "最小化为悬浮通话按钮，返回文本聊天" : "关闭实时语音页面")
+
+                if speakerVerify.isEffectivelyActive {
+                    Button {
+                        openLiveSettingsSafely(initialTab: 3)
+                    } label: {
+                        Image(systemName: isAlerting ? "hand.raised.fill" : "checkmark.shield.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(isAlerting ? Color.orange : Color.mint)
+                            .frame(width: 36, height: 36)
+                            .background(
+                                (isAlerting ? Color.orange.opacity(0.18) : Color.mint.opacity(0.12)),
+                                in: Circle()
+                            )
+                            .overlay(
+                                Circle().stroke(
+                                    isAlerting ? Color.orange.opacity(0.42) : Color.mint.opacity(0.26),
+                                    lineWidth: 0.6
+                                )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("端侧声纹门禁已开启，点击查看或调整阈值")
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(live.isCallOngoing ? "最小化为悬浮通话按钮，返回文本聊天" : "关闭实时语音页面")
+
+            Spacer(minLength: 4)
 
             Button {
                 showQuickModelSheet = true
             } label: {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(statusDotColor)
-                        .frame(width: 7.5, height: 7.5)
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 5) {
-                            Text(live.config.shortModelLabel)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.6))
-                        }
-                        Text("\(live.config.trimmedVoice) · \(live.config.routingMode.shortLabel)")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.white.opacity(0.6))
+                VStack(spacing: 1.5) {
+                    HStack(spacing: 5.5) {
+                        Circle()
+                            .fill(statusDotColor)
+                            .frame(width: 7, height: 7)
+                        Text(live.config.shortModelLabel)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
                             .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.55))
                     }
+                    Text("\(live.config.trimmedVoice) · \(live.config.routingMode.shortLabel)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.white.opacity(0.56))
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(.white.opacity(0.10), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 0.6))
+                .padding(.horizontal, 13)
+                .padding(.vertical, 6)
+                .background(.white.opacity(0.08), in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.13), lineWidth: 0.5))
             }
             .buttonStyle(.plain)
+            .layoutPriority(1)
             .accessibilityLabel("切换实时语音模型，当前 \(live.config.shortModelLabel)")
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    live.toggleCaptions()
+            HStack(spacing: 7) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        live.toggleCaptions()
+                    }
+                } label: {
+                    Image(systemName: live.showCaptions ? "captions.bubble.fill" : "captions.bubble")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(live.showCaptions ? .white : .white.opacity(0.55))
+                        .frame(width: 36, height: 36)
+                        .background(.white.opacity(live.showCaptions ? 0.16 : 0.08), in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.12), lineWidth: 0.5))
                 }
-            } label: {
-                Image(systemName: live.showCaptions ? "captions.bubble.fill" : "captions.bubble")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(live.showCaptions ? .white : .white.opacity(0.55))
-                    .frame(width: 38, height: 38)
-                    .background(.white.opacity(live.showCaptions ? 0.16 : 0.08), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(live.showCaptions ? "隐藏实时字幕" : "显示实时字幕")
+                .buttonStyle(.plain)
+                .accessibilityLabel(live.showCaptions ? "隐藏实时字幕" : "显示实时字幕")
 
-            Button {
-                openLiveSettingsSafely()
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .frame(width: 38, height: 38)
-                    .background(.white.opacity(0.10), in: Circle())
+                Button {
+                    openLiveSettingsSafely()
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.88))
+                        .frame(width: 36, height: 36)
+                        .background(.white.opacity(0.09), in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.13), lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开实时语音设置")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("打开实时语音设置")
         }
+        .animation(.easeInOut(duration: 0.22), value: isAlerting)
     }
 
     private var statusDotColor: Color {

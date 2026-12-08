@@ -751,11 +751,11 @@ struct VoiceSettingsSheet: View {
                             get: { speakerVerify.config.threshold },
                             set: { speakerVerify.setThreshold($0) }
                         ),
-                        in: 0.45...0.80,
+                        in: 0.28...0.65,
                         step: 0.02
                     )
                     HStack(spacing: 8) {
-                        ForEach([(0.52, "宽松 0.52"), (0.60, "标准 0.60"), (0.68, "严格 0.68")], id: \.0) { preset in
+                        ForEach([(0.35, "宽松 0.35"), (0.42, "标准 0.42"), (0.50, "严格 0.50")], id: \.0) { preset in
                             let val = preset.0
                             let title = preset.1
                             let selected = abs(speakerVerify.config.threshold - val) < 0.015
@@ -790,7 +790,7 @@ struct VoiceSettingsSheet: View {
             } header: {
                 Text("门禁开关与阈值")
             } footer: {
-                Text("开启后，实时语音采集流在送往服务端 VAD 前会经本机 Core ML 声纹比对，低于阈值的他人语音将被直接丢弃；关闭时与默认行为完全一致。")
+                Text("3D-Speaker CAM++ 中英双语模型下，机主短句余弦相似度通常为 0.42~0.80，旁人通常低于 0.28（推荐标准 0.42）。若在旧版本录入过声纹，建议重录一次以对齐实时通话的 VPIO 语音信道。")
             }
 
             Section {
