@@ -186,11 +186,14 @@ func simulateVPIOBandpass(_ x: [Float]) -> [Float] {
 }
 
 let fbank = KaldiFbank()
-let cfg = MLModelConfiguration()
-cfg.computeUnits = .cpuAndNeuralEngine
-let model = try MLModel(contentsOf: modelURL, configuration: cfg)
 
-func embed(_ samples: [Float], maxFrames: Int = 160, scaleInput: Float = 1.0) throws -> [Float] {
+func makeModel(_ units: MLComputeUnits) throws -> MLModel {
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = units
+    return try MLModel(contentsOf: modelURL, configuration: cfg)
+}
+
+func embedWith(_ model: MLModel, _ samples: [Float], maxFrames: Int = 160, scaleInput: Float = 1.0) throws -> [Float] {
     let (nf, feat) = fbank.extract(samples, scaleInput: scaleInput)
     let useF = min(nf, maxFrames)
     let multi = try MLMultiArray(shape: [1, NSNumber(value: useF), 80], dataType: .float32)
@@ -203,6 +206,15 @@ func embed(_ samples: [Float], maxFrames: Int = 160, scaleInput: Float = 1.0) th
     var v = [Float](repeating: 0, count: 192)
     for i in 0..<192 { v[i] = arr[i].floatValue }
     return l2(v)
+}
+
+let modelCPU = try makeModel(.cpuOnly)
+let modelGPU = try makeModel(.cpuAndGPU)
+let modelAll = try makeModel(.all)
+let model = modelCPU
+
+func embed(_ samples: [Float], maxFrames: Int = 160, scaleInput: Float = 1.0) throws -> [Float] {
+    try embedWith(modelCPU, samples, maxFrames: maxFrames, scaleInput: scaleInput)
 }
 
 let names = ["a1", "a2", "a3", "a4", "b1", "b2", "c1"]
@@ -276,6 +288,18 @@ let va2 = try embed(vpioA2, maxFrames: 160)
 let va3 = try embed(vpioA3, maxFrames: 160)
 for i in 0..<192 { vpioCent[i] = va1[i] + va2[i] + va3[i] }
 vpioCent = l2(vpioCent)
+
+print("\n[COMPUTE UNIT PRECISION COMPARISON: CPU(FP32) vs Metal GPU(FP16) vs ALL]")
+for (label, m) in [("cpuOnly", modelCPU), ("cpuAndGPU", modelGPU), ("all", modelAll)] {
+    let e1 = try embedWith(m, wavs["a1"]!, maxFrames: 160)
+    let e4_160 = try embedWith(m, wavs["a4"]!, maxFrames: 160)
+    let e4_36 = try embedWith(m, Array(wavs["a4"]!.prefix(6000)), maxFrames: 36)
+    let eb_160 = try embedWith(m, wavs["b1"]!, maxFrames: 160)
+    let parity = cosSim(e1, ea1)
+    let hasNaN = e1.contains { !$0.isFinite } || e4_36.contains { !$0.isFinite }
+    print(String(format: "  %-10s | parity_vs_cpu=%.5f | hasNaN=%@ | SAME(160)=%.4f SAME(36)=%.4f | DIFF(160)=%.4f",
+                 label, parity, hasNaN ? "YES" : "NO", cosSim(e1, e4_160), cosSim(e1, e4_36), cosSim(e1, eb_160)))
+}
 
 print("\n[CHANNEL MISMATCH TEST: Raw enroll vs VPIO query vs Matched VPIO enroll+query]")
 for T in [36, 64, 80, 160] {
