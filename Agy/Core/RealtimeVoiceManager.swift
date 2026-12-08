@@ -322,21 +322,26 @@ private final class RealtimeWSDelegate: NSObject, URLSessionWebSocketDelegate, @
     }
 }
 
-// MARK: - 全双工 PCM16 音频引擎（VoiceProcessingIO 硬件 AEC + 线程安全拷贝 + 奇数字节安全 + 80ms 预缓冲）
+// MARK: - 全双工 PCM16 音频引擎（防自我重启死循环 + VPIO 硬件 AEC 自愈降级 + 单声道提取 + 奇数字节安全）
 
 private final class RealtimeAudioPipeline: @unchecked Sendable {
     private let queue = DispatchQueue(label: "cc.nooh.agy.realtime.audio", qos: .userInteractive)
-    private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
+    private var engine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
 
     private var targetSampleRate: Double = 24000
     private var preferSpeaker: Bool = true
+    private var useVoiceProcessing: Bool = true
     private var isRunning = false
+    private var isConfiguringEngine = false
     private var isInterrupted = false
     private var isMuted = false
-    private var isNodeAttached = false
     private var startGeneration: Int = 0
     private var formatRetryCount: Int = 0
+    private var lastEngineStartTime: CFTimeInterval = 0
+    private var tapCallbacksInCurrentRun: Int = 0
+    private var pendingRestartWorkItem: DispatchWorkItem?
+    private var vpioWatchdogWorkItem: DispatchWorkItem?
 
     private var pcm16Format: AVAudioFormat?
     private var playbackFloatFormat: AVAudioFormat?
@@ -376,8 +381,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     ) {
         queue.async { [weak self] in
             guard let self else { return }
+            self.cancelScheduledRestartsLocked()
             self.startGeneration &+= 1
             self.formatRetryCount = 0
+            self.useVoiceProcessing = true
             self.isInterrupted = false
             self.targetSampleRate = Double(max(8000, min(48000, sampleRate)))
             self.preferSpeaker = preferSpeaker
@@ -388,7 +395,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.onPlaybackFinished = onPlaybackFinished
             self.onRouteChanged = onRouteChanged
             self.onAudioError = onAudioError
-            self.installObserversIfNeeded()
+            self.installSessionObserversIfNeeded()
             self.startEngineLocked(gen: self.startGeneration)
         }
     }
@@ -445,7 +452,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             guard let self, self.isRunning, !self.isInterrupted,
                   let playFmt = self.playbackFloatFormat else { return }
 
-            // P0-3: 奇数字节跨包拼接 + 非对齐安全读取，杜绝 bindMemory Fatal Trap 与相位错位白噪
+            // 奇数字节跨包拼接 + 非对齐安全读取，杜绝 bindMemory Fatal Trap 与相位错位白噪
             var pcmData: Data
             if let carry = self.pcmCarryByte {
                 pcmData = Data(capacity: incoming.count + 1)
@@ -477,7 +484,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             let rms = sqrtf(sumSq / Float(max(1, frameCount)))
             let normLevel = min(1.0, max(0.0, rms * 3.8))
 
-            // P1-3: 首包 80ms 抖动预缓冲，消除弱网开声噼啪与状态闪烁
+            // 首包 80ms 抖动预缓冲，消除弱网开声噼啪与状态闪烁
             if !self.hasStartedTurnPlayback {
                 self.prebufferQueue.append((buffer, normLevel))
                 self.prebufferedFrames += frameCount
@@ -500,11 +507,11 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.prebufferedFrames = 0
             self.hasStartedTurnPlayback = false
             self.turnAudioStreamDone = false
-            if self.isNodeAttached {
-                self.playerNode.stop()
-                self.playerNode.reset()
-                if self.isRunning && !self.isInterrupted && self.engine.isRunning {
-                    self.playerNode.play()
+            if let player = self.playerNode {
+                player.stop()
+                player.reset()
+                if self.isRunning && !self.isInterrupted && (self.engine?.isRunning == true) {
+                    player.play()
                 }
             }
             self.onPlaybackLevel?(0)
@@ -514,9 +521,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     func stop() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.cancelScheduledRestartsLocked()
             self.startGeneration &+= 1
             self.isInterrupted = false
-            self.removeObservers()
+            self.removeAllObservers()
             self.stopEngineLocked(deactivateSession: true)
             self.onMicChunk = nil
             self.onPlaybackLevel = nil
@@ -524,6 +532,26 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.onRouteChanged = nil
             self.onAudioError = nil
         }
+    }
+
+    private func cancelScheduledRestartsLocked() {
+        pendingRestartWorkItem?.cancel()
+        pendingRestartWorkItem = nil
+        vpioWatchdogWorkItem?.cancel()
+        vpioWatchdogWorkItem = nil
+    }
+
+    private func scheduleCoalescedRestartLocked(after delay: TimeInterval) {
+        pendingRestartWorkItem?.cancel()
+        startGeneration &+= 1
+        let targetGen = startGeneration
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.isInterrupted else { return }
+            self.pendingRestartWorkItem = nil
+            self.startEngineLocked(gen: targetGen)
+        }
+        pendingRestartWorkItem = item
+        queue.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func flushPrebufferLocked() {
@@ -538,18 +566,17 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     }
 
     private func scheduleOneBufferLocked(_ buffer: AVAudioPCMBuffer, rms: Float) {
-        // P0-2: 绝不在 engine 未运行时调用 playerNode.play()，杜绝未捕获 Obj-C NSException 闪退
-        guard isRunning, !isInterrupted, isNodeAttached else { return }
-        if !engine.isRunning {
+        guard isRunning, !isInterrupted, let eng = engine, let player = playerNode else { return }
+        if !eng.isRunning {
             do {
-                try engine.start()
+                try eng.start()
             } catch {
                 return
             }
         }
-        guard engine.isRunning else { return }
-        if !playerNode.isPlaying {
-            playerNode.play()
+        guard eng.isRunning else { return }
+        if !player.isPlaying {
+            player.play()
         }
 
         let gen = playbackGeneration
@@ -557,7 +584,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             emitPlaybackLevelThrottled(rms)
         }
         scheduledBuffers += 1
-        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
             self.queue.async {
                 guard self.playbackGeneration == gen else { return }
@@ -573,7 +600,6 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                         self.onPlaybackLevel?(0.06)
                     }
                 } else {
-                    // 跟随实际播放推进节流更新播报音量球
                     self.emitPlaybackLevelThrottled(rms)
                 }
             }
@@ -612,7 +638,6 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         let extName = externalRouteDisplayNameLocked()
         onRouteChanged?(extName)
         if extName == nil {
-            // P0-4: Category 不含 .defaultToSpeaker，因此 .speaker / .none 可可靠往返切换扬声器与听筒
             try? session.overrideOutputAudioPort(preferSpeaker ? .speaker : .none)
         } else {
             try? session.overrideOutputAudioPort(.none)
@@ -621,23 +646,17 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
     private func startEngineLocked(gen: Int) {
         guard gen == startGeneration, !isInterrupted else { return }
+        isConfiguringEngine = true
+        defer { isConfiguringEngine = false }
+
         stopEngineLocked(deactivateSession: false)
         do {
             let session = AVAudioSession.sharedInstance()
-            // P0-4: 仅允许蓝牙免提 (HFP)，不锁死 .defaultToSpeaker、不混用 .allowBluetoothA2DP 破坏 AEC
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
             try session.setPreferredSampleRate(targetSampleRate)
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
             applyOutputPortLocked()
-
-            // P0-1: 必须在读取 inputNode.outputFormat 与 engine.prepare() 之前显式开启 VoiceProcessingIO 硬件 AEC
-            let inputNode = engine.inputNode
-            do {
-                try inputNode.setVoiceProcessingEnabled(true)
-            } catch {
-                // 部分特殊模拟/外设路由下优雅降级，不中断通话
-            }
 
             guard let pcmFmt = AVAudioFormat(
                 commonFormat: .pcmFormatInt16,
@@ -656,90 +675,137 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             pcm16Format = pcmFmt
             playbackFloatFormat = floatFmt
 
-            if !isNodeAttached {
-                engine.attach(playerNode)
-                isNodeAttached = true
+            // 每次启动新建干净的 AVAudioEngine，彻底避开 engine.reset() 遗留的 VPIO 脏状态
+            let eng = AVAudioEngine()
+            let player = AVAudioPlayerNode()
+            let inputNode = eng.inputNode
+            if useVoiceProcessing {
+                do {
+                    try inputNode.setVoiceProcessingEnabled(true)
+                } catch {
+                    useVoiceProcessing = false
+                }
             }
-            engine.disconnectNodeOutput(playerNode)
-            engine.connect(playerNode, to: engine.mainMixerNode, format: floatFmt)
 
-            inputNode.removeTap(onBus: 0)
+            eng.attach(player)
+            eng.connect(player, to: eng.mainMixerNode, format: floatFmt)
+
             let hwFormat = inputNode.outputFormat(forBus: 0)
-            // P1-3: 蓝牙 HFP 协商瞬间 sampleRate 可能短暂为 0，延迟 250ms 重试最多 3 次
             guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
                 if formatRetryCount < 3 {
                     formatRetryCount += 1
-                    queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                        self?.startEngineLocked(gen: gen)
-                    }
+                    scheduleCoalescedRestartLocked(after: 0.25)
                     return
                 }
                 onAudioError?("麦克风输入格式暂不可用，请检查蓝牙或耳机连接")
                 return
             }
             formatRetryCount = 0
-
-            guard let conv = AVAudioConverter(from: hwFormat, to: pcmFmt) else {
-                onAudioError?("音频采样率转换器创建失败")
-                return
-            }
-            converter = conv
+            converter = nil
             micBuffer.removeAll(keepingCapacity: true)
+            tapCallbacksInCurrentRun = 0
 
+            // 使用 format: nil 承接节点真实运行格式，杜绝 VPIO prepare 后通道数/采样率变化导致静音或丢帧
             let tapFrames: AVAudioFrameCount = max(512, AVAudioFrameCount(hwFormat.sampleRate * 0.02))
-            inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: hwFormat) { [weak self] buffer, _ in
-                // P0-3: 在 tap 回调内同步拷贝音频帧，杜绝 AVFoundation 复用底层 buffer 引发数据竞态
-                guard let copy = Self.copyPCMBuffer(buffer) else { return }
-                self?.processOwnedCapturedBuffer(copy)
+            inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: nil) { [weak self] buffer, _ in
+                guard let monoCopy = Self.extractMonoFloatBuffer(from: buffer) else { return }
+                self?.processOwnedCapturedBuffer(monoCopy, gen: gen)
             }
 
-            engine.prepare()
-            try engine.start()
-            guard engine.isRunning else {
+            eng.prepare()
+            try eng.start()
+            guard eng.isRunning else {
                 onAudioError?("音频引擎未能进入运行态")
                 return
             }
-            playerNode.play()
+            player.play()
+            engine = eng
+            playerNode = player
             isRunning = true
+            lastEngineStartTime = CACurrentMediaTime()
+            installEngineConfigObserver(for: eng)
+
+            // 自愈看门狗：若开启 VoiceProcessingIO 后 1.6s 内零麦克风回调，自动平滑降级为标准 voiceChat 引擎确保收音
+            vpioWatchdogWorkItem?.cancel()
+            if useVoiceProcessing {
+                let watchdog = DispatchWorkItem { [weak self] in
+                    guard let self, self.startGeneration == gen, self.isRunning, !self.isInterrupted else { return }
+                    if self.tapCallbacksInCurrentRun == 0 && self.useVoiceProcessing {
+                        self.useVoiceProcessing = false
+                        self.scheduleCoalescedRestartLocked(after: 0.05)
+                    }
+                }
+                vpioWatchdogWorkItem = watchdog
+                queue.asyncAfter(deadline: .now() + 1.6, execute: watchdog)
+            }
         } catch {
+            if useVoiceProcessing {
+                // VPIO 启动失败时自动回退至标准 voiceChat 音频图
+                useVoiceProcessing = false
+                scheduleCoalescedRestartLocked(after: 0.1)
+                return
+            }
             isRunning = false
             onAudioError?("音频引擎启动失败：\(error.localizedDescription)")
         }
     }
 
-    private static func copyPCMBuffer(_ src: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        let frames = src.frameLength
-        guard frames > 0,
-              let dst = AVAudioPCMBuffer(pcmFormat: src.format, frameCapacity: frames) else {
+    /// 同步从任意通道数 / Float32 或 Int16 采集帧提取干净的 1 声道 Float32 独立拷贝（零竞态、兼容 1/2/4/9 声道 VPIO）
+    private static func extractMonoFloatBuffer(from src: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frames = Int(src.frameLength)
+        let sr = src.format.sampleRate
+        guard frames > 0, sr > 0,
+              let monoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sr, channels: 1, interleaved: false),
+              let dst = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: AVAudioFrameCount(frames)),
+              let dstPtr = dst.floatChannelData?[0] else {
             return nil
         }
-        dst.frameLength = frames
-        let srcList = UnsafeMutableAudioBufferListPointer(src.mutableAudioBufferList)
-        let dstList = UnsafeMutableAudioBufferListPointer(dst.mutableAudioBufferList)
-        let count = min(srcList.count, dstList.count)
-        for i in 0..<count {
-            guard let sPtr = srcList[i].mData, let dPtr = dstList[i].mData else { continue }
-            let bytes = min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize))
-            if bytes > 0 {
-                memcpy(dPtr, sPtr, bytes)
-                dstList[i].mDataByteSize = UInt32(bytes)
+        dst.frameLength = AVAudioFrameCount(frames)
+
+        let chCount = max(1, Int(src.format.channelCount))
+        if let floatChannels = src.floatChannelData {
+            if src.format.isInterleaved && chCount > 1 {
+                let srcPtr = floatChannels[0]
+                for i in 0..<frames {
+                    dstPtr[i] = srcPtr[i * chCount]
+                }
+            } else {
+                memcpy(dstPtr, floatChannels[0], frames * MemoryLayout<Float>.size)
             }
+            return dst
         }
-        return dst
+        if let int16Channels = src.int16ChannelData {
+            let srcPtr = int16Channels[0]
+            let stride = (src.format.isInterleaved && chCount > 1) ? chCount : 1
+            for i in 0..<frames {
+                dstPtr[i] = Float(srcPtr[i * stride]) / 32768.0
+            }
+            return dst
+        }
+        if let int32Channels = src.int32ChannelData {
+            let srcPtr = int32Channels[0]
+            let stride = (src.format.isInterleaved && chCount > 1) ? chCount : 1
+            let denom: Float = 2147483648.0
+            for i in 0..<frames {
+                dstPtr[i] = Float(srcPtr[i * stride]) / denom
+            }
+            return dst
+        }
+        return nil
     }
 
-    private func processOwnedCapturedBuffer(_ inputBuffer: AVAudioPCMBuffer) {
+    private func processOwnedCapturedBuffer(_ inputBuffer: AVAudioPCMBuffer, gen: Int) {
         queue.async { [weak self] in
-            guard let self, self.isRunning, !self.isInterrupted, !self.isMuted,
-                  let conv = self.converter,
-                  let targetFmt = self.pcm16Format else {
-                return
+            guard let self, self.startGeneration == gen, self.isRunning, !self.isInterrupted else { return }
+            self.tapCallbacksInCurrentRun &+= 1
+            guard !self.isMuted, let targetFmt = self.pcm16Format else { return }
+
+            // 按实时采集帧的真实采样率按需构建/更新转换器，绝不静默丢帧
+            if self.converter == nil || abs(self.converter!.inputFormat.sampleRate - inputBuffer.format.sampleRate) > 1.0 {
+                self.converter = AVAudioConverter(from: inputBuffer.format, to: targetFmt)
             }
-            // 格式突变时直接丢弃旧格式残留帧，等配置变更回调重建转换器
-            guard inputBuffer.format.sampleRate == conv.inputFormat.sampleRate,
-                  inputBuffer.format.channelCount == conv.inputFormat.channelCount else {
-                return
-            }
+            guard let conv = self.converter else { return }
+
             let ratio = targetFmt.sampleRate / max(1.0, inputBuffer.format.sampleRate)
             let outCapacity = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 64
             guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFmt, frameCapacity: outCapacity) else { return }
@@ -780,6 +846,12 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
     private func stopEngineLocked(deactivateSession: Bool) {
         isRunning = false
+        vpioWatchdogWorkItem?.cancel()
+        vpioWatchdogWorkItem = nil
+        if let o = configChangeObserver {
+            NotificationCenter.default.removeObserver(o)
+            configChangeObserver = nil
+        }
         playbackGeneration &+= 1
         scheduledBuffers = 0
         pcmCarryByte = nil
@@ -789,22 +861,48 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         turnAudioStreamDone = false
         micBuffer.removeAll(keepingCapacity: false)
         converter = nil
-        engine.inputNode.removeTap(onBus: 0)
-        if isNodeAttached {
-            playerNode.stop()
-            playerNode.reset()
+
+        if let eng = engine {
+            eng.inputNode.removeTap(onBus: 0)
+            if let player = playerNode {
+                player.stop()
+                player.reset()
+            }
+            if eng.isRunning {
+                eng.stop()
+            }
         }
-        if engine.isRunning {
-            engine.stop()
-        }
-        engine.reset()
-        isNodeAttached = false
+        playerNode = nil
+        engine = nil
+
         if deactivateSession {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
 
-    private func installObserversIfNeeded() {
+    private func installEngineConfigObserver(for eng: AVAudioEngine) {
+        if let o = configChangeObserver {
+            NotificationCenter.default.removeObserver(o)
+            configChangeObserver = nil
+        }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: eng,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.queue.async {
+                // 关键防死循环：忽略启动冷却期(1.5s)内及引擎仍在运行时的自发配置通知，仅在外部硬件变化真实停掉引擎时合并重启
+                guard self.isRunning, !self.isConfiguringEngine, !self.isInterrupted else { return }
+                guard self.engine === eng else { return }
+                guard CACurrentMediaTime() - self.lastEngineStartTime >= 1.5 else { return }
+                guard !eng.isRunning else { return }
+                self.scheduleCoalescedRestartLocked(after: 0.2)
+            }
+        }
+    }
+
+    private func installSessionObserversIfNeeded() {
         if routeObserver == nil {
             routeObserver = NotificationCenter.default.addObserver(
                 forName: AVAudioSession.routeChangeNotification,
@@ -815,15 +913,12 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                       let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
                 self.queue.async {
-                    guard self.isRunning, !self.isInterrupted else { return }
+                    guard self.isRunning, !self.isConfiguringEngine, !self.isInterrupted else { return }
                     let extName = self.externalRouteDisplayNameLocked()
                     self.onRouteChanged?(extName)
-                    // 仅在物理外设插拔或类别变更时重建引擎，避免 overrideOutputAudioPort 自我死循环
-                    if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .categoryChange {
-                        let gen = self.startGeneration
-                        self.queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                            self?.startEngineLocked(gen: gen)
-                        }
+                    // 仅在真实物理外设插拔时合并重启，绝不监听 .categoryChange（否则 setCategory 会自我触发 150ms 死循环）
+                    if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
+                        self.scheduleCoalescedRestartLocked(after: 0.2)
                     }
                 }
             }
@@ -841,51 +936,32 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 let opts = AVAudioSession.InterruptionOptions(rawValue: rawOpts)
                 self.queue.async {
                     if type == .began {
-                        // P0-2: 立即标记中断态并安全暂停，杜绝中断期调用 playerNode.play() 崩溃
+                        self.cancelScheduledRestartsLocked()
                         self.isInterrupted = true
                         self.playbackGeneration &+= 1
                         self.scheduledBuffers = 0
                         self.prebufferQueue.removeAll(keepingCapacity: true)
                         self.prebufferedFrames = 0
                         self.hasStartedTurnPlayback = false
-                        if self.isNodeAttached {
-                            self.playerNode.stop()
-                            self.playerNode.reset()
+                        if let player = self.playerNode {
+                            player.stop()
+                            player.reset()
                         }
-                        if self.engine.isRunning {
-                            self.engine.pause()
+                        if let eng = self.engine, eng.isRunning {
+                            eng.pause()
                         }
                     } else if type == .ended {
                         self.isInterrupted = false
-                        let gen = self.startGeneration
                         if opts.contains(.shouldResume) || self.isRunning {
-                            self.queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                                self?.startEngineLocked(gen: gen)
-                            }
+                            self.scheduleCoalescedRestartLocked(after: 0.3)
                         }
-                    }
-                }
-            }
-        }
-        if configChangeObserver == nil {
-            configChangeObserver = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: engine,
-                queue: nil
-            ) { [weak self] _ in
-                guard let self else { return }
-                self.queue.async {
-                    guard self.isRunning, !self.isInterrupted else { return }
-                    let gen = self.startGeneration
-                    self.queue.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                        self?.startEngineLocked(gen: gen)
                     }
                 }
             }
         }
     }
 
-    private func removeObservers() {
+    private func removeAllObservers() {
         if let o = routeObserver {
             NotificationCenter.default.removeObserver(o)
             routeObserver = nil
