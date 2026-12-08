@@ -5,12 +5,14 @@ import UIKit
 struct LiveVoiceOverlayView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject private var live = RealtimeVoiceManager.shared
+    @ObservedObject private var speakerVerify = SpeakerVerificationManager.shared
     @Environment(\.dismiss) private var dismiss
 
     var sessionContext: LiveVoiceSessionContext? = nil
     var resumeExistingCall: Bool = false
 
     @State private var showSettings = false
+    @State private var settingsInitialTab = 0
     @State private var showQuickModelSheet = false
     @State private var didAutoStart = false
     @State private var resumeAfterSettings = false
@@ -83,6 +85,14 @@ struct LiveVoiceOverlayView: View {
                         .padding(.top, 6)
                         .layoutPriority(2)
                         .accessibilityLabel("返回聊天页查看会话「\(title)」，通话保持在悬浮按钮中")
+                    }
+
+                    if live.isConfigured && speakerVerify.isEffectivelyActive {
+                        voiceprintGatePill
+                            .padding(.horizontal, 24)
+                            .padding(.top, 5)
+                            .layoutPriority(2)
+                            .transition(.opacity.combined(with: .scale(scale: 0.95)))
                     }
 
                     if !live.isConfigured {
@@ -209,7 +219,7 @@ struct LiveVoiceOverlayView: View {
                 }
             }
         }) {
-            VoiceSettingsSheet(initialTab: 0)
+            VoiceSettingsSheet(initialTab: settingsInitialTab)
                 .environmentObject(state)
         }
         .sheet(isPresented: $showQuickModelSheet) {
@@ -236,12 +246,62 @@ struct LiveVoiceOverlayView: View {
     }
 
     /// P1-5: 进入语音设置页前主动停止当前 Live 音频引擎，避免在设置页测试 TTS/STT 时与 Live 互相抢占 AVAudioSession
-    private func openLiveSettingsSafely() {
+    private func openLiveSettingsSafely(initialTab: Int = 0) {
+        settingsInitialTab = initialTab
         resumeAfterSettings = live.isConfigured
         if live.phase.isActiveSession {
             live.stopSession(ifMatching: overlayToken)
         }
         showSettings = true
+    }
+
+    /// 端侧声纹门禁状态胶囊（仅在开启且已注册声纹时显示，拦截旁人声音时高亮提醒）
+    private var voiceprintGatePill: some View {
+        let isFilteredAlert = !speakerVerify.lastRealtimePassed && speakerVerify.filteredNonOwnerCount > 0
+        let scoreText: String = {
+            guard let s = speakerVerify.lastRealtimeScore else { return "" }
+            return String(format: " · %.2f", s)
+        }()
+        let labelText: String = {
+            if isFilteredAlert {
+                let cnt = speakerVerify.filteredNonOwnerCount
+                return cnt > 1
+                    ? "已拦截非机主人声 ×\(cnt)\(scoreText)"
+                    : "已拦截非机主人声\(scoreText)"
+            }
+            if let s = speakerVerify.lastRealtimeScore {
+                return String(format: "声纹门禁已验证机主 · %.2f", s)
+            }
+            return "声纹门禁守护中（仅响应机主）"
+        }()
+
+        return Button {
+            openLiveSettingsSafely(initialTab: 3)
+        } label: {
+            HStack(spacing: 5.5) {
+                Image(systemName: isFilteredAlert ? "hand.raised.fill" : "checkmark.shield.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(isFilteredAlert ? Color.orange : Color.mint)
+                Text(labelText)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(isFilteredAlert ? Color.orange.opacity(0.95) : .white.opacity(0.76))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                (isFilteredAlert ? Color.orange.opacity(0.18) : Color.mint.opacity(0.12)),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().stroke(
+                    isFilteredAlert ? Color.orange.opacity(0.45) : Color.mint.opacity(0.28),
+                    lineWidth: 0.6
+                )
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(labelText)，点击进入声纹门禁设置")
     }
 
     // MARK: - 动态氛围背景

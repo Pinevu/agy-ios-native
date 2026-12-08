@@ -372,6 +372,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var onPlaybackFinished: (() -> Void)?
     private var onRouteChanged: ((String?) -> Void)?
     private var onAudioError: ((String) -> Void)?
+    private var speakerGate: SpeakerVerificationGate?
 
     private var routeObserver: NSObjectProtocol?
     private var interruptObserver: NSObjectProtocol?
@@ -380,6 +381,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     func start(
         sampleRate: Int,
         preferSpeaker: Bool,
+        speakerGate: SpeakerVerificationGate? = nil,
         onMicChunk: @escaping (Data, Float) -> Void,
         onPlaybackLevel: @escaping (Float) -> Void,
         onPlaybackFinished: @escaping () -> Void,
@@ -397,6 +399,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.preferSpeaker = preferSpeaker
             self.chunkByteThreshold = max(960, Int(self.targetSampleRate * 0.03) * 2)
             self.prebufferThresholdFrames = max(480, Int(self.targetSampleRate * 0.04))
+            self.speakerGate = speakerGate
+            self.speakerGate?.resetSession()
             self.onMicChunk = onMicChunk
             self.onPlaybackLevel = onPlaybackLevel
             self.onPlaybackFinished = onPlaybackFinished
@@ -412,6 +416,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self?.isMuted = muted
             if muted {
                 self?.micBuffer.removeAll(keepingCapacity: true)
+                self?.speakerGate?.reset()
             }
         }
     }
@@ -533,6 +538,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.isInterrupted = false
             self.removeAllObservers()
             self.stopEngineLocked(deactivateSession: true)
+            self.speakerGate?.resetSession()
+            self.speakerGate = nil
             self.onMicChunk = nil
             self.onPlaybackLevel = nil
             self.onPlaybackFinished = nil
@@ -846,7 +853,15 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             if self.micBuffer.count >= self.chunkByteThreshold {
                 let chunk = self.micBuffer
                 self.micBuffer = Data(capacity: self.chunkByteThreshold * 2)
-                self.onMicChunk?(chunk, normLevel)
+                if let gate = self.speakerGate {
+                    // 端侧声纹门禁：关闭/未注册时零拷贝原样透传；开启时仅放行授权机主声音，旁人声音直接丢弃不送入 server_vad
+                    let passedChunks = gate.processChunk(chunk, sampleRate: self.targetSampleRate, normLevel: normLevel)
+                    for outChunk in passedChunks {
+                        self.onMicChunk?(outChunk, normLevel)
+                    }
+                } else {
+                    self.onMicChunk?(chunk, normLevel)
+                }
             }
         }
     }
@@ -1362,6 +1377,11 @@ final class RealtimeVoiceManager: ObservableObject {
         reconnectAttempts = 0
         callStartedAt = Date()
 
+        SpeakerVerificationManager.shared.resetRealtimeStats()
+        if SpeakerVerificationManager.shared.isEffectivelyActive {
+            SpeakerVerificationManager.shared.preloadModelInBackground()
+        }
+
         openWebSocketConnection(epoch: epoch, isReconnect: false)
     }
 
@@ -1503,6 +1523,7 @@ final class RealtimeVoiceManager: ObservableObject {
         audioPipeline.start(
             sampleRate: config.effectiveSampleRate,
             preferSpeaker: preferSpeaker,
+            speakerGate: SpeakerVerificationManager.shared.realtimeGate,
             onMicChunk: { [weak self] pcmData, rms in
                 // P1-4: 麦克风 Base64 编码与 WS 发送完全在音频串行队列完成，零 MainActor 阻塞
                 if let ws = guardRef.currentTaskForMicSend(epoch: epoch) {

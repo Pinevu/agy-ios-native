@@ -31,9 +31,10 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: cc.nooh.antigravity.widget
         PRODUCT_NAME: AgyWidget
         SWIFT_VERSION: "5.9"
+        COREML_CODEGEN_LANGUAGE: "None"
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "6.10.6"
-        CURRENT_PROJECT_VERSION: "132"
+        MARKETING_VERSION: "6.10.7"
+        CURRENT_PROJECT_VERSION: "133"
         CODE_SIGN_IDENTITY: ""
         CODE_SIGNING_REQUIRED: "NO"
         CODE_SIGNING_ALLOWED: "NO"
@@ -75,6 +76,8 @@ targets:
       - sdk: ActivityKit.framework
       - sdk: Speech.framework
       - sdk: AVFoundation.framework
+      - sdk: CoreML.framework
+      - sdk: Accelerate.framework
       - sdk: AppIntents.framework
       - sdk: LocalAuthentication.framework
       - sdk: Security.framework
@@ -87,9 +90,10 @@ targets:
         PRODUCT_NAME: Agy
         INFOPLIST_FILE: Agy/Info.plist
         SWIFT_VERSION: "5.9"
+        COREML_CODEGEN_LANGUAGE: "None"
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "6.10.6"
-        CURRENT_PROJECT_VERSION: "132"
+        MARKETING_VERSION: "6.10.7"
+        CURRENT_PROJECT_VERSION: "133"
         CODE_SIGN_IDENTITY: ""
         CODE_SIGNING_REQUIRED: "NO"
         CODE_SIGNING_ALLOWED: "NO"

@@ -6,12 +6,14 @@ struct VoiceSettingsSheet: View {
     @EnvironmentObject var state: AppState
     @ObservedObject private var speech = SpeechManager.shared
     @ObservedObject private var live = RealtimeVoiceManager.shared
+    @ObservedObject private var speakerVerify = SpeakerVerificationManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
     @Environment(\.dismiss) private var dismiss
     var embedded: Bool = false
     var onClose: (() -> Void)? = nil
 
-    @State private var tab: Int // 0 = 实时语音 Live, 1 = TTS 朗读, 2 = STT 语音转录
+    @State private var tab: Int // 0 = 实时语音 Live, 1 = TTS 朗读, 2 = STT 语音转录, 3 = 声纹门禁
+    @State private var showClearVoiceprintAlert = false
 
     // 实时语音 Live 草稿状态
     @State private var liveDraft = RealtimeVoiceConfig()
@@ -121,6 +123,7 @@ struct VoiceSettingsSheet: View {
             speech.cancelRecording()
             testingSTTRecording = false
         }
+        speakerVerify.cancelRecording()
         if let onClose { onClose() } else { dismiss() }
     }
 
@@ -139,6 +142,7 @@ struct VoiceSettingsSheet: View {
             VStack(spacing: 0) {
                 Picker("模块", selection: $tab) {
                     Text("实时语音").tag(0)
+                    Text("声纹门禁").tag(3)
                     Text("朗读 TTS").tag(1)
                     Text("转录 STT").tag(2)
                 }
@@ -149,6 +153,8 @@ struct VoiceSettingsSheet: View {
 
                 if tab == 0 {
                     liveForm
+                } else if tab == 3 {
+                    voiceprintForm
                 } else if tab == 1 {
                     ttsForm
                 } else {
@@ -205,12 +211,23 @@ struct VoiceSettingsSheet: View {
                 guard !didLoad else { return }
                 didLoad = true
                 loadFromManager()
+                speakerVerify.loadDraftFromSavedProfile()
             }
             .onDisappear {
                 if testingSTTRecording {
                     speech.cancelRecording()
                     testingSTTRecording = false
                 }
+                speakerVerify.cancelRecording()
+            }
+            .alert("清除机主声纹？", isPresented: $showClearVoiceprintAlert) {
+                Button("取消", role: .cancel) {}
+                Button("确认清除", role: .destructive) {
+                    speakerVerify.clearVoiceprint()
+                    state.showToast("已清除声纹并关闭声纹门禁")
+                }
+            } message: {
+                Text("将从本机 Keychain 删除全部已注册的声纹模板与质心向量，并自动关闭声纹门禁。")
             }
     }
 
@@ -556,6 +573,50 @@ struct VoiceSettingsSheet: View {
                 Text(liveDraft.routingMode.detail)
             }
 
+            Section {
+                Toggle(isOn: Binding(
+                    get: { speakerVerify.config.enabled },
+                    set: { wantOn in
+                        if wantOn && !speakerVerify.isEnrolled {
+                            withAnimation { tab = 3 }
+                            state.showToast("请先录制 3~5 句机主声纹后再开启")
+                        } else {
+                            speakerVerify.setEnabled(wantOn)
+                        }
+                    }
+                )) {
+                    HStack(spacing: 8) {
+                        Image(systemName: speakerVerify.isEffectivelyActive ? "checkmark.shield.fill" : "shield")
+                            .foregroundStyle(speakerVerify.isEffectivelyActive ? Color.green : Color.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("机主声纹门禁")
+                            Text(speakerVerify.isEnrolled
+                                 ? "已注册 \(speakerVerify.profile?.templates.count ?? 0) 条声纹 · 阈值 \(String(format: "%.2f", speakerVerify.config.threshold))"
+                                 : "仅机主声音可触发实时语音，拦截旁人干扰")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Button {
+                    withAnimation { tab = 3 }
+                } label: {
+                    HStack {
+                        Label(speakerVerify.isEnrolled ? "管理声纹模板与阈值测试" : "去录制机主声纹（3~5 句）", systemImage: "waveform.circle.fill")
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .buttonStyle(.borderless)
+            } header: {
+                Text("端侧声纹安全")
+            } footer: {
+                Text("基于内置 3D-Speaker CAM++ Core ML 模型完全在本地运行，关闭时与普通实时语音行为完全一致。")
+            }
+
             Section("连通性实测") {
                 Button {
                     Task { await runLiveWSTest() }
@@ -625,6 +686,280 @@ struct VoiceSettingsSheet: View {
                 }
             }
         }
+    }
+
+    // MARK: - Tab 3: 端侧声纹门禁（3D-Speaker CAM++ FP16 Core ML + Keychain 多模板注册）
+
+    private var voiceprintForm: some View {
+        Form {
+            Section {
+                Toggle(isOn: Binding(
+                    get: { speakerVerify.config.enabled },
+                    set: { wantOn in
+                        if wantOn && !speakerVerify.isEnrolled {
+                            state.showToast("请先完成下方至少 3 句声纹录制并保存")
+                        } else {
+                            speakerVerify.setEnabled(wantOn)
+                            state.showToast(wantOn ? "已开启机主声纹门禁" : "已关闭声纹门禁")
+                        }
+                    }
+                )) {
+                    HStack(spacing: 10) {
+                        Image(systemName: speakerVerify.isEffectivelyActive ? "checkmark.shield.fill" : "shield.slash")
+                            .font(.system(size: 20))
+                            .foregroundStyle(speakerVerify.isEffectivelyActive ? Color.green : Color.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("启用实时语音声纹门禁")
+                                .font(.system(size: 15, weight: .semibold))
+                            Text(speakerVerify.isEffectivelyActive
+                                 ? "仅机主声音可触发对话与打断播报"
+                                 : (speakerVerify.isEnrolled ? "已关闭，所有人声均可正常触发" : "请先完成下方声纹注册"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .disabled(!speakerVerify.isEnrolled && !speakerVerify.config.enabled)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("声纹匹配相似度阈值")
+                        Spacer()
+                        Text(String(format: "%.2f", speakerVerify.config.threshold))
+                            .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(appearance.accent)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { speakerVerify.config.threshold },
+                            set: { speakerVerify.setThreshold($0) }
+                        ),
+                        in: 0.45...0.80,
+                        step: 0.02
+                    )
+                    HStack(spacing: 8) {
+                        ForEach([(0.52, "宽松 0.52"), (0.60, "标准 0.60"), (0.68, "严格 0.68")], id: \.0) { preset in
+                            let val = preset.0
+                            let title = preset.1
+                            let selected = abs(speakerVerify.config.threshold - val) < 0.015
+                            Button {
+                                speakerVerify.setThreshold(val)
+                            } label: {
+                                Text(title)
+                                    .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? appearance.onAccent : Color.secondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(selected ? appearance.accent : Color(.tertiarySystemFill), in: Capsule())
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        Spacer()
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: speakerVerify.isModelReady ? "cpu.fill" : "cpu")
+                        .font(.system(size: 13))
+                        .foregroundStyle(speakerVerify.isModelReady ? Color.green : Color.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("端侧模型：3D-Speaker CAM++ (FP16 · 192维)")
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text(speakerVerify.modelLoadError ?? "16 kHz / 80维 Log-Mel Fbank + CMVN · 音频与声纹绝不上传")
+                            .font(.system(size: 11))
+                            .foregroundStyle(speakerVerify.modelLoadError != nil ? Color.red : Color.secondary)
+                    }
+                }
+            } header: {
+                Text("门禁开关与阈值")
+            } footer: {
+                Text("开启后，实时语音采集流在送往服务端 VAD 前会经本机 Core ML 声纹比对，低于阈值的他人语音将被直接丢弃；关闭时与默认行为完全一致。")
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("已录入 \(speakerVerify.draftTemplates.count) / \(VoiceprintEnrollmentPhrase.defaults.count) 句")
+                            .font(.system(size: 14, weight: .semibold))
+                        Spacer()
+                        Text("有效人声 \(String(format: "%.1f", speakerVerify.draftTotalSpeechSeconds)) 秒")
+                            .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(speakerVerify.draftTotalSpeechSeconds >= 12 ? Color.green : Color.secondary)
+                    }
+
+                    ProgressView(value: min(1.0, Double(speakerVerify.draftTemplates.count) / Double(VoiceprintEnrollmentPhrase.defaults.count)))
+                        .tint(speakerVerify.canSaveDraftEnrollment ? Color.green : appearance.accent)
+
+                    if speakerVerify.isRecordingEnrollment {
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 8, height: 8)
+                            Text("正在录制第 \((speakerVerify.activePhraseIndex ?? 0) + 1) 句… \(String(format: "%.1fs", speakerVerify.recordingElapsedSeconds))")
+                                .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.red)
+                            Spacer()
+                            Capsule()
+                                .fill(Color.red.opacity(0.22))
+                                .frame(width: 72, height: 8)
+                                .overlay(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.red)
+                                        .frame(width: max(6, 72 * speakerVerify.recordingLevel), height: 8)
+                                }
+                                .animation(.easeOut(duration: 0.08), value: speakerVerify.recordingLevel)
+                        }
+                        .padding(.vertical, 4)
+                    } else if speakerVerify.isProcessingEmbedding {
+                        HStack(spacing: 8) {
+                            ProgressView().scaleEffect(0.78)
+                            Text("正在执行端侧 VAD 静音切除与 Core ML 特征提取…")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let msg = speakerVerify.enrollmentStatusMessage, !msg.isEmpty {
+                        Text(msg)
+                            .font(.system(size: 12))
+                            .foregroundStyle(msg.contains("失败") || msg.contains("不足") || msg.contains("过短") ? Color.orange : Color.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
+
+                ForEach(VoiceprintEnrollmentPhrase.defaults) { phrase in
+                    let recorded = speakerVerify.draftTemplates[phrase.id]
+                    let isThisRecording = speakerVerify.isRecordingEnrollment && speakerVerify.activePhraseIndex == phrase.id
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: recorded != nil ? "checkmark.circle.fill" : "\(phrase.id + 1).circle")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(recorded != nil ? Color.green : appearance.accent)
+                                .padding(.top, 1)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(phrase.text)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                HStack(spacing: 6) {
+                                    Text(phrase.hint)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                    if let tpl = recorded {
+                                        Text("· 已录 \(String(format: "%.1fs", tpl.durationSeconds))")
+                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                            }
+                        }
+
+                        HStack {
+                            Spacer()
+                            Button {
+                                if isThisRecording {
+                                    speakerVerify.stopPhraseRecordingAndExtract()
+                                } else {
+                                    Task { await speakerVerify.startPhraseRecording(phraseIndex: phrase.id) }
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: isThisRecording ? "stop.circle.fill" : (recorded != nil ? "arrow.clockwise.circle" : "mic.circle.fill"))
+                                        .font(.system(size: 14, weight: .semibold))
+                                    Text(isThisRecording ? "停止并提取特征" : (recorded != nil ? "重录" : "按此开始朗读"))
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                }
+                                .foregroundStyle(isThisRecording ? .white : appearance.accent)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(isThisRecording ? Color.red : appearance.accent.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(speakerVerify.isProcessingEmbedding || speakerVerify.isRecordingLiveTest || (speakerVerify.isRecordingEnrollment && !isThisRecording))
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Button {
+                    if speakerVerify.saveDraftEnrollment(enableAfterSave: true) {
+                        state.showToast("声纹模板与质心已存入 Keychain，门禁已开启")
+                    }
+                } label: {
+                    HStack {
+                        Spacer()
+                        Image(systemName: "lock.shield.fill")
+                        Text(speakerVerify.isEnrolled ? "更新声纹模板到 Keychain" : "保存声纹到 Keychain 并开启门禁")
+                            .fontWeight(.semibold)
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(!speakerVerify.canSaveDraftEnrollment || speakerVerify.isRecordingEnrollment || speakerVerify.isProcessingEmbedding)
+            } header: {
+                Text("声纹注册（建议录满 5 句，累计 15~20 秒有效语音）")
+            } footer: {
+                Text("至少完成 3 句即可保存；录满 5 句可构建多模板向量集合 + L2 归一化质心向量，显著提升不同语速与中英混说时的识别准确率。")
+            }
+
+            if speakerVerify.isEnrolled {
+                Section {
+                    Button {
+                        if speakerVerify.isRecordingLiveTest {
+                            speakerVerify.stopLiveTestAndVerify()
+                        } else {
+                            Task { await speakerVerify.startLiveTestRecording() }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: speakerVerify.isRecordingLiveTest ? "stop.circle.fill" : "person.wave.2.fill")
+                                .foregroundStyle(speakerVerify.isRecordingLiveTest ? Color.red : appearance.accent)
+                            Text(speakerVerify.isRecordingLiveTest
+                                 ? "停止并计算余弦相似度（\(String(format: "%.1fs", speakerVerify.recordingElapsedSeconds))）"
+                                 : "现场说话验证声纹（可让旁人同测对比）")
+                                .fontWeight(.semibold)
+                                .foregroundStyle(speakerVerify.isRecordingLiveTest ? Color.red : appearance.accent)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(speakerVerify.isRecordingEnrollment || speakerVerify.isProcessingEmbedding)
+
+                    if let res = speakerVerify.liveTestResult {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: res.passed ? "checkmark.seal.fill" : "xmark.shield.fill")
+                                .foregroundStyle(res.passed ? Color.green : Color.orange)
+                            Text(res.message)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(res.passed ? Color.primary : Color.orange)
+                        }
+                    }
+
+                    if let prof = speakerVerify.profile {
+                        HStack {
+                            Text("已存声纹摘要")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(prof.templates.count) 模板 · \(prof.embeddingDim) 维 · \(String(format: "%.1fs", prof.totalSpeechSeconds))")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Button(role: .destructive) {
+                        showClearVoiceprintAlert = true
+                    } label: {
+                        Label("清除 Keychain 中的机主声纹", systemImage: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(speakerVerify.isRecordingEnrollment || speakerVerify.isRecordingLiveTest)
+                } header: {
+                    Text("现场验证与安全管理")
+                }
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func fetchLiveModels() async {
