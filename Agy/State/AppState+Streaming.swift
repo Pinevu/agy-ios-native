@@ -529,14 +529,18 @@ extension AppState {
     func resolveLiveVoiceHook(taskId: String, items buf: [ChatItem]) {
         guard let hook = liveVoiceHooks.removeValue(forKey: taskId) else { return }
         // P0-8: 优先通过 taskId 定位本轮用户消息，其次查 userBubbleId，最后严格截断在最后一个 .user 之后，绝不误读上一轮历史回复
+        let isUserItem: (ChatItem) -> Bool = { item in
+            if case .user = item.kind { return true }
+            return false
+        }
         let slice: ArraySlice<ChatItem>
-        if let idx = buf.lastIndex(where: { $0.taskId == taskId && { if case .user = $0.kind { return true }; return false }() }) {
+        if let idx = buf.lastIndex(where: { $0.taskId == taskId && isUserItem($0) }) {
             let next = buf.index(after: idx)
             slice = next < buf.endIndex ? buf[next...] : []
         } else if let idx = buf.firstIndex(where: { $0.id == hook.userBubbleId }) {
             let next = buf.index(after: idx)
             slice = next < buf.endIndex ? buf[next...] : []
-        } else if let lastUser = buf.lastIndex(where: { if case .user = $0.kind { return true }; return false }) {
+        } else if let lastUser = buf.lastIndex(where: isUserItem) {
             let next = buf.index(after: lastUser)
             slice = next < buf.endIndex ? buf[next...] : []
         } else {
