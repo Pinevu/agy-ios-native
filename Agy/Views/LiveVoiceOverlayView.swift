@@ -11,23 +11,31 @@ struct LiveVoiceOverlayView: View {
     @State private var showQuickModelSheet = false
     @State private var didAutoStart = false
     @State private var resumeAfterSettings = false
+    @State private var isCaptionsExpanded = false
 
     var body: some View {
         GeometryReader { geo in
             let availH = geo.size.height
+            let isSmallScreen = availH < 700
             let hasCaptions = live.showCaptions && !live.captions.isEmpty
-            let hasError: Bool = {
-                if case .error = live.phase { return true }
-                return false
-            }()
+            let expanded = hasCaptions && isCaptionsExpanded
             let hasAgentPill = (live.activeAgentStep != nil)
-            // P1-6: 按屏幕可用高度与当前展开组件动态缩放语音球与字幕高度，确保 iPhone SE / mini 永不裁切挂断键
-            let compact = availH < 700 || (hasCaptions && (hasError || hasAgentPill))
-            let orbDiameter: CGFloat = compact ? min(184, max(142, availH * 0.24)) : min(232, max(172, availH * 0.29))
-            let captionsMaxH: CGFloat = compact ? min(116, max(72, availH * 0.16)) : min(156, max(92, availH * 0.21))
+            // 按是否展开字幕与屏幕高度自适应分配空间：有字幕时收紧上方留白与球体直径，将主体高度让给实时字幕面板
+            let orbDiameter: CGFloat = {
+                if hasCaptions {
+                    return isSmallScreen
+                        ? min(114, max(96, availH * 0.175))
+                        : min(144, max(120, availH * 0.182))
+                } else {
+                    return isSmallScreen
+                        ? min(188, max(152, availH * 0.27))
+                        : min(232, max(176, availH * 0.29))
+                }
+            }()
+            let glowCenterY: CGFloat = expanded ? 0.12 : (hasCaptions ? 0.23 : 0.42)
 
             ZStack {
-                ambientBackdrop
+                ambientBackdrop(centerY: glowCenterY)
                     .ignoresSafeArea()
 
                 VStack(spacing: 0) {
@@ -39,41 +47,74 @@ struct LiveVoiceOverlayView: View {
                     if !live.isConfigured {
                         unconfiguredView
                     } else {
-                        Spacer(minLength: 8)
+                        if expanded {
+                            compactLiveStatusBar
+                                .padding(.horizontal, 16)
+                                .padding(.top, 10)
+                                .layoutPriority(2)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        } else {
+                            if !hasCaptions {
+                                Spacer(minLength: 12)
+                            } else {
+                                Spacer()
+                                    .frame(height: isSmallScreen ? 6 : 10)
+                            }
 
-                        liveOrbSection(containerSize: orbDiameter)
-
-                        if let step = live.activeAgentStep {
-                            agentActivityPill(step: step)
-                                .padding(.top, compact ? 10 : 14)
-                                .padding(.horizontal, 20)
+                            liveOrbSection(containerSize: orbDiameter, compactLayout: hasCaptions)
+                                .layoutPriority(2)
                                 .transition(.opacity.combined(with: .scale(scale: 0.94)))
+
+                            if let step = live.activeAgentStep {
+                                agentActivityPill(step: step)
+                                    .padding(.top, hasCaptions ? 8 : 12)
+                                    .padding(.horizontal, 20)
+                                    .layoutPriority(2)
+                                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                            }
                         }
 
                         if case .error(let msg) = live.phase {
                             errorBanner(msg)
-                                .padding(.top, compact ? 10 : 14)
-                                .padding(.horizontal, 20)
+                                .padding(.top, hasCaptions ? 8 : 12)
+                                .padding(.horizontal, 16)
+                                .layoutPriority(2)
                         }
 
-                        Spacer(minLength: 8)
-
                         if hasCaptions {
-                            captionsPanel(maxHeight: captionsMaxH)
-                                .padding(.horizontal, 16)
+                            captionsPanel(isExpanded: expanded, isSmallScreen: isSmallScreen)
+                                .padding(.horizontal, 14)
+                                .padding(.top, expanded ? 10 : (isSmallScreen ? 10 : 14))
                                 .padding(.bottom, 12)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .layoutPriority(1)
                                 .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        } else {
+                            Spacer(minLength: 12)
                         }
 
                         bottomControlDock
-                            .padding(.horizontal, 18)
-                            .padding(.bottom, 16)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, isSmallScreen ? 10 : 14)
                             .layoutPriority(2)
                     }
                 }
+                .animation(.spring(response: 0.40, dampingFraction: 0.86), value: hasCaptions)
+                .animation(.spring(response: 0.38, dampingFraction: 0.86), value: expanded)
+                .animation(.easeOut(duration: 0.22), value: hasAgentPill)
             }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: live.showCaptions) { visible in
+            if !visible && isCaptionsExpanded {
+                isCaptionsExpanded = false
+            }
+        }
+        .onChange(of: live.captions.isEmpty) { empty in
+            if empty && isCaptionsExpanded {
+                isCaptionsExpanded = false
+            }
+        }
         .onAppear {
             guard !didAutoStart else { return }
             didAutoStart = true
@@ -152,7 +193,7 @@ struct LiveVoiceOverlayView: View {
         }
     }
 
-    private var ambientBackdrop: some View {
+    private func ambientBackdrop(centerY: CGFloat) -> some View {
         ZStack {
             LinearGradient(
                 colors: [
@@ -166,15 +207,16 @@ struct LiveVoiceOverlayView: View {
 
             RadialGradient(
                 colors: [
-                    phaseColors[0].opacity(0.26 + Double(live.audioLevel) * 0.16),
-                    phaseColors[1].opacity(0.10),
+                    phaseColors[0].opacity(0.28 + Double(live.audioLevel) * 0.16),
+                    phaseColors[1].opacity(0.11),
                     .clear
                 ],
-                center: UnitPoint(x: 0.5, y: 0.40),
-                startRadius: 20,
+                center: UnitPoint(x: 0.5, y: centerY),
+                startRadius: 16,
                 endRadius: 340
             )
-            .animation(.easeOut(duration: 0.35), value: live.phase)
+            .animation(.easeOut(duration: 0.38), value: live.phase)
+            .animation(.spring(response: 0.45, dampingFraction: 0.88), value: centerY)
         }
     }
 
@@ -321,15 +363,156 @@ struct LiveVoiceOverlayView: View {
         }
     }
 
+    // MARK: - 字幕全屏阅读态紧凑顶部状态条
+
+    private var compactLiveStatusBar: some View {
+        let isPaused = !live.phase.isActiveSession || showSettings || showQuickModelSheet
+        return HStack(spacing: 12) {
+            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: isPaused)) { timeline in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                let energy = Double(min(1.0, max(0.0, live.audioLevel)))
+                let pulse = 1.0 + sin(t * 2.4) * 0.05 + energy * 0.18
+
+                ZStack {
+                    Circle()
+                        .fill(phaseColors[0].opacity(0.32))
+                        .frame(width: 36, height: 36)
+                        .blur(radius: 6)
+                        .scaleEffect(pulse)
+
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [phaseColors[0], phaseColors[1]],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 32, height: 32)
+                        .overlay(Circle().stroke(.white.opacity(0.28), lineWidth: 0.8))
+
+                    orbCenterGlyph(size: 13)
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 38, height: 38)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(live.isMuted ? "麦克风已静音" : live.phase.title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    if let started = live.callStartedAt, live.phase.isActiveSession {
+                        Text(started, style: .timer)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                }
+
+                if let step = live.activeAgentStep {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .tint(.orange)
+                            .scaleEffect(0.62)
+                        Text(step)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color(red: 1.0, green: 0.74, blue: 0.34))
+                            .lineLimit(1)
+                    }
+                } else if case .speaking = live.phase {
+                    Text("轻点此处或直接开口打断播报")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.52))
+                        .lineLimit(1)
+                } else if case .listening = live.phase {
+                    Text("免按直接说话 · 点击右侧收起字幕")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.52))
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                isCaptionsExpanded = false
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.76))
+                    .frame(width: 30, height: 30)
+                    .background(.white.opacity(0.10), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("恢复语音球视图")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(.white.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [phaseColors[0].opacity(0.40), .white.opacity(0.10)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            lineWidth: 0.8
+                        )
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onTapGesture {
+            if case .speaking = live.phase {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                live.interruptNow()
+            } else {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                isCaptionsExpanded = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func orbCenterGlyph(size: CGFloat) -> some View {
+        if live.isMuted {
+            Image(systemName: "mic.slash.fill")
+                .font(.system(size: size, weight: .semibold))
+        } else if case .connecting = live.phase {
+            ProgressView()
+                .tint(.white)
+                .scaleEffect(size < 16 ? 0.78 : 1.15)
+        } else if case .reconnecting = live.phase {
+            ProgressView()
+                .tint(.white)
+                .scaleEffect(size < 16 ? 0.78 : 1.15)
+        } else if case .runningAgent = live.phase {
+            Image(systemName: "sparkles")
+                .font(.system(size: size, weight: .semibold))
+        } else if case .speaking = live.phase {
+            Image(systemName: "waveform")
+                .font(.system(size: size, weight: .semibold))
+        } else {
+            Image(systemName: "waveform.and.mic")
+                .font(.system(size: size, weight: .medium))
+        }
+    }
+
     // MARK: - 核心自适应流光语音球
 
-    private func liveOrbSection(containerSize: CGFloat) -> some View {
-        let coreSize = containerSize * 0.62
-        let haloSize = containerSize * 0.80
-        let ringBase = containerSize * 0.85
+    private func liveOrbSection(containerSize: CGFloat, compactLayout: Bool = false) -> some View {
+        let coreSize = containerSize * 0.64
+        let haloSize = containerSize * 0.82
+        let ringBase = containerSize * 0.86
         let isPaused = !live.phase.isActiveSession || showSettings || showQuickModelSheet
 
-        return VStack(spacing: containerSize < 190 ? 12 : 18) {
+        return VStack(spacing: compactLayout ? 8 : (containerSize < 190 ? 12 : 16)) {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { timeline in
                 let t = timeline.date.timeIntervalSinceReferenceDate
                 let energy = Double(min(1.0, max(0.0, live.audioLevel)))
@@ -344,16 +527,17 @@ struct LiveVoiceOverlayView: View {
                                 colors: [phaseColors[0].opacity(0.55), phaseColors[1].opacity(0.12), phaseColors[0].opacity(0.55)],
                                 center: .center
                             ),
-                            lineWidth: 2
+                            lineWidth: compactLayout ? 1.8 : 2
                         )
-                        .frame(width: ringBase + CGFloat(energy * 28), height: ringBase + CGFloat(energy * 28))
+                        .frame(width: ringBase + CGFloat(energy * (compactLayout ? 18 : 28)),
+                               height: ringBase + CGFloat(energy * (compactLayout ? 18 : 28)))
                         .rotationEffect(rotA)
                         .opacity(live.phase.isActiveSession ? 0.8 : 0.25)
 
                     Circle()
                         .fill(phaseColors[0].opacity(0.28 + energy * 0.22))
                         .frame(width: haloSize, height: haloSize)
-                        .blur(radius: 30)
+                        .blur(radius: compactLayout ? 22 : 30)
                         .scaleEffect(1.0 + breathe)
 
                     ZStack {
@@ -389,32 +573,10 @@ struct LiveVoiceOverlayView: View {
                             .stroke(.white.opacity(0.28), lineWidth: 1)
                             .frame(width: coreSize, height: coreSize)
                     )
-                    .shadow(color: phaseColors[0].opacity(0.55), radius: 24, y: 5)
+                    .shadow(color: phaseColors[0].opacity(0.52), radius: compactLayout ? 18 : 24, y: 4)
 
-                    Group {
-                        if live.isMuted {
-                            Image(systemName: "mic.slash.fill")
-                                .font(.system(size: coreSize * 0.22, weight: .semibold))
-                        } else if case .connecting = live.phase {
-                            ProgressView()
-                                .tint(.white)
-                                .scaleEffect(1.25)
-                        } else if case .reconnecting = live.phase {
-                            ProgressView()
-                                .tint(.white)
-                                .scaleEffect(1.25)
-                        } else if case .runningAgent = live.phase {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: coreSize * 0.23, weight: .semibold))
-                        } else if case .speaking = live.phase {
-                            Image(systemName: "waveform")
-                                .font(.system(size: coreSize * 0.23, weight: .semibold))
-                        } else {
-                            Image(systemName: "waveform.and.mic")
-                                .font(.system(size: coreSize * 0.22, weight: .medium))
-                        }
-                    }
-                    .foregroundStyle(.white)
+                    orbCenterGlyph(size: coreSize * 0.24)
+                        .foregroundStyle(.white)
                 }
                 .frame(width: containerSize, height: containerSize)
                 .contentShape(Circle())
@@ -430,28 +592,28 @@ struct LiveVoiceOverlayView: View {
                 .accessibilityHint(live.phase == .speaking ? "轻点立即打断当前播报" : "")
             }
 
-            VStack(spacing: 4) {
+            VStack(spacing: 3) {
                 Text(live.isMuted ? "麦克风已静音" : live.phase.title)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: compactLayout ? 17 : 19, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     if let started = live.callStartedAt, live.phase.isActiveSession {
                         Text(started, style: .timer)
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
+                            .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(.white.opacity(0.62))
                     }
                     if case .speaking = live.phase {
-                        Text("· 轻点语音球或直接开口即可打断")
+                        Text("· 轻点语音球或开口即可打断")
                             .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.55))
+                            .foregroundStyle(.white.opacity(0.54))
                             .lineLimit(1)
                     } else if case .listening = live.phase {
                         Text("· 免按直接说话")
                             .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.55))
+                            .foregroundStyle(.white.opacity(0.54))
                     }
                 }
             }
@@ -461,19 +623,19 @@ struct LiveVoiceOverlayView: View {
     // MARK: - Antigravity 工具执行状态胶囊
 
     private func agentActivityPill(step: String) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             ProgressView()
-                .tint(.orange)
-                .scaleEffect(0.76)
+                .tint(Color(red: 1.0, green: 0.72, blue: 0.28))
+                .scaleEffect(0.72)
             Text(step)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.white)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.95))
                 .lineLimit(1)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(Color.orange.opacity(0.22), in: Capsule())
-        .overlay(Capsule().stroke(Color.orange.opacity(0.52), lineWidth: 0.8))
+        .padding(.horizontal, 13)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.20), in: Capsule())
+        .overlay(Capsule().stroke(Color.orange.opacity(0.48), lineWidth: 0.8))
     }
 
     // MARK: - 错误提示与快速重试
@@ -524,45 +686,171 @@ struct LiveVoiceOverlayView: View {
         )
     }
 
-    // MARK: - 实时字幕面板
+    // MARK: - 实时字幕面板（自适应高展示区 + 一键展开/收起阅读模式）
 
-    private func captionsPanel(maxHeight: CGFloat) -> some View {
-        let scrollKey = "\(live.captions.last?.id.uuidString ?? "")-\(live.captions.last?.text.count ?? 0)"
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(live.captions) { item in
-                        HStack(alignment: .top, spacing: 8) {
-                            Text(captionTag(item.role))
-                                .font(.system(size: 10.5, weight: .bold))
-                                .foregroundStyle(captionTagColor(item.role))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(captionTagColor(item.role).opacity(0.18), in: Capsule())
+    private func captionsPanel(isExpanded: Bool, isSmallScreen: Bool) -> some View {
+        let lastEntry = live.captions.last
+        let scrollKey = "\(live.captions.count)-\(lastEntry?.id.uuidString ?? "")-\(lastEntry?.text.count ?? 0)"
+        let bottomAnchorId = "live-captions-bottom-anchor"
 
-                            Text(item.text)
-                                .font(.system(size: 13.5))
-                                .foregroundStyle(.white.opacity(item.role == .user ? 0.94 : 0.86))
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .id(item.id)
+        return VStack(spacing: 0) {
+            // 顶部微透明标题栏
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 6.5, height: 6.5)
+
+                Text("实时字幕")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.78))
+
+                Text("\(live.captions.count)")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.54))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(.white.opacity(0.08), in: Capsule())
+
+                Spacer(minLength: 8)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    isCaptionsExpanded.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(isExpanded ? "收起" : "展开")
+                            .font(.system(size: 11, weight: .medium))
                     }
+                    .foregroundStyle(.white.opacity(0.76))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(.white.opacity(0.10), in: Capsule())
+                    .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 0.5))
                 }
-                .padding(12)
+                .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "收起字幕面板" : "展开字幕面板")
             }
-            .frame(maxHeight: maxHeight)
-            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(.white.opacity(0.12), lineWidth: 0.6)
-            )
-            .onChange(of: scrollKey) { _ in
-                if let lastId = live.captions.last?.id {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        proxy.scrollTo(lastId, anchor: .bottom)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+
+            Rectangle()
+                .fill(.white.opacity(0.08))
+                .frame(height: 0.6)
+
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 11) {
+                        ForEach(live.captions) { item in
+                            let isLatest = (item.id == lastEntry?.id)
+                            captionRow(item: item, isLatest: isLatest)
+                                .id(item.id)
+                        }
+
+                        Color.clear
+                            .frame(height: 10)
+                            .id(bottomAnchorId)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.top, 12)
+                    .padding(.bottom, 10)
+                }
+                .mask(
+                    LinearGradient(
+                        gradient: Gradient(stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black, location: 0.025),
+                            .init(color: .black, location: 0.96),
+                            .init(color: .clear, location: 1.0)
+                        ]),
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .onAppear {
+                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                }
+                .onChange(of: scrollKey) { _ in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
                     }
                 }
+                .onChange(of: isExpanded) { _ in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: isSmallScreen ? 110 : 160, maxHeight: .infinity)
+        .background(
+            ZStack {
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(Color(red: 0.06, green: 0.07, blue: 0.12).opacity(0.62))
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .fill(.white.opacity(0.055))
+            }
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(
+                    LinearGradient(
+                        colors: [.white.opacity(0.20), .white.opacity(0.07)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.8
+                )
+        )
+        .shadow(color: .black.opacity(0.28), radius: 16, y: 6)
+    }
+
+    @ViewBuilder
+    private func captionRow(item: LiveCaptionEntry, isLatest: Bool) -> some View {
+        let tagColor = captionTagColor(item.role)
+        let isAgent = (item.role == .agent)
+        let isSystem = (item.role == .system)
+
+        HStack(alignment: .top, spacing: 9) {
+            Text(captionTag(item.role))
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(tagColor)
+                .frame(minWidth: 32)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(tagColor.opacity(0.18), in: Capsule())
+                .overlay(Capsule().stroke(tagColor.opacity(0.32), lineWidth: 0.6))
+                .padding(.top, 2)
+
+            Text(item.text)
+                .font(.system(size: isAgent ? 13.8 : 14.5, weight: item.role == .user ? .medium : .regular))
+                .lineSpacing(4.5)
+                .foregroundStyle(.white.opacity(isLatest ? 0.96 : (isAgent ? 0.82 : 0.86)))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, (isAgent || isSystem) ? 8 : 3)
+        .background {
+            if isAgent {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(Color.orange.opacity(0.085))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(Color.orange.opacity(0.22), lineWidth: 0.6)
+                    )
+            } else if isSystem {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(Color.red.opacity(0.10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(Color.red.opacity(0.24), lineWidth: 0.6)
+                    )
             }
         }
     }
@@ -578,10 +866,10 @@ struct LiveVoiceOverlayView: View {
 
     private func captionTagColor(_ role: LiveCaptionEntry.Role) -> Color {
         switch role {
-        case .user: return .cyan
-        case .assistant: return .indigo
-        case .agent: return .orange
-        case .system: return .red
+        case .user: return Color(red: 0.34, green: 0.86, blue: 1.0)
+        case .assistant: return Color(red: 0.64, green: 0.70, blue: 1.0)
+        case .agent: return Color(red: 1.0, green: 0.72, blue: 0.28)
+        case .system: return Color(red: 1.0, green: 0.45, blue: 0.48)
         }
     }
 
@@ -602,13 +890,13 @@ struct LiveVoiceOverlayView: View {
     }
 
     private var bottomControlDock: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 0) {
             // 扬声器 / 听筒 / 外接耳机显示（P2-4）
             dockButton(
                 icon: audioOutputIcon,
                 label: audioOutputLabel,
                 active: live.externalAudioRouteName != nil || live.preferSpeaker,
-                activeBg: live.externalAudioRouteName != nil ? Color.cyan.opacity(0.32) : .white.opacity(0.18),
+                activeBg: live.externalAudioRouteName != nil ? Color.cyan.opacity(0.30) : .white.opacity(0.16),
                 fg: .white
             ) {
                 if let ext = live.externalAudioRouteName {
@@ -618,6 +906,7 @@ struct LiveVoiceOverlayView: View {
                     live.toggleSpeaker()
                 }
             }
+            .frame(maxWidth: .infinity)
 
             // 静音麦克风
             dockButton(
@@ -630,59 +919,63 @@ struct LiveVoiceOverlayView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 live.toggleMute()
             }
+            .frame(maxWidth: .infinity)
 
             // P1-9: 按当前状态动态切换第 3 按钮：执行中 -> 停止任务；播报中 -> 打断；平时 -> 路由切换菜单
-            if case .runningAgent = live.phase {
-                dockButton(
-                    icon: "stop.fill",
-                    label: "停止任务",
-                    active: true,
-                    activeBg: Color.orange.opacity(0.90),
-                    fg: .white
-                ) {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    live.stopRunningAgentTask()
-                }
-            } else if case .speaking = live.phase {
-                dockButton(
-                    icon: "hand.raised.fill",
-                    label: "打断",
-                    active: true,
-                    activeBg: Color.orange.opacity(0.88),
-                    fg: .white
-                ) {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    live.interruptNow()
-                }
-            } else {
-                Menu {
-                    ForEach(RealtimeRoutingMode.allCases) { mode in
-                        Button {
-                            live.setRoutingMode(mode)
-                        } label: {
-                            if live.config.routingMode == mode {
-                                Label(mode.label, systemImage: "checkmark")
-                            } else {
-                                Text(mode.label)
+            Group {
+                if case .runningAgent = live.phase {
+                    dockButton(
+                        icon: "stop.fill",
+                        label: "停止任务",
+                        active: true,
+                        activeBg: Color.orange.opacity(0.92),
+                        fg: .white
+                    ) {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        live.stopRunningAgentTask()
+                    }
+                } else if case .speaking = live.phase {
+                    dockButton(
+                        icon: "hand.raised.fill",
+                        label: "打断",
+                        active: true,
+                        activeBg: Color.orange.opacity(0.88),
+                        fg: .white
+                    ) {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        live.interruptNow()
+                    }
+                } else {
+                    Menu {
+                        ForEach(RealtimeRoutingMode.allCases) { mode in
+                            Button {
+                                live.setRoutingMode(mode)
+                            } label: {
+                                if live.config.routingMode == mode {
+                                    Label(mode.label, systemImage: "checkmark")
+                                } else {
+                                    Text(mode.label)
+                                }
                             }
                         }
+                    } label: {
+                        VStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 56, height: 56)
+                                .background(.white.opacity(0.13), in: Circle())
+                                .overlay(Circle().stroke(.white.opacity(0.15), lineWidth: 0.7))
+                            Text(live.config.routingMode.shortLabel)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.74))
+                                .lineLimit(1)
+                        }
                     }
-                } label: {
-                    VStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 54, height: 54)
-                            .background(.white.opacity(0.13), in: Circle())
-                            .overlay(Circle().stroke(.white.opacity(0.14), lineWidth: 0.6))
-                        Text(live.config.routingMode.shortLabel)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.7))
-                            .lineLimit(1)
-                    }
+                    .accessibilityLabel("切换 Antigravity 桥接模式，当前 \(live.config.routingMode.label)")
                 }
-                .accessibilityLabel("切换 Antigravity 桥接模式，当前 \(live.config.routingMode.label)")
             }
+            .frame(maxWidth: .infinity)
 
             // 挂断退出
             dockButton(
@@ -696,6 +989,7 @@ struct LiveVoiceOverlayView: View {
                 live.stopSession()
                 dismiss()
             }
+            .frame(maxWidth: .infinity)
         }
     }
 
@@ -712,12 +1006,13 @@ struct LiveVoiceOverlayView: View {
                 Image(systemName: icon)
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(fg)
-                    .frame(width: 54, height: 54)
+                    .frame(width: 56, height: 56)
                     .background(active ? activeBg : .white.opacity(0.12), in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(active ? 0.24 : 0.12), lineWidth: 0.6))
+                    .overlay(Circle().stroke(.white.opacity(active ? 0.26 : 0.14), lineWidth: 0.7))
+                    .shadow(color: active ? activeBg.opacity(0.32) : .clear, radius: 10, y: 3)
                 Text(label)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.74))
                     .lineLimit(1)
             }
         }
