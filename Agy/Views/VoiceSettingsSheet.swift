@@ -751,11 +751,11 @@ struct VoiceSettingsSheet: View {
                             get: { speakerVerify.config.threshold },
                             set: { speakerVerify.setThreshold($0) }
                         ),
-                        in: 0.28...0.65,
+                        in: 0.22...0.65,
                         step: 0.02
                     )
                     HStack(spacing: 8) {
-                        ForEach([(0.35, "宽松 0.35"), (0.42, "标准 0.42"), (0.50, "严格 0.50")], id: \.0) { preset in
+                        ForEach([(0.30, "宽松 0.30"), (0.36, "标准 0.36"), (0.44, "严格 0.44")], id: \.0) { preset in
                             let val = preset.0
                             let title = preset.1
                             let selected = abs(speakerVerify.config.threshold - val) < 0.015
@@ -775,12 +775,25 @@ struct VoiceSettingsSheet: View {
                     }
                 }
 
+                if speakerVerify.isLegacyProfileVersion {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.orange)
+                            .padding(.top, 1)
+                        Text("检测到旧版硬件 ANE 录制的声纹模板。新版已切换为高精度 CPU FP32 推理引擎，请务必在下方重新录制 3~5 句并保存以获得准确识别。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
                 HStack(spacing: 8) {
                     Image(systemName: speakerVerify.isModelReady ? "cpu.fill" : "cpu")
                         .font(.system(size: 13))
                         .foregroundStyle(speakerVerify.isModelReady ? Color.green : Color.secondary)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("端侧模型：3D-Speaker CAM++ (FP16 · 192维)")
+                        Text("端侧模型：3D-Speaker CAM++ (CPU FP32 · 192维)")
                             .font(.system(size: 12.5, weight: .medium))
                         Text(speakerVerify.modelLoadError ?? voiceprintTelemetrySummary)
                             .font(.system(size: 11))
@@ -790,7 +803,7 @@ struct VoiceSettingsSheet: View {
             } header: {
                 Text("门禁开关与阈值")
             } footer: {
-                Text("3D-Speaker CAM++ 中英双语模型下，机主短句余弦相似度通常为 0.42~0.80，旁人通常低于 0.28（推荐标准 0.42）。若在旧版本录入过声纹，建议重录一次以对齐实时通话的 VPIO 语音信道。")
+                Text("3D-Speaker CAM++ 官方参考阈值 0.33；日常推荐标准 0.36（机主短句通常 0.40~0.80，旁人通常低于 0.25）。")
             }
 
             Section {
@@ -958,10 +971,37 @@ struct VoiceSettingsSheet: View {
                             Text("已存声纹摘要")
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text("\(prof.templates.count) 模板 · \(prof.embeddingDim) 维 · \(String(format: "%.1fs", prof.totalSpeechSeconds))")
+                            Text("v\(prof.version) · \(prof.templates.count) 模板 · \(String(format: "%.1fs", prof.totalSpeechSeconds))")
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
+                    }
+
+                    if !speakerVerify.recentCheckLogs.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("最近验证诊断（机主 vs 旁人实测分数）")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            ForEach(speakerVerify.recentCheckLogs) { item in
+                                HStack(spacing: 6) {
+                                    Image(systemName: item.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(item.passed ? Color.green : Color.orange)
+                                    Text(item.source)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                    Text(String(format: "综合 %.2f (质心%.2f/模%.2f) vs %.2f",
+                                                item.fusedScore, item.centroidScore, item.maxTemplateScore, item.threshold))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(String(format: "T%d·%.0fms", item.bucketFrames, item.inferMs))
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
 
                     Button(role: .destructive) {

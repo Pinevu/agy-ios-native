@@ -8,12 +8,25 @@ import UIKit
 // MARK: - 声纹门禁配置与注册模板模型（安全存入 Keychain）
 
 struct SpeakerVerificationConfig: Codable, Equatable {
-    var schemaVersion: Int? = 2
+    var schemaVersion: Int? = 3
     var enabled: Bool = false
-    /// 余弦相似度通过阈值（3D-Speaker CAM++ 官方通用参考 0.33，实时短句推荐 0.35~0.50，默认 0.42）
-    var threshold: Double = 0.42
+    /// 余弦相似度通过阈值（3D-Speaker CAM++ 官方通用参考 0.33，实时短句推荐 0.30~0.44，默认 0.36）
+    var threshold: Double = 0.36
     /// 机主刚验证通过后的短词续话宽限期（秒），避免“对/好的/继续”等极短回复被误拒
     var graceWindowSeconds: Double = 6.0
+}
+
+struct VoiceprintCheckLog: Identifiable, Equatable {
+    let id = UUID()
+    let timestamp: Date
+    let source: String
+    let passed: Bool
+    let fusedScore: Float
+    let centroidScore: Float
+    let maxTemplateScore: Float
+    let threshold: Float
+    let bucketFrames: Int
+    let inferMs: Double
 }
 
 struct VoiceprintTemplate: Codable, Identifiable, Equatable {
@@ -26,8 +39,9 @@ struct VoiceprintTemplate: Codable, Identifiable, Equatable {
 }
 
 struct VoiceprintProfile: Codable, Equatable {
-    var version: Int = 1
-    var modelId: String = "3dspeaker_campplus_zh_en_16k_fp16"
+    /// v2: CPU FP32 精确推理 + .voiceChat 多相重采样信道
+    var version: Int = 2
+    var modelId: String = "3dspeaker_campplus_zh_en_16k_cpu_fp32"
     var embeddingDim: Int = 192
     var templates: [VoiceprintTemplate]
     var centroid: [Float]
@@ -400,8 +414,9 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
             let t0 = CACurrentMediaTime()
             let url = try resolveCompiledModelURL()
             let cfg = MLModelConfiguration()
-            // 实测 1281 层 CAM++ 在 .cpuAndNeuralEngine 下冷首推 -76%（51ms vs 214ms）、T=80 热推理 -41%，且避免与 Live 界面 Metal GPU 渲染争抢
-            cfg.computeUnits = .cpuAndNeuralEngine
+            // 强制使用 .cpuOnly（Apple AMX IEEE-754 FP32）：彻底规避实体 iPhone 硬件 ANE FP16 对 1281 层 CAM++
+            // 中 clip_0(FLT_MAX)/Dense-TDNN 激活溢出与精度塌陷，且在后台异步队列中热推理仅 ~18-29ms、零 GPU 争抢
+            cfg.computeUnits = .cpuOnly
             let loaded = try MLModel(contentsOf: url, configuration: cfg)
             let loadMs = (CACurrentMediaTime() - t0) * 1000.0
             self.mlModel = loaded
@@ -487,13 +502,30 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
 
         let totalFrames = fb.frames
         if preferFixedBucket {
-            // 实时链路仅使用已预热的 36 / 80 / 160 帧三个固定桶，零动态形状重编译，同时随语音累积自动升级高精度窗口
+            // 实时链路严格复用已预热的 {36, 80, 160} 固定桶：
+            // 1) >= 160 帧 -> T=160；2) >= 80 帧 -> T=80；
+            // 3) 50..79 帧（常见 0.5~0.8s 短句）-> 首尾双 T=36 重叠融合，完整覆盖全句不再丢弃句首！
+            // 4) 20..49 帧 -> T=36 拟合
             if totalFrames >= Self.fullBucketFrames {
                 let slice = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: totalFrames - Self.fullBucketFrames, targetFrames: Self.fullBucketFrames)
                 return runInferenceOnBucket(slice, bucketFrames: Self.fullBucketFrames, recordMetrics: true)
             } else if totalFrames >= Self.mediumBucketFrames {
                 let slice = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: totalFrames - Self.mediumBucketFrames, targetFrames: Self.mediumBucketFrames)
                 return runInferenceOnBucket(slice, bucketFrames: Self.mediumBucketFrames, recordMetrics: true)
+            } else if totalFrames >= 50 {
+                let s1 = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: 0, targetFrames: Self.fastBucketFrames)
+                let s2 = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: totalFrames - Self.fastBucketFrames, targetFrames: Self.fastBucketFrames)
+                var accum = [Float](repeating: 0, count: Self.embeddingDim)
+                var cnt = 0
+                if let e1 = runInferenceOnBucket(s1, bucketFrames: Self.fastBucketFrames, recordMetrics: true) {
+                    for i in 0..<Self.embeddingDim { accum[i] += e1[i] }
+                    cnt += 1
+                }
+                if let e2 = runInferenceOnBucket(s2, bucketFrames: Self.fastBucketFrames, recordMetrics: true) {
+                    for i in 0..<Self.embeddingDim { accum[i] += e2[i] }
+                    cnt += 1
+                }
+                return cnt > 0 ? Self.l2Normalize(accum) : nil
             } else {
                 let slice = Self.fitFramesToBucket(fb.features, totalFrames: totalFrames, targetFrames: Self.fastBucketFrames)
                 return runInferenceOnBucket(slice, bucketFrames: Self.fastBucketFrames, recordMetrics: true)
@@ -684,16 +716,21 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         return dot.isFinite ? max(-1.0, min(1.0, dot)) : 0
     }
 
-    /// 融合质心与多模板最大值打分（兼顾泛化稳定性与不同语调/麦克风通道召回率）
-    static func scoreEmbedding(_ query: [Float], against profile: VoiceprintProfile) -> Float {
-        guard profile.isValid, query.count == profile.embeddingDim else { return 0 }
+    /// 融合质心与多模板最大值打分（返回明细供诊断展示）
+    static func scoreEmbeddingDetail(_ query: [Float], against profile: VoiceprintProfile) -> (fused: Float, centroid: Float, maxTemplate: Float) {
+        guard profile.isValid, query.count == profile.embeddingDim else { return (0, 0, 0) }
         let centroidSim = cosineSimilarity(query, profile.centroid)
         var maxTemplateSim = centroidSim
         for tpl in profile.templates {
             let s = cosineSimilarity(query, tpl.embedding)
             if s > maxTemplateSim { maxTemplateSim = s }
         }
-        return 0.55 * centroidSim + 0.45 * maxTemplateSim
+        let fused = 0.55 * centroidSim + 0.45 * maxTemplateSim
+        return (fused, centroidSim, maxTemplateSim)
+    }
+
+    static func scoreEmbedding(_ query: [Float], against profile: VoiceprintProfile) -> Float {
+        scoreEmbeddingDetail(query, against: profile).fused
     }
 }
 
@@ -723,7 +760,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private let verifyQueue = DispatchQueue(label: "cc.nooh.agy.voiceprint.verify", qos: .userInitiated)
 
     private var enabled: Bool = false
-    private var threshold: Float = 0.42
+    private var threshold: Float = 0.36
     private var graceWindowSeconds: CFTimeInterval = 6.0
     private var profile: VoiceprintProfile? = nil
     private var isAssistantSpeaking: Bool = false
@@ -762,7 +799,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     /// 拦截他人声音后的静音复位切片数（10 × 30ms ≈ 300ms）
     private let blockedSilenceResetLimit: Int = 10
 
-    var onVerificationEvent: ((Bool, Float, SpeakerInferenceMetrics) -> Void)?
+    var onVerificationEvent: ((VoiceprintCheckLog, SpeakerInferenceMetrics) -> Void)?
     /// 当后台 verifyQueue 放行待发音频时通知音频采集队列立刻拉取发送（无需等下一个 30ms 切片）
     var onAsyncWakeup: (() -> Void)?
 
@@ -773,7 +810,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     func configure(enabled: Bool, threshold: Double, graceWindowSeconds: Double, profile: VoiceprintProfile?) {
         configLock.lock()
         self.enabled = enabled && (profile?.isValid == true)
-        self.threshold = Float(max(0.25, min(0.85, threshold)))
+        self.threshold = Float(max(0.20, min(0.80, threshold)))
         self.graceWindowSeconds = max(0, min(15, graceWindowSeconds))
         self.profile = profile
         configLock.unlock()
@@ -855,11 +892,19 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         defer { stateLock.unlock() }
 
         let now = CACurrentMediaTime()
+        // 直接按当前 30ms 切片实算 RMS 能量，避免受外部多块合并影响
+        let samples16kNow = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
+        var chunkRMS: Float = 0
+        if !samples16kNow.isEmpty {
+            vDSP_rmsqv(samples16kNow, 1, &chunkRMS, vDSP_Length(samples16kNow.count))
+        }
+        let effectiveLevel = max(normLevel, min(1.0, chunkRMS * 4.5))
+
         let onsetThresh = aiSpeaking ? onsetNormThresholdDuringPlayback : onsetNormThresholdIdle
-        let isOnsetSpeech = normLevel >= onsetThresh
-        let isSustainedSpeech = normLevel >= sustainNormThreshold
+        let isOnsetSpeech = effectiveLevel >= onsetThresh
+        let isSustainedSpeech = effectiveLevel >= sustainNormThreshold
         let withinGrace = (lastVerifiedTime > 0) && ((now - lastVerifiedTime) <= curGrace)
-        let effectiveThreshold = withinGrace ? max(0.30, curThreshold - 0.05) : curThreshold
+        let effectiveThreshold = withinGrace ? max(0.26, curThreshold - 0.05) : curThreshold
 
         switch state {
         case .gatedIdle:
@@ -886,34 +931,32 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 preRollChunks.removeAll(keepingCapacity: true)
             }
             pendingChunks.append(pcm16Chunk)
-            let samples16k = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
-            appendToSpeechWindow(samples16k)
+            appendToSpeechWindow(samples16kNow)
             return []
 
         case .pendingVerify:
             if pendingChunks.count < maxPendingChunks {
                 pendingChunks.append(pcm16Chunk)
             }
-            // 在 pendingVerify 期间连贯纳入语音与极短词间间隙（<= 90ms），避免因微停顿拖慢窗口累积
-            if isSustainedSpeech || trailingSilenceChunks < 3 {
-                let samples16k = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
-                appendToSpeechWindow(samples16k)
+            // 仅将有效语音与极短 1 帧(30ms)清辅音间歇纳入声纹窗口，绝不把大段尾静音塞进声纹窗口！
+            if isSustainedSpeech || trailingSilenceChunks < 1 {
+                appendToSpeechWindow(samples16kNow)
             }
 
             if isSustainedSpeech {
                 trailingSilenceChunks = 0
             } else {
                 trailingSilenceChunks += 1
-                // 短句说完（静音达 120ms）：用当前已积累的全部语音执行一次最终异步验证；若静音超时未通过则复位
+                // 短句说完（静音达 120ms）：用已积累的干净人声执行最终异步验证；若静音超时未通过则复位
                 if trailingSilenceChunks >= 4 {
                     if !isInferenceInFlight {
-                        let minShortSamples = withinGrace ? 3600 : 4200
+                        let minShortSamples = withinGrace ? 3600 : 4000
                         if speechWindow16k.count >= minShortSamples && trailingSilenceChunks <= 7 {
                             dispatchAsyncVerifyLocked(
                                 samples: speechWindow16k,
                                 profile: prof,
                                 threshold: effectiveThreshold,
-                                normLevel: normLevel,
+                                normLevel: effectiveLevel,
                                 reason: .shortUtteranceEnd
                             )
                         } else {
@@ -926,15 +969,15 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 }
             }
 
-            // 三阶段渐进验证：0.38s(T=36) 秒放行 -> 边界样本平滑升至 0.82s(T=80) -> 必要时 1.62s(T=160) 终判，绝不误杀机主
+            // 三阶段渐进验证：0.38s(T=36) 秒放行 -> 边界样本平滑升至 0.82s(T=80) -> 必要时 1.62s(T=160) 终判
             if !isInferenceInFlight {
                 if pendingStage == 0 && speechWindow16k.count >= stage1Samples16k {
                     pendingStage = 1
                     dispatchAsyncVerifyLocked(
-                        samples: Array(speechWindow16k.suffix(stage1Samples16k)),
+                        samples: Array(speechWindow16k.prefix(stage1Samples16k)),
                         profile: prof,
                         threshold: effectiveThreshold,
-                        normLevel: normLevel,
+                        normLevel: effectiveLevel,
                         reason: .stage1Fast
                     )
                 } else if pendingStage == 1 && speechWindow16k.count >= stage2Samples16k {
@@ -943,7 +986,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         samples: Array(speechWindow16k.suffix(stage2Samples16k)),
                         profile: prof,
                         threshold: effectiveThreshold,
-                        normLevel: normLevel,
+                        normLevel: effectiveLevel,
                         reason: .stage2Confirm
                     )
                 } else if pendingStage == 2 && speechWindow16k.count >= stage3Samples16k {
@@ -952,7 +995,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         samples: Array(speechWindow16k.suffix(stage3Samples16k)),
                         profile: prof,
                         threshold: effectiveThreshold,
-                        normLevel: normLevel,
+                        normLevel: effectiveLevel,
                         reason: .stage3Final
                     )
                 }
@@ -968,8 +1011,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
 
             if isSustainedSpeech {
                 trailingSilenceChunks = 0
-                let samples16k = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
-                appendToSpeechWindow(samples16k)
+                appendToSpeechWindow(samples16kNow)
                 chunksSinceLastVerify += 1
                 // 持续长句每 ~1.5s（50 切片）在后台 verifyQueue 异步复核一次（T=80/160 桶），零阻塞且降低 70% 推理频次
                 if chunksSinceLastVerify >= 50 && !isInferenceInFlight && speechWindow16k.count >= stage2Samples16k {
@@ -980,8 +1022,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                     dispatchAsyncVerifyLocked(
                         samples: recheckSamples,
                         profile: prof,
-                        threshold: max(0.28, curThreshold - 0.10),
-                        normLevel: normLevel,
+                        threshold: max(0.24, curThreshold - 0.10),
+                        normLevel: effectiveLevel,
                         reason: .periodicPassRecheck
                     )
                 }
@@ -1007,10 +1049,9 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 return []
             }
             trailingSilenceChunks = 0
-            let samples16k = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
-            appendToSpeechWindow(samples16k)
+            appendToSpeechWindow(samples16kNow)
             chunksSinceLastVerify += 1
-            // 他人说完后若机主紧接着开口，每 ~420ms（14 切片）使用最长可达 0.82s(T=80) 的有效窗口异步复核，彻底杜绝短窗死循环
+            // 他人说完后若机主紧接着开口，每 ~420ms（14 切片）使用最长可达 0.82s(T=80) 的有效窗口异步复核
             if chunksSinceLastVerify >= 14 && !isInferenceInFlight && speechWindow16k.count >= stage1Samples16k {
                 chunksSinceLastVerify = 0
                 let winLen = speechWindow16k.count >= stage2Samples16k ? stage2Samples16k : stage1Samples16k
@@ -1018,7 +1059,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                     samples: Array(speechWindow16k.suffix(winLen)),
                     profile: prof,
                     threshold: effectiveThreshold,
-                    normLevel: normLevel,
+                    normLevel: effectiveLevel,
                     reason: .blockedSwitchCheck
                 )
             }
@@ -1040,12 +1081,30 @@ final class SpeakerVerificationGate: @unchecked Sendable {
 
         verifyQueue.async { [weak self] in
             guard let self else { return }
-            let emb = modelRef.extractEmbedding(samples16k: samples, preferFixedBucket: true)
+            let cleanSamples: [Float]
+            if reason == .shortUtteranceEnd {
+                let stripped = KaldiFbankExtractor.stripSilence16k(samples, energyThreshold: 0.008)
+                cleanSamples = stripped.count >= 3600 ? stripped : samples
+            } else {
+                cleanSamples = samples
+            }
+            let emb = modelRef.extractEmbedding(samples16k: cleanSamples, preferFixedBucket: true)
             let metrics = modelRef.latestMetrics
-            let score: Float? = emb.map { SpeakerCAMPPModel.scoreEmbedding($0, against: profile) }
+            let detail = emb.map { SpeakerCAMPPModel.scoreEmbeddingDetail($0, against: profile) }
+
+            let reasonLabel: String = {
+                switch reason {
+                case .stage1Fast: return "实时S1"
+                case .stage2Confirm: return "实时S2"
+                case .stage3Final: return "实时S3"
+                case .shortUtteranceEnd: return "短句"
+                case .periodicPassRecheck: return "长句复核"
+                case .blockedSwitchCheck: return "拦截恢复"
+                }
+            }()
 
             var shouldWakeup = false
-            var notifyEvent: (Bool, Float)? = nil
+            var notifyLog: VoiceprintCheckLog? = nil
 
             self.stateLock.lock()
             guard self.sessionGeneration == gen else {
@@ -1058,7 +1117,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             switch reason {
             case .stage1Fast, .stage2Confirm, .stage3Final, .shortUtteranceEnd:
                 guard self.state == .pendingVerify else { break }
-                if let s = score {
+                if let d = detail {
+                    let s = d.fused
                     if s >= threshold {
                         self.lastVerifiedTime = now
                         self.state = .verifiedPass
@@ -1070,15 +1130,18 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         self.readyBurstNormLevel = normLevel
                         self.pendingChunks.removeAll(keepingCapacity: true)
                         shouldWakeup = !self.readyBurstChunks.isEmpty
-                        notifyEvent = (true, s)
-                    } else if reason == .stage1Fast && s >= max(0.18, threshold - 0.16) {
-                        // Stage 1（0.38s）处于灰色边界（如机主首字偏轻/含气声）：保留全部 pendingChunks，平滑等待 Stage 2（0.82s）确认
+                        notifyLog = VoiceprintCheckLog(
+                            timestamp: Date(), source: reasonLabel, passed: true,
+                            fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
+                            threshold: threshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+                        )
+                    } else if reason == .stage1Fast && s >= max(0.14, threshold - 0.18) {
+                        // Stage 1（0.38s）处于边界：保留全部 pendingChunks 等待 Stage 2（0.82s）确认
                         break
-                    } else if reason == .stage2Confirm && s >= max(0.24, threshold - 0.08) {
-                        // Stage 2（0.82s）仍非常接近阈值：保留缓存给 Stage 3（1.62s 满窗）做最终高精度裁决
+                    } else if reason == .stage2Confirm && s >= max(0.20, threshold - 0.10) {
+                        // Stage 2（0.82s）仍接近阈值：保留缓存等待 Stage 3（1.62s 满窗）终判
                         break
                     } else {
-                        // 明确低于阈值：直接丢弃非机主语音，绝不送入 server_vad
                         if reason == .shortUtteranceEnd {
                             self.resetTurnLocked()
                         } else {
@@ -1087,10 +1150,13 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                             self.trailingSilenceChunks = 0
                             self.chunksSinceLastVerify = 0
                         }
-                        notifyEvent = (false, s)
+                        notifyLog = VoiceprintCheckLog(
+                            timestamp: Date(), source: reasonLabel, passed: false,
+                            fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
+                            threshold: threshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+                        )
                     }
                 } else {
-                    // 模型异常兜底放行，避免用户彻底无法对话
                     self.state = .verifiedPass
                     self.readyBurstChunks = self.pendingChunks
                     self.readyBurstNormLevel = normLevel
@@ -1099,36 +1165,43 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 }
 
             case .periodicPassRecheck:
-                guard self.state == .verifiedPass, let s = score else { break }
-                if s >= threshold {
+                guard self.state == .verifiedPass, let d = detail else { break }
+                let ok = d.fused >= threshold
+                if ok {
                     self.lastVerifiedTime = now
-                    notifyEvent = (true, s)
                 } else {
                     self.state = .blockedOther
                     self.readyBurstChunks.removeAll(keepingCapacity: true)
                     self.trimSpeechWindow(maxSamples: 8000)
-                    notifyEvent = (false, s)
                 }
+                notifyLog = VoiceprintCheckLog(
+                    timestamp: Date(), source: reasonLabel, passed: ok,
+                    fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
+                    threshold: threshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+                )
 
             case .blockedSwitchCheck:
-                guard self.state == .blockedOther, let s = score else { break }
-                if s >= threshold {
+                guard self.state == .blockedOther, let d = detail else { break }
+                let ok = d.fused >= threshold
+                if ok {
                     self.lastVerifiedTime = now
                     self.state = .verifiedPass
                     self.trailingSilenceChunks = 0
                     self.chunksSinceLastVerify = 0
-                    notifyEvent = (true, s)
-                } else {
-                    notifyEvent = (false, s)
                 }
+                notifyLog = VoiceprintCheckLog(
+                    timestamp: Date(), source: reasonLabel, passed: ok,
+                    fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
+                    threshold: threshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+                )
             }
             self.stateLock.unlock()
 
             if shouldWakeup {
                 wakeupRef?()
             }
-            if let ev = notifyEvent {
-                self.onVerificationEvent?(ev.0, ev.1, metrics)
+            if let log = notifyLog {
+                self.onVerificationEvent?(log, metrics)
             }
         }
     }
@@ -1179,6 +1252,8 @@ final class SpeakerVerificationManager: ObservableObject {
     @Published private(set) var lastFilteredAt: Date? = nil
     /// 拦截瞬态提醒（3.5s 后自动收起，避免顶部栏长期挂着告警条）
     @Published private(set) var showTransientFilteredAlert: Bool = false
+    /// 最近 6 次实时/现场验证诊断日志（便于真机一眼看清质心/模板分与阈值）
+    @Published private(set) var recentCheckLogs: [VoiceprintCheckLog] = []
     private var filteredAlertClearTask: Task<Void, Never>?
 
     // 声纹注册 / 现场测试录音声态
@@ -1230,6 +1305,11 @@ final class SpeakerVerificationManager: ObservableObject {
     private var recordingTimer: Timer?
     private var recordingStartedAt: Date?
 
+    var isLegacyProfileVersion: Bool {
+        guard let p = profile, p.isValid else { return false }
+        return p.version < 2
+    }
+
     var isEnrolled: Bool {
         profile?.isValid == true
     }
@@ -1251,13 +1331,13 @@ final class SpeakerVerificationManager: ObservableObject {
 
         if let data = UserDefaults.standard.data(forKey: Self.configDefaultsKey),
            var decoded = try? JSONDecoder().decode(SpeakerVerificationConfig.self, from: data) {
-            // 自动迁移旧版默认阈值 0.60 -> 0.42（对齐 3D-Speaker CAM++ 短句实测分布，防止机主被误拦截）
+            // 自动迁移旧版配置（覆盖 0.60/0.52/0.45 等所有历史偏高阈值）至 CAM++ FP32 实测最优值 0.36
             var migrated = false
-            if (decoded.schemaVersion ?? 1) < 2 {
-                if decoded.threshold >= 0.54 {
-                    decoded.threshold = 0.42
+            if (decoded.schemaVersion ?? 1) < 3 {
+                if decoded.threshold > 0.38 {
+                    decoded.threshold = 0.36
                 }
-                decoded.schemaVersion = 2
+                decoded.schemaVersion = 3
                 migrated = true
             }
             self.config = decoded
@@ -1280,14 +1360,15 @@ final class SpeakerVerificationManager: ObservableObject {
             self.config.enabled = false
         }
 
-        self.realtimeGate.onVerificationEvent = { [weak self] passed, score, metrics in
+        self.realtimeGate.onVerificationEvent = { [weak self] log, metrics in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.lastRealtimeScore = score
-                self.lastRealtimePassed = passed
+                self.lastRealtimeScore = log.fusedScore
+                self.lastRealtimePassed = log.passed
                 self.inferenceMetrics = metrics
                 self.isModelReady = true
-                if !passed {
+                self.appendCheckLog(log)
+                if !log.passed {
                     self.filteredNonOwnerCount += 1
                     self.lastFilteredAt = Date()
                     self.showTransientFilteredAlert = true
@@ -1305,6 +1386,13 @@ final class SpeakerVerificationManager: ObservableObject {
         }
 
         syncGateConfiguration()
+    }
+
+    private func appendCheckLog(_ log: VoiceprintCheckLog) {
+        recentCheckLogs.insert(log, at: 0)
+        if recentCheckLogs.count > 6 {
+            recentCheckLogs.removeLast(recentCheckLogs.count - 6)
+        }
     }
 
     func preloadModelInBackground(priority: TaskPriority = .userInitiated) {
@@ -1356,7 +1444,7 @@ final class SpeakerVerificationManager: ObservableObject {
     }
 
     func setThreshold(_ value: Double) {
-        config.threshold = min(0.80, max(0.25, value))
+        config.threshold = min(0.75, max(0.20, value))
     }
 
     /// 进入注册向导时载入已有模板便于补充/重录
@@ -1571,17 +1659,27 @@ final class SpeakerVerificationManager: ObservableObject {
                 }
                 return
             }
-            let score = SpeakerCAMPPModel.scoreEmbedding(emb, against: prof)
+            let detail = SpeakerCAMPPModel.scoreEmbeddingDetail(emb, against: prof)
+            let score = detail.fused
             let passed = score >= thresh
-            let msg = passed
-                ? "验证通过（机主）· 相似度 \(String(format: "%.2f", score)) ≥ 阈值 \(String(format: "%.2f", thresh))"
-                : "已拦截（非机主）· 相似度 \(String(format: "%.2f", score)) < 阈值 \(String(format: "%.2f", thresh))"
+            let voicedSec = Double(targetSamples.count) / KaldiFbankExtractor.targetSampleRate
             let metrics = engine.latestMetrics
+            let msg = passed
+                ? String(format: "验证通过（机主）· 综合 %.2f ≥ %.2f（质心 %.2f / 模板 %.2f · %.1fs · %.0fms）",
+                         score, thresh, detail.centroid, detail.maxTemplate, voicedSec, metrics.lastInferenceMs)
+                : String(format: "已拦截（非机主）· 综合 %.2f < %.2f（质心 %.2f / 模板 %.2f · %.1fs · %.0fms）",
+                         score, thresh, detail.centroid, detail.maxTemplate, voicedSec, metrics.lastInferenceMs)
+            let checkLog = VoiceprintCheckLog(
+                timestamp: Date(), source: "现场测试", passed: passed,
+                fusedScore: detail.fused, centroidScore: detail.centroid, maxTemplateScore: detail.maxTemplate,
+                threshold: thresh, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+            )
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isProcessingEmbedding = false
                 self.inferenceMetrics = metrics
                 self.liveTestResult = (passed, score, msg)
+                self.appendCheckLog(checkLog)
                 UINotificationFeedbackGenerator().notificationOccurred(passed ? .success : .warning)
             }
         }
@@ -1652,7 +1750,7 @@ final class SpeakerVerificationManager: ObservableObject {
         }
     }
 
-    // MARK: - 底层注册采集引擎（与实时通话完全同源：.voiceChat + VPIO + AVAudioConverter 多相抗混叠降采样）
+    // MARK: - 底层注册采集引擎（.voiceChat + AVAudioConverter 多相抗混叠降采样，避免无输出节点 VPIO 异常）
 
     private func startCaptureEngine() {
         captureBuffer.reset()
@@ -1662,16 +1760,13 @@ final class SpeakerVerificationManager: ObservableObject {
 
         do {
             let session = AVAudioSession.sharedInstance()
-            // 与 RealtimeAudioPipeline 保持完全一致的 .voiceChat 声学通道，消除注册与实时通话的信道失配
+            // 使用 .voiceChat 模式对齐通话麦克风频响，同时不开启无输出节点的 VPIO 避免 iOS 18 静默丢帧
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
             try? session.setPreferredSampleRate(24000)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
             let engine = AVAudioEngine()
             let inputNode = engine.inputNode
-            // 开启与实时通话一致的 VPIO 语音处理链路（失败时自动回退）
-            try? inputNode.setVoiceProcessingEnabled(true)
-
             let hwFormat = inputNode.outputFormat(forBus: 0)
             guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
                 enrollmentStatusMessage = "麦克风输入暂不可用，请重试"
@@ -1700,6 +1795,11 @@ final class SpeakerVerificationManager: ObservableObject {
                     let src = int16Data[0]
                     let stride = (buffer.format.isInterleaved && chCount > 1) ? chCount : 1
                     for i in 0..<frames { mono[i] = Float(src[i * stride]) / 32768.0 }
+                } else if let int32Data = buffer.int32ChannelData {
+                    let src = int32Data[0]
+                    let stride = (buffer.format.isInterleaved && chCount > 1) ? chCount : 1
+                    let denom: Float = 2147483648.0
+                    for i in 0..<frames { mono[i] = Float(src[i * stride]) / denom }
                 } else {
                     return
                 }

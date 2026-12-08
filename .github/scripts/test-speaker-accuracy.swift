@@ -297,7 +297,7 @@ for (label, m) in [("cpuOnly", modelCPU), ("cpuAndGPU", modelGPU), ("all", model
     let eb_160 = try embedWith(m, wavs["b1"]!, maxFrames: 160)
     let parity = cosSim(e1, ea1)
     let hasNaN = e1.contains { !$0.isFinite } || e4_36.contains { !$0.isFinite }
-    print(String(format: "  %-10s | parity_vs_cpu=%.5f | hasNaN=%@ | SAME(160)=%.4f SAME(36)=%.4f | DIFF(160)=%.4f",
+    print(String(format: "  %@ | parity_vs_cpu=%.5f | hasNaN=%@ | SAME(160)=%.4f SAME(36)=%.4f | DIFF(160)=%.4f",
                  label, parity, hasNaN ? "YES" : "NO", cosSim(e1, e4_160), cosSim(e1, e4_36), cosSim(e1, eb_160)))
 }
 
