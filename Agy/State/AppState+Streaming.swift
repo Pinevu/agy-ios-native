@@ -496,15 +496,26 @@ extension AppState {
                     self?.cancelLiveVoiceHook(taskId: taskId)
                 }
             }
+        } catch is CancellationError {
+            items.removeAll { $0.id == bubbleId }
+            return ""
         } catch let apiErr as APIError {
             if case .unauthorized = apiErr {
                 api.setToken(nil)
                 isLoggedIn = false
                 return "Antigravity 登录已过期，请让用户重新登录后再试。"
             }
+            if Task.isCancelled {
+                items.removeAll { $0.id == bubbleId }
+                return ""
+            }
             items.append(ChatItem(kind: .error(text: apiErr.localizedDescription)))
             return "执行失败：\(apiErr.localizedDescription)"
         } catch {
+            if Task.isCancelled || (error as NSError).code == NSURLErrorCancelled {
+                items.removeAll { $0.id == bubbleId }
+                return ""
+            }
             items.append(ChatItem(kind: .error(text: error.localizedDescription)))
             return "执行失败：\(error.localizedDescription)"
         }
@@ -517,12 +528,19 @@ extension AppState {
 
     func resolveLiveVoiceHook(taskId: String, items buf: [ChatItem]) {
         guard let hook = liveVoiceHooks.removeValue(forKey: taskId) else { return }
+        // P0-8: 优先通过 taskId 定位本轮用户消息，其次查 userBubbleId，最后严格截断在最后一个 .user 之后，绝不误读上一轮历史回复
         let slice: ArraySlice<ChatItem>
-        if let idx = buf.firstIndex(where: { $0.id == hook.userBubbleId }) {
+        if let idx = buf.lastIndex(where: { $0.taskId == taskId && { if case .user = $0.kind { return true }; return false }() }) {
             let next = buf.index(after: idx)
             slice = next < buf.endIndex ? buf[next...] : []
+        } else if let idx = buf.firstIndex(where: { $0.id == hook.userBubbleId }) {
+            let next = buf.index(after: idx)
+            slice = next < buf.endIndex ? buf[next...] : []
+        } else if let lastUser = buf.lastIndex(where: { if case .user = $0.kind { return true }; return false }) {
+            let next = buf.index(after: lastUser)
+            slice = next < buf.endIndex ? buf[next...] : []
         } else {
-            slice = buf.suffix(8)
+            slice = []
         }
 
         var assistantParts: [String] = []
@@ -763,7 +781,10 @@ extension AppState {
 
         var buf = taskBuffers[taskId] ?? (activeSessionKey == sid ? items : [])
         finalizeRunningTools(in: &buf)
-        resolveLiveVoiceHook(taskId: taskId, items: buf)
+        let deferLiveHookToReconcile = needsImmediateReconcile && (liveVoiceHooks[taskId] != nil)
+        if !deferLiveHookToReconcile {
+            resolveLiveVoiceHook(taskId: taskId, items: buf)
+        }
         sessionItems[sid] = buf
         if let convId, !convId.isEmpty { sessionItems[convId] = buf }
         if activeSessionKey == sid {
@@ -793,7 +814,16 @@ extension AppState {
 
         let target = replayTargetId(forSessionKey: sid, taskId: taskId, conversationId: convId)
         let instEpoch = instanceEpoch
+        let fallbackBuf = buf
         Task { @MainActor [weak self] in
+            defer {
+                if deferLiveHookToReconcile, let self, self.liveVoiceHooks[taskId] != nil {
+                    let latest = self.sessionItems[sid]
+                        ?? (convId.flatMap { self.sessionItems[$0] })
+                        ?? (self.activeSessionKey == sid ? self.items : fallbackBuf)
+                    self.resolveLiveVoiceHook(taskId: taskId, items: latest)
+                }
+            }
             if !needsImmediateReconcile {
                 try? await Task.sleep(nanoseconds: 350_000_000)
             }
@@ -806,6 +836,13 @@ extension AppState {
                 )
             }
             guard self.instanceEpoch == instEpoch else { return }
+            if deferLiveHookToReconcile && self.liveVoiceHooks[taskId] != nil {
+                let authoritative = (self.matchesActiveSession(target ?? sid, localKey: sid) ? self.items : nil)
+                    ?? (convId.flatMap { self.sessionItems[$0] })
+                    ?? self.sessionItems[sid]
+                    ?? fallbackBuf
+                self.resolveLiveVoiceHook(taskId: taskId, items: authoritative)
+            }
             await self.refreshSessions()
             guard self.instanceEpoch == instEpoch else { return }
             self.bindDraftSessionIfAvailable(conversationId: convId)
@@ -866,6 +903,21 @@ extension AppState {
         UserDefaults.standard.set(matched.id, forKey: "agy_last_session")
         sessionItems[matched.id] = items
         sessionItems.removeValue(forKey: oldDraftKey)
+        // P0-8: 同步迁移仍在运行的草稿期任务与排队提示词，杜绝新会话第 2 轮脱绑丢流
+        for (tid, rt) in running where rt.sessionId == oldDraftKey {
+            running[tid]?.sessionId = matched.id
+            if let mc = matched.conversationId, (rt.conversationId == nil || rt.conversationId?.isEmpty == true) {
+                running[tid]?.conversationId = mc
+            }
+        }
+        if let pending = pendingPrompts.removeValue(forKey: oldDraftKey), !pending.isEmpty {
+            let existing = pendingPrompts[matched.id] ?? ""
+            pendingPrompts[matched.id] = existing.isEmpty ? pending : existing + "\n" + pending
+        }
+        if let draftText = sessionDrafts.removeValue(forKey: oldDraftKey), !draftText.isEmpty,
+           (sessionDrafts[matched.id] ?? "").isEmpty {
+            sessionDrafts[matched.id] = draftText
+        }
     }
 
     func reconcileWithRetry(

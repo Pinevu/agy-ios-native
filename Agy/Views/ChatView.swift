@@ -177,6 +177,18 @@ private func sameChatKind(_ a: ChatItemKind, _ b: ChatItemKind) -> Bool {
     }
 }
 
+private enum ChatFullScreenCover: Identifiable, Equatable {
+    case camera
+    case liveVoice
+
+    var id: String {
+        switch self {
+        case .camera: return "camera"
+        case .liveVoice: return "liveVoice"
+        }
+    }
+}
+
 private enum ChatToolSheet: Identifiable {
     case fileBrowser
     case terminal
@@ -293,9 +305,9 @@ struct ChatView: View {
     @State private var showResumeModelPicker = false
     @State private var showResumeAccountPicker = false
     @State private var showAccountsManager = false
-    @State private var showLiveVoice = false
+    @State private var activeCover: ChatFullScreenCover? = nil
     @State private var showPhotoPicker = false
-    @State private var showCamera = false
+    @State private var lastObservedSessionId: String? = nil
     @State private var isImportingFiles = false
     @State private var showTransferSheet = false
     @State private var exportFileURL: URL?
@@ -461,10 +473,13 @@ struct ChatView: View {
         }
         .animation(.easeOut(duration: 0.24), value: showDrawer)
         .onAppear {
+            lastObservedSessionId = state.currentSession?.id
             input = state.savedDraft(for: state.currentSession?.id)
             consumePendingDeepLink()
         }
         .onChange(of: state.currentSession?.id) { newSid in
+            let prevSid = lastObservedSessionId
+            lastObservedSessionId = newSid
             editingItem = nil
             showChatSearch = false
             chatSearchQuery = ""
@@ -472,7 +487,13 @@ struct ChatView: View {
             mentionHits = []
             isSearchingMentions = false
             activeMentionQuery = nil
-            input = state.savedDraft(for: newSid)
+            // P1-8: 新草稿页升格为正式会话（nil -> id）时保留用户尚未发送的草稿，避免静默清空
+            let saved = state.savedDraft(for: newSid)
+            if prevSid == nil && newSid != nil && saved.isEmpty && !input.isEmpty {
+                state.saveDraft(input, for: newSid)
+            } else {
+                input = saved
+            }
         }
         .onChange(of: input) { newVal in
             scheduleMentionSearch(for: newVal)
@@ -572,13 +593,15 @@ struct ChatView: View {
                     .presentationDragIndicator(.visible)
             }
         }
-        .fullScreenCover(isPresented: $showCamera) {
-            CameraPicker(image: $capturedImage)
-                .ignoresSafeArea()
-        }
-        .fullScreenCover(isPresented: $showLiveVoice) {
-            LiveVoiceOverlayView()
-                .environmentObject(state)
+        .fullScreenCover(item: $activeCover) { cover in
+            switch cover {
+            case .camera:
+                CameraPicker(image: $capturedImage)
+                    .ignoresSafeArea()
+            case .liveVoice:
+                LiveVoiceOverlayView()
+                    .environmentObject(state)
+            }
         }
         .onChange(of: capturedImage) { img in
             guard let img else { return }
@@ -698,6 +721,10 @@ struct ChatView: View {
 
     private func consumePendingDeepLink() {
         guard state.isLoggedIn, let route = router.consume() else { return }
+        if activeCover == .liveVoice {
+            RealtimeVoiceManager.shared.stopSession()
+            activeCover = nil
+        }
         showDrawer = false
         switch route {
         case .open:
@@ -898,7 +925,7 @@ struct ChatView: View {
                     Button {
                         dismissKeyboard()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                            showLiveVoice = true
+                            activeCover = .liveVoice
                         }
                     } label: {
                         Label("实时语音对话 (Live)", systemImage: "waveform.and.mic")
@@ -1631,7 +1658,7 @@ struct ChatView: View {
                 input = ""
                 dismissKeyboard()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                    showLiveVoice = true
+                    activeCover = .liveVoice
                 }
             },
             SlashMenuItem(
@@ -1772,10 +1799,10 @@ struct ChatView: View {
             SlashMenuItem(
                 id: "cmd-voice",
                 trigger: "/voice",
-                title: "语音服务设置 (TTS / STT)",
-                subtitle: "配置自定义朗读模型与语音转录 API",
+                title: "语音服务设置 (Live / TTS / STT)",
+                subtitle: "配置实时语音网关、自定义朗读模型与语音转录 API",
                 icon: "waveform",
-                tag: speech.activeVoiceSummaryBadge ?? "系统",
+                tag: liveVoice.isConfigured ? "Live" : (speech.activeVoiceSummaryBadge ?? "系统"),
                 tagColor: .pink
             ) {
                 input = ""
@@ -2245,7 +2272,7 @@ struct ChatView: View {
                     Button {
                         dismissKeyboard()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                            showCamera = true
+                            activeCover = .camera
                         }
                     } label: {
                         Label("拍照", systemImage: "camera")
@@ -2341,9 +2368,10 @@ struct ChatView: View {
                     let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
                     let empty = trimmed.isEmpty && state.attachments.isEmpty
                     if empty && !state.isCurrentTaskRunning {
+                        if speech.isTranscribing { return }
                         dismissKeyboard()
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        showLiveVoice = true
+                        activeCover = .liveVoice
                         return
                     }
                     inputFocused = false
@@ -2376,7 +2404,7 @@ struct ChatView: View {
                         } else if isIdleEmptyComposer {
                             Image(systemName: "waveform")
                                 .font(.system(size: 15.5, weight: .bold))
-                                .foregroundStyle(appearance.onAccent)
+                                .foregroundStyle(liveVoice.isConfigured ? appearance.onAccent : appearance.accent)
                         } else {
                             Image(systemName: isQueueMode ? "arrow.up.to.line" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
                                 .font(.system(size: 15, weight: .bold))
@@ -2386,6 +2414,11 @@ struct ChatView: View {
                     .frame(width: 34, height: 34)
                     .background(buttonColor)
                     .clipShape(Circle())
+                    .overlay {
+                        if isIdleEmptyComposer && !liveVoice.isConfigured {
+                            Circle().stroke(appearance.accent.opacity(0.45), lineWidth: 1.2)
+                        }
+                    }
                 }
                 .disabled(state.isUploadingAttachments)
                 .buttonStyle(PressableButtonStyle())
@@ -2489,6 +2522,8 @@ struct ChatView: View {
     private var isIdleEmptyComposer: Bool {
         !state.isCurrentTaskRunning &&
         !state.isUploadingAttachments &&
+        !speech.isRecording &&
+        !speech.isTranscribing &&
         input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         state.attachments.isEmpty
     }
@@ -2502,6 +2537,9 @@ struct ChatView: View {
         if state.isUploadingAttachments { return appearance.accent.opacity(0.78) }
         if isQueueMode { return appearance.accent }
         if state.isCurrentTaskRunning { return .red }
+        if isIdleEmptyComposer && !liveVoice.isConfigured {
+            return appearance.accent.opacity(0.13)
+        }
         return appearance.accent
     }
 

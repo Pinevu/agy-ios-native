@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Gemini Live 风格沉浸式全双工实时语音界面（中间语音层 + Antigravity 实时工具桥接）
+/// Gemini Live 风格沉浸式全双工实时语音界面（响应式布局 + 中间语音层 + Antigravity 实时工具桥接）
 struct LiveVoiceOverlayView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject private var live = RealtimeVoiceManager.shared
@@ -10,49 +10,66 @@ struct LiveVoiceOverlayView: View {
     @State private var showSettings = false
     @State private var showQuickModelSheet = false
     @State private var didAutoStart = false
-    @State private var configSnapshotBeforeSettings: RealtimeVoiceConfig? = nil
+    @State private var resumeAfterSettings = false
 
     var body: some View {
-        ZStack {
-            ambientBackdrop
-                .ignoresSafeArea()
+        GeometryReader { geo in
+            let availH = geo.size.height
+            let hasCaptions = live.showCaptions && !live.captions.isEmpty
+            let hasError: Bool = {
+                if case .error = live.phase { return true }
+                return false
+            }()
+            let hasAgentPill = (live.activeAgentStep != nil)
+            // P1-6: 按屏幕可用高度与当前展开组件动态缩放语音球与字幕高度，确保 iPhone SE / mini 永不裁切挂断键
+            let compact = availH < 700 || (hasCaptions && (hasError || hasAgentPill))
+            let orbDiameter: CGFloat = compact ? min(184, max(142, availH * 0.24)) : min(232, max(172, availH * 0.29))
+            let captionsMaxH: CGFloat = compact ? min(116, max(72, availH * 0.16)) : min(156, max(92, availH * 0.21))
 
-            VStack(spacing: 0) {
-                topBar
-                    .padding(.horizontal, 18)
-                    .padding(.top, 10)
+            ZStack {
+                ambientBackdrop
+                    .ignoresSafeArea()
 
-                if !live.isConfigured {
-                    unconfiguredView
-                } else {
-                    Spacer(minLength: 16)
+                VStack(spacing: 0) {
+                    topBar
+                        .padding(.horizontal, 18)
+                        .padding(.top, 8)
+                        .layoutPriority(2)
 
-                    liveOrbSection
+                    if !live.isConfigured {
+                        unconfiguredView
+                    } else {
+                        Spacer(minLength: 8)
 
-                    if let step = live.activeAgentStep {
-                        agentActivityPill(step: step)
-                            .padding(.top, 18)
-                            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                        liveOrbSection(containerSize: orbDiameter)
+
+                        if let step = live.activeAgentStep {
+                            agentActivityPill(step: step)
+                                .padding(.top, compact ? 10 : 14)
+                                .padding(.horizontal, 20)
+                                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                        }
+
+                        if case .error(let msg) = live.phase {
+                            errorBanner(msg)
+                                .padding(.top, compact ? 10 : 14)
+                                .padding(.horizontal, 20)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if hasCaptions {
+                            captionsPanel(maxHeight: captionsMaxH)
+                                .padding(.horizontal, 16)
+                                .padding(.bottom, 12)
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        }
+
+                        bottomControlDock
+                            .padding(.horizontal, 18)
+                            .padding(.bottom, 16)
+                            .layoutPriority(2)
                     }
-
-                    if case .error(let msg) = live.phase {
-                        errorBanner(msg)
-                            .padding(.top, 18)
-                            .padding(.horizontal, 24)
-                    }
-
-                    Spacer(minLength: 14)
-
-                    if live.showCaptions && !live.captions.isEmpty {
-                        captionsPanel
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 14)
-                            .transition(.opacity.combined(with: .move(edge: .bottom)))
-                    }
-
-                    bottomControlDock
-                        .padding(.horizontal, 22)
-                        .padding(.bottom, 22)
                 }
             }
         }
@@ -67,18 +84,21 @@ struct LiveVoiceOverlayView: View {
         .onDisappear {
             live.stopSession()
         }
-        .sheet(isPresented: $showSettings, onDismiss: {
-            if let prev = configSnapshotBeforeSettings {
-                configSnapshotBeforeSettings = nil
-                let changed = (prev.baseURL != live.config.baseURL
-                               || prev.model != live.config.model
-                               || prev.voice != live.config.voice
-                               || prev.sampleRate != live.config.sampleRate
-                               || prev.routingMode != live.config.routingMode)
-                if live.isConfigured && (changed || !live.phase.isActiveSession) {
-                    Task { await live.startSession(appState: state) }
+        .onChange(of: live.phase) { newPhase in
+            if UIAccessibility.isVoiceOverRunning {
+                switch newPhase {
+                case .listening, .runningAgent, .error:
+                    UIAccessibility.post(notification: .announcement, argument: newPhase.title)
+                default:
+                    break
                 }
-            } else if live.isConfigured && !live.phase.isActiveSession {
+            }
+        }
+        .sheet(isPresented: $showSettings, onDismiss: {
+            // P1-5: 退出设置后若已配置则重新建立音频与 WebSocket 连接（完整生效 API Key / VAD / 音色等全部变更）
+            let shouldResume = resumeAfterSettings
+            resumeAfterSettings = false
+            if live.isConfigured && (shouldResume || !live.phase.isActiveSession) {
                 Task { await live.startSession(appState: state) }
             }
         }) {
@@ -93,9 +113,8 @@ struct LiveVoiceOverlayView: View {
                 }
             }, onOpenFullSettings: {
                 showQuickModelSheet = false
-                configSnapshotBeforeSettings = live.config
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                    showSettings = true
+                    openLiveSettingsSafely()
                 }
             })
             .presentationDetents([.medium, .large])
@@ -103,11 +122,20 @@ struct LiveVoiceOverlayView: View {
         }
     }
 
+    /// P1-5: 进入语音设置页前主动停止当前 Live 音频引擎，避免在设置页测试 TTS/STT 时与 Live 互相抢占 AVAudioSession
+    private func openLiveSettingsSafely() {
+        resumeAfterSettings = live.isConfigured
+        if live.phase.isActiveSession {
+            live.stopSession()
+        }
+        showSettings = true
+    }
+
     // MARK: - 动态氛围背景
 
     private var phaseColors: [Color] {
         switch live.phase {
-        case .idle, .connecting:
+        case .idle, .connecting, .reconnecting:
             return [Color(red: 0.15, green: 0.25, blue: 0.55), Color(red: 0.08, green: 0.14, blue: 0.30)]
         case .listening:
             return [Color(red: 0.12, green: 0.48, blue: 0.92), Color(red: 0.10, green: 0.72, blue: 0.85)]
@@ -183,6 +211,7 @@ struct LiveVoiceOverlayView: View {
                 .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 0.6))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("切换实时语音模型，当前 \(live.config.shortModelLabel)")
 
             Spacer(minLength: 8)
 
@@ -198,11 +227,10 @@ struct LiveVoiceOverlayView: View {
                     .background(.white.opacity(live.showCaptions ? 0.16 : 0.08), in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("切换实时字幕")
+            .accessibilityLabel(live.showCaptions ? "隐藏实时字幕" : "显示实时字幕")
 
             Button {
-                configSnapshotBeforeSettings = live.config
-                showSettings = true
+                openLiveSettingsSafely()
             } label: {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 16, weight: .medium))
@@ -211,7 +239,7 @@ struct LiveVoiceOverlayView: View {
                     .background(.white.opacity(0.10), in: Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("实时语音设置")
+            .accessibilityLabel("打开实时语音设置")
         }
     }
 
@@ -219,7 +247,7 @@ struct LiveVoiceOverlayView: View {
         switch live.phase {
         case .listening, .speaking: return .green
         case .userSpeaking: return .cyan
-        case .thinking, .connecting: return .indigo
+        case .thinking, .connecting, .reconnecting: return .indigo
         case .runningAgent: return .orange
         case .error: return .red
         case .idle: return .gray
@@ -263,8 +291,7 @@ struct LiveVoiceOverlayView: View {
             }
 
             Button {
-                configSnapshotBeforeSettings = live.config
-                showSettings = true
+                openLiveSettingsSafely()
             } label: {
                 Label("配置实时语音 API 与模型", systemImage: "slider.horizontal.3")
                     .font(.system(size: 15.5, weight: .semibold))
@@ -294,19 +321,23 @@ struct LiveVoiceOverlayView: View {
         }
     }
 
-    // MARK: - 核心流光语音球
+    // MARK: - 核心自适应流光语音球
 
-    private var liveOrbSection: some View {
-        VStack(spacing: 22) {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+    private func liveOrbSection(containerSize: CGFloat) -> some View {
+        let coreSize = containerSize * 0.62
+        let haloSize = containerSize * 0.80
+        let ringBase = containerSize * 0.85
+        let isPaused = !live.phase.isActiveSession || showSettings || showQuickModelSheet
+
+        return VStack(spacing: containerSize < 190 ? 12 : 18) {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { timeline in
                 let t = timeline.date.timeIntervalSinceReferenceDate
                 let energy = Double(min(1.0, max(0.0, live.audioLevel)))
-                let breathe = sin(t * 2.2) * 0.045 + energy * 0.24
+                let breathe = sin(t * 2.2) * 0.045 + energy * 0.22
                 let rotA = Angle.degrees(t * 28)
                 let rotB = Angle.degrees(-t * 21)
 
                 ZStack {
-                    // 外层扩散光晕环
                     Circle()
                         .stroke(
                             AngularGradient(
@@ -315,17 +346,16 @@ struct LiveVoiceOverlayView: View {
                             ),
                             lineWidth: 2
                         )
-                        .frame(width: 210 + CGFloat(energy * 36), height: 210 + CGFloat(energy * 36))
+                        .frame(width: ringBase + CGFloat(energy * 28), height: ringBase + CGFloat(energy * 28))
                         .rotationEffect(rotA)
                         .opacity(live.phase.isActiveSession ? 0.8 : 0.25)
 
                     Circle()
                         .fill(phaseColors[0].opacity(0.28 + energy * 0.22))
-                        .frame(width: 196, height: 196)
-                        .blur(radius: 34)
+                        .frame(width: haloSize, height: haloSize)
+                        .blur(radius: 30)
                         .scaleEffect(1.0 + breathe)
 
-                    // 双流光变形球体
                     ZStack {
                         Circle()
                             .fill(
@@ -335,7 +365,7 @@ struct LiveVoiceOverlayView: View {
                                     endPoint: .bottomTrailing
                                 )
                             )
-                            .frame(width: 152, height: 152)
+                            .frame(width: coreSize, height: coreSize)
                             .scaleEffect(x: 1.0 + CGFloat(sin(t * 3.1) * 0.04 + energy * 0.14),
                                          y: 1.0 + CGFloat(cos(t * 2.7) * 0.04 + energy * 0.14))
                             .rotationEffect(rotA)
@@ -346,10 +376,10 @@ struct LiveVoiceOverlayView: View {
                                     colors: [.white.opacity(0.65), phaseColors[1].opacity(0.45), .clear],
                                     center: UnitPoint(x: 0.35, y: 0.30),
                                     startRadius: 6,
-                                    endRadius: 82
+                                    endRadius: coreSize * 0.54
                                 )
                             )
-                            .frame(width: 146, height: 146)
+                            .frame(width: coreSize * 0.96, height: coreSize * 0.96)
                             .rotationEffect(rotB)
                             .blendMode(.screen)
                     }
@@ -357,33 +387,36 @@ struct LiveVoiceOverlayView: View {
                     .overlay(
                         Circle()
                             .stroke(.white.opacity(0.28), lineWidth: 1)
-                            .frame(width: 152, height: 152)
+                            .frame(width: coreSize, height: coreSize)
                     )
-                    .shadow(color: phaseColors[0].opacity(0.55), radius: 28, y: 6)
+                    .shadow(color: phaseColors[0].opacity(0.55), radius: 24, y: 5)
 
-                    // 中心状态图标
                     Group {
                         if live.isMuted {
                             Image(systemName: "mic.slash.fill")
-                                .font(.system(size: 32, weight: .semibold))
+                                .font(.system(size: coreSize * 0.22, weight: .semibold))
                         } else if case .connecting = live.phase {
                             ProgressView()
                                 .tint(.white)
-                                .scaleEffect(1.3)
+                                .scaleEffect(1.25)
+                        } else if case .reconnecting = live.phase {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(1.25)
                         } else if case .runningAgent = live.phase {
                             Image(systemName: "sparkles")
-                                .font(.system(size: 34, weight: .semibold))
+                                .font(.system(size: coreSize * 0.23, weight: .semibold))
                         } else if case .speaking = live.phase {
                             Image(systemName: "waveform")
-                                .font(.system(size: 34, weight: .semibold))
+                                .font(.system(size: coreSize * 0.23, weight: .semibold))
                         } else {
                             Image(systemName: "waveform.and.mic")
-                                .font(.system(size: 32, weight: .medium))
+                                .font(.system(size: coreSize * 0.22, weight: .medium))
                         }
                     }
                     .foregroundStyle(.white)
                 }
-                .frame(width: 248, height: 248)
+                .frame(width: containerSize, height: containerSize)
                 .contentShape(Circle())
                 .onTapGesture {
                     if case .speaking = live.phase {
@@ -391,11 +424,15 @@ struct LiveVoiceOverlayView: View {
                         live.interruptNow()
                     }
                 }
+                .accessibilityElement()
+                .accessibilityAddTraits(live.phase == .speaking ? .isButton : [])
+                .accessibilityLabel(live.isMuted ? "麦克风已静音" : live.phase.title)
+                .accessibilityHint(live.phase == .speaking ? "轻点立即打断当前播报" : "")
             }
 
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
                 Text(live.isMuted ? "麦克风已静音" : live.phase.title)
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
 
@@ -410,6 +447,7 @@ struct LiveVoiceOverlayView: View {
                         Text("· 轻点语音球或直接开口即可打断")
                             .font(.system(size: 12))
                             .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
                     } else if case .listening = live.phase {
                         Text("· 免按直接说话")
                             .font(.system(size: 12))
@@ -426,14 +464,14 @@ struct LiveVoiceOverlayView: View {
         HStack(spacing: 8) {
             ProgressView()
                 .tint(.orange)
-                .scaleEffect(0.78)
+                .scaleEffect(0.76)
             Text(step)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white)
                 .lineLimit(1)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.vertical, 7)
         .background(Color.orange.opacity(0.22), in: Capsule())
         .overlay(Capsule().stroke(Color.orange.opacity(0.52), lineWidth: 0.8))
     }
@@ -441,7 +479,7 @@ struct LiveVoiceOverlayView: View {
     // MARK: - 错误提示与快速重试
 
     private func errorBanner(_ message: String) -> some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
@@ -449,6 +487,7 @@ struct LiveVoiceOverlayView: View {
                     .font(.system(size: 13))
                     .foregroundStyle(.white.opacity(0.92))
                     .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(4)
             }
             HStack(spacing: 10) {
                 Button {
@@ -458,26 +497,25 @@ struct LiveVoiceOverlayView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.black)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 7)
                         .background(.white, in: Capsule())
                 }
                 .buttonStyle(.plain)
 
                 Button {
-                    configSnapshotBeforeSettings = live.config
-                    showSettings = true
+                    openLiveSettingsSafely()
                 } label: {
                     Text("检查接口配置")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 7)
                         .background(.white.opacity(0.14), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(14)
+        .padding(12)
         .frame(maxWidth: .infinity)
         .background(Color.red.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
@@ -488,8 +526,9 @@ struct LiveVoiceOverlayView: View {
 
     // MARK: - 实时字幕面板
 
-    private var captionsPanel: some View {
-        ScrollViewReader { proxy in
+    private func captionsPanel(maxHeight: CGFloat) -> some View {
+        let scrollKey = "\(live.captions.last?.id.uuidString ?? "")-\(live.captions.last?.text.count ?? 0)"
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(live.captions) { item in
@@ -512,13 +551,13 @@ struct LiveVoiceOverlayView: View {
                 }
                 .padding(12)
             }
-            .frame(maxHeight: 164)
+            .frame(maxHeight: maxHeight)
             .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .stroke(.white.opacity(0.12), lineWidth: 0.6)
             )
-            .onChange(of: live.captions.last?.text) { _ in
+            .onChange(of: scrollKey) { _ in
                 if let lastId = live.captions.last?.id {
                     withAnimation(.easeOut(duration: 0.16)) {
                         proxy.scrollTo(lastId, anchor: .bottom)
@@ -548,17 +587,36 @@ struct LiveVoiceOverlayView: View {
 
     // MARK: - 底部控制栏
 
+    private var audioOutputLabel: String {
+        if let ext = live.externalAudioRouteName {
+            return String(ext.prefix(6))
+        }
+        return live.preferSpeaker ? "扬声器" : "听筒"
+    }
+
+    private var audioOutputIcon: String {
+        if live.externalAudioRouteName != nil {
+            return "airpodspro"
+        }
+        return live.preferSpeaker ? "speaker.wave.2.fill" : "iphone.gen3"
+    }
+
     private var bottomControlDock: some View {
-        HStack(spacing: 18) {
-            // 扬声器 / 听筒
+        HStack(spacing: 16) {
+            // 扬声器 / 听筒 / 外接耳机显示（P2-4）
             dockButton(
-                icon: live.preferSpeaker ? "speaker.wave.2.fill" : "iphone.gen3",
-                label: live.preferSpeaker ? "扬声器" : "听筒",
-                active: live.preferSpeaker,
-                activeBg: .white.opacity(0.18),
+                icon: audioOutputIcon,
+                label: audioOutputLabel,
+                active: live.externalAudioRouteName != nil || live.preferSpeaker,
+                activeBg: live.externalAudioRouteName != nil ? Color.cyan.opacity(0.32) : .white.opacity(0.18),
                 fg: .white
             ) {
-                live.toggleSpeaker()
+                if let ext = live.externalAudioRouteName {
+                    state.showToast("当前音频由「\(ext)」接管")
+                } else {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    live.toggleSpeaker()
+                }
             }
 
             // 静音麦克风
@@ -573,8 +631,19 @@ struct LiveVoiceOverlayView: View {
                 live.toggleMute()
             }
 
-            // 播报中：打断按钮；平时：路由模式热切换菜单
-            if case .speaking = live.phase {
+            // P1-9: 按当前状态动态切换第 3 按钮：执行中 -> 停止任务；播报中 -> 打断；平时 -> 路由切换菜单
+            if case .runningAgent = live.phase {
+                dockButton(
+                    icon: "stop.fill",
+                    label: "停止任务",
+                    active: true,
+                    activeBg: Color.orange.opacity(0.90),
+                    fg: .white
+                ) {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    live.stopRunningAgentTask()
+                }
+            } else if case .speaking = live.phase {
                 dockButton(
                     icon: "hand.raised.fill",
                     label: "打断",
@@ -601,9 +670,9 @@ struct LiveVoiceOverlayView: View {
                 } label: {
                     VStack(spacing: 6) {
                         Image(systemName: "sparkles")
-                            .font(.system(size: 21, weight: .semibold))
+                            .font(.system(size: 20, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 56, height: 56)
+                            .frame(width: 54, height: 54)
                             .background(.white.opacity(0.13), in: Circle())
                             .overlay(Circle().stroke(.white.opacity(0.14), lineWidth: 0.6))
                         Text(live.config.routingMode.shortLabel)
@@ -612,6 +681,7 @@ struct LiveVoiceOverlayView: View {
                             .lineLimit(1)
                     }
                 }
+                .accessibilityLabel("切换 Antigravity 桥接模式，当前 \(live.config.routingMode.label)")
             }
 
             // 挂断退出
@@ -640,9 +710,9 @@ struct LiveVoiceOverlayView: View {
         Button(action: action) {
             VStack(spacing: 6) {
                 Image(systemName: icon)
-                    .font(.system(size: 21, weight: .semibold))
+                    .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(fg)
-                    .frame(width: 56, height: 56)
+                    .frame(width: 54, height: 54)
                     .background(active ? activeBg : .white.opacity(0.12), in: Circle())
                     .overlay(Circle().stroke(.white.opacity(active ? 0.24 : 0.12), lineWidth: 0.6))
                 Text(label)
@@ -652,10 +722,11 @@ struct LiveVoiceOverlayView: View {
             }
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 }
 
-// MARK: - 通话中快捷切换模型与音色弹窗
+// MARK: - 通话中快捷切换模型与音色弹窗（P1-7: 全量检索不截断）
 
 private struct QuickLiveModelSheet: View {
     @ObservedObject private var live = RealtimeVoiceManager.shared
@@ -667,17 +738,24 @@ private struct QuickLiveModelSheet: View {
 
     @State private var selectedModel: String = ""
     @State private var selectedVoice: String = ""
+    @State private var searchQuery: String = ""
     @State private var isLoadingModels = false
     @State private var fetchError: String? = nil
 
     private static let quickVoices = ["Ara", "Rex", "Sal", "Eve", "Leo", "Una", "alloy", "coral", "verse", "shimmer"]
+
+    private var filteredModels: [String] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return live.config.cachedModels }
+        return live.config.cachedModels.filter { $0.lowercased().contains(q) }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     HStack {
-                        TextField("输入或选择实时语音模型", text: $selectedModel)
+                        TextField("输入或选择实时语音模型 ID", text: $selectedModel)
                             .font(.system(size: 14, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -692,6 +770,7 @@ private struct QuickLiveModelSheet: View {
                         }
                         .buttonStyle(.borderless)
                         .disabled(isLoadingModels)
+                        .accessibilityLabel("刷新模型列表")
                     }
 
                     if let err = fetchError {
@@ -700,29 +779,49 @@ private struct QuickLiveModelSheet: View {
                             .foregroundStyle(.red)
                     }
 
-                    if !live.config.cachedModels.isEmpty {
-                        ForEach(live.config.cachedModels.prefix(15), id: \.self) { m in
-                            Button {
-                                selectedModel = m
-                            } label: {
-                                HStack {
-                                    Text(m)
-                                        .font(.system(size: 13.5, design: .monospaced))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if selectedModel == m {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 13, weight: .bold))
-                                            .foregroundStyle(appearance.accent)
-                                    }
+                    if live.config.cachedModels.count > 6 {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                            TextField("筛选全部 \(live.config.cachedModels.count) 个模型…", text: $searchQuery)
+                                .font(.system(size: 13.5))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            if !searchQuery.isEmpty {
+                                Button {
+                                    searchQuery = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.secondary)
                                 }
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
+
+                    ForEach(filteredModels, id: \.self) { m in
+                        Button {
+                            selectedModel = m
+                        } label: {
+                            HStack {
+                                Text(m)
+                                    .font(.system(size: 13.5, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if selectedModel == m {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(appearance.accent)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
                 } header: {
-                    Text("实时语音模型（点右上角刷新从网关动态拉取）")
+                    Text("实时语音模型（动态拉取，全量可选）")
                 }
 
                 Section("音色") {
@@ -762,6 +861,7 @@ private struct QuickLiveModelSheet: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("切换语音模型")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

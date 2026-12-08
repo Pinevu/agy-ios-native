@@ -680,7 +680,9 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 if self.ttsEpoch == myEpoch {
                     self.loadingTTSItemId = nil
                     self.speakingItemId = nil
-                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    if !RealtimeVoiceManager.shared.phase.isActiveSession {
+                        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    }
                 }
             } catch {
                 guard !Task.isCancelled, self.ttsEpoch == myEpoch else { return }
@@ -814,7 +816,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
         loadingTTSItemId = nil
         speakingItemId = nil
-        if !isRecording {
+        if !isRecording && !RealtimeVoiceManager.shared.phase.isActiveSession {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
@@ -844,7 +846,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
             self.speakingItemId = nil
-            if !self.isRecording {
+            if !self.isRecording && !RealtimeVoiceManager.shared.phase.isActiveSession {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
@@ -853,7 +855,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in
             self.speakingItemId = nil
-            if !self.isRecording {
+            if !self.isRecording && !RealtimeVoiceManager.shared.phase.isActiveSession {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
         }

@@ -538,7 +538,14 @@ struct SettingsSheet: View {
             }
             .sheet(isPresented: Binding(
                 get: { backupExportURL != nil },
-                set: { if !$0 { backupExportURL = nil } }
+                set: {
+                    if !$0 {
+                        if let tmp = backupExportURL {
+                            try? FileManager.default.removeItem(at: tmp)
+                        }
+                        backupExportURL = nil
+                    }
+                }
             )) {
                 if let url = backupExportURL {
                     ActivityShareSheet(items: [url])
@@ -560,6 +567,8 @@ struct SettingsSheet: View {
 
     private func exportConfigBackup() {
         let rt = RealtimeVoiceManager.shared.config
+        let tts = speech.ttsConfig
+        let stt = speech.sttConfig
         let payload: [String: Any] = [
             "exported_at": ISO8601DateFormatter().string(from: Date()),
             "app_version": appVersionText,
@@ -570,6 +579,24 @@ struct SettingsSheet: View {
             "live_activity_privacy": state.liveActivityPrivacyMode,
             "current_instance_id": state.currentInstanceId,
             "instances": state.instances.map { ["id": $0.id, "name": $0.name, "url": $0.url] },
+            "speech_locale": speech.localeId,
+            "custom_tts": [
+                "mode": tts.mode.rawValue,
+                "base_url": tts.baseURL,
+                "model": tts.model,
+                "voice": tts.voice,
+                "speed": tts.speed,
+                "response_format": tts.responseFormat,
+                "instructions": tts.instructions,
+                "fallback_to_system": tts.fallbackToSystem
+            ],
+            "custom_stt": [
+                "mode": stt.mode.rawValue,
+                "base_url": stt.baseURL,
+                "model": stt.model,
+                "language": stt.language,
+                "prompt": stt.prompt
+            ],
             "realtime_voice": [
                 "base_url": rt.baseURL,
                 "model": rt.model,
@@ -644,10 +671,50 @@ struct SettingsSheet: View {
                     state.liveActivityPrivacyMode = lp
                     restoredSettings += 1
                 }
+                if let loc = obj["speech_locale"] as? String, (loc == "zh-CN" || loc == "en-US") {
+                    speech.localeId = loc
+                    restoredSettings += 1
+                }
+                if let ttsObj = obj["custom_tts"] as? [String: Any] {
+                    var cfg = speech.ttsConfig
+                    var changed = false
+                    if let m = ttsObj["mode"] as? String, let mode = VoiceProviderMode(rawValue: m) { cfg.mode = mode; changed = true }
+                    if let u = ttsObj["base_url"] as? String { cfg.baseURL = u; changed = true }
+                    if let m = ttsObj["model"] as? String { cfg.model = m; changed = true }
+                    if let v = ttsObj["voice"] as? String { cfg.voice = v; changed = true }
+                    if let sp = ttsObj["speed"] as? Double, sp >= 0.5 && sp <= 2.0 { cfg.speed = sp; changed = true }
+                    if let fmt = ttsObj["response_format"] as? String, !fmt.isEmpty { cfg.responseFormat = fmt; changed = true }
+                    if let ins = ttsObj["instructions"] as? String { cfg.instructions = ins; changed = true }
+                    if let fb = ttsObj["fallback_to_system"] as? Bool { cfg.fallbackToSystem = fb; changed = true }
+                    if changed {
+                        speech.ttsConfig = cfg
+                        restoredSettings += 1
+                    }
+                }
+                if let sttObj = obj["custom_stt"] as? [String: Any] {
+                    var cfg = speech.sttConfig
+                    var changed = false
+                    if let m = sttObj["mode"] as? String, let mode = VoiceProviderMode(rawValue: m) { cfg.mode = mode; changed = true }
+                    if let u = sttObj["base_url"] as? String { cfg.baseURL = u; changed = true }
+                    if let m = sttObj["model"] as? String { cfg.model = m; changed = true }
+                    if let lang = sttObj["language"] as? String, !lang.isEmpty { cfg.language = lang; changed = true }
+                    if let pr = sttObj["prompt"] as? String { cfg.prompt = pr; changed = true }
+                    if changed {
+                        speech.sttConfig = cfg
+                        restoredSettings += 1
+                    }
+                }
                 if let rtObj = obj["realtime_voice"] as? [String: Any] {
                     var cfg = RealtimeVoiceManager.shared.config
+                    let oldBase = cfg.trimmedBaseURL.lowercased()
                     var rtChanged = false
-                    if let u = rtObj["base_url"] as? String { cfg.baseURL = u; rtChanged = true }
+                    if let u = rtObj["base_url"] as? String {
+                        cfg.baseURL = u
+                        if cfg.trimmedBaseURL.lowercased() != oldBase {
+                            cfg.cachedModels = []
+                        }
+                        rtChanged = true
+                    }
                     if let m = rtObj["model"] as? String { cfg.model = m; rtChanged = true }
                     if let v = rtObj["voice"] as? String, !v.isEmpty { cfg.voice = v; rtChanged = true }
                     if let sr = rtObj["sample_rate"] as? Int, (sr == 16000 || sr == 24000) { cfg.sampleRate = sr; rtChanged = true }
@@ -659,6 +726,7 @@ struct SettingsSheet: View {
                     if let ci = rtObj["custom_instructions"] as? String { cfg.customInstructions = ci; rtChanged = true }
                     if rtChanged {
                         RealtimeVoiceManager.shared.config = cfg
+                        RealtimeVoiceManager.shared.syncRuntimePreferencesFromConfig()
                         restoredSettings += 1
                     }
                 }

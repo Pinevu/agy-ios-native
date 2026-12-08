@@ -93,6 +93,7 @@ struct RootView: View {
                 appLock.activatePrivacyShieldIfNeeded()
                 syncGlobalOverlays()
             case .background:
+                RealtimeVoiceManager.shared.handleAppEnteredBackground(isAppLockEnabled: appLock.isEnabled)
                 appLock.lockIfNeeded()
                 syncGlobalOverlays()
                 state.appEnteredBackground()

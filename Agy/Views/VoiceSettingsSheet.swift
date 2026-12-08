@@ -39,6 +39,11 @@ struct VoiceSettingsSheet: View {
     @State private var sttTestStatus: (ok: Bool, text: String)? = nil
 
     @State private var dirty = false
+    @State private var didLoad = false
+    @State private var showUnsavedAlert = false
+    @State private var sttLocaleDraft = "zh-CN"
+    @State private var showLiveModelPicker = false
+    @State private var liveModelSearch = ""
 
     init(embedded: Bool = false, initialTab: Int = 0, onClose: (() -> Void)? = nil) {
         self.embedded = embedded
@@ -103,6 +108,14 @@ struct VoiceSettingsSheet: View {
 
     private static let audioFormats = ["mp3", "wav", "aac", "flac"]
 
+    private func attemptClose() {
+        if dirty {
+            showUnsavedAlert = true
+        } else {
+            closeSelf()
+        }
+    }
+
     private func closeSelf() {
         if testingSTTRecording {
             speech.cancelRecording()
@@ -150,7 +163,7 @@ struct VoiceSettingsSheet: View {
                 if !embedded {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
-                            closeSelf()
+                            attemptClose()
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "chevron.left")
@@ -169,7 +182,28 @@ struct VoiceSettingsSheet: View {
                     }
                 }
             }
+            .interactiveDismissDisabled(dirty)
+            .alert("有未保存的语音配置", isPresented: $showUnsavedAlert) {
+                Button("保存并离开") {
+                    saveAll()
+                    closeSelf()
+                }
+                Button("放弃修改", role: .destructive) {
+                    dirty = false
+                    closeSelf()
+                }
+                Button("继续编辑", role: .cancel) {}
+            } message: {
+                Text("你刚刚修改了语音参数，尚未点击保存。")
+            }
+            .sheet(isPresented: $showLiveModelPicker) {
+                liveModelSearchSheet
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
             .onAppear {
+                guard !didLoad else { return }
+                didLoad = true
                 loadFromManager()
             }
             .onDisappear {
@@ -187,16 +221,22 @@ struct VoiceSettingsSheet: View {
         ttsKey = speech.ttsAPIKey
         sttDraft = speech.sttConfig
         sttKey = speech.sttAPIKey
+        sttLocaleDraft = speech.localeId
         dirty = false
     }
 
     private func saveAll() {
+        if liveDraft.isOpenAIOfficialHost {
+            liveDraft.sampleRate = 24000
+        }
         live.config = liveDraft
         live.apiKey = liveKey
+        live.syncRuntimePreferencesFromConfig()
         speech.ttsConfig = ttsDraft
         speech.ttsAPIKey = ttsKey
         speech.sttConfig = sttDraft
         speech.sttAPIKey = sttKey
+        speech.localeId = sttLocaleDraft
         dirty = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         state.showToast("语音配置已保存")
@@ -388,21 +428,20 @@ struct VoiceSettingsSheet: View {
                     }
 
                     if liveDraft.cachedModels.count > 1 {
-                        Picker("从网关全部模型选择 (\(liveDraft.cachedModels.count))", selection: Binding(
-                            get: { liveDraft.cachedModels.contains(liveDraft.model) ? liveDraft.model : "" },
-                            set: { v in
-                                if !v.isEmpty {
-                                    liveDraft.model = v
-                                    dirty = true
-                                }
-                            }
-                        )) {
-                            Text("请选择…").tag("")
-                            ForEach(liveDraft.cachedModels, id: \.self) { m in
-                                Text(m).tag(m)
+                        Button {
+                            liveModelSearch = ""
+                            showLiveModelPicker = true
+                        } label: {
+                            HStack {
+                                Label("搜索并选择全部模型（共 \(liveDraft.cachedModels.count) 个）", systemImage: "magnifyingglass")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
                             }
                         }
-                        .font(.system(size: 14))
+                        .buttonStyle(.borderless)
                     }
                 }
 
@@ -437,11 +476,21 @@ struct VoiceSettingsSheet: View {
                     .padding(.vertical, 2)
                 }
 
-                Picker("PCM 采样率", selection: $liveDraft.sampleRate) {
-                    Text("24000 Hz（推荐标准）").tag(24000)
-                    Text("16000 Hz（省流量）").tag(16000)
+                if liveDraft.isOpenAIOfficialHost {
+                    HStack {
+                        Text("PCM 采样率")
+                        Spacer()
+                        Text("24000 Hz（OpenAI 固定标准）")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Picker("PCM 采样率", selection: $liveDraft.sampleRate) {
+                        Text("24000 Hz（推荐标准）").tag(24000)
+                        Text("16000 Hz（省流量）").tag(16000)
+                    }
+                    .onChange(of: liveDraft.sampleRate) { _ in dirty = true }
                 }
-                .onChange(of: liveDraft.sampleRate) { _ in dirty = true }
             } header: {
                 Text("动态模型与音色")
             } footer: {
@@ -532,6 +581,47 @@ struct VoiceSettingsSheet: View {
                             .font(.system(size: 12.5))
                             .foregroundStyle(st.ok ? Color.secondary : Color.red)
                     }
+                }
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private var liveModelSearchSheet: some View {
+        let q = liveModelSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = q.isEmpty
+            ? liveDraft.cachedModels
+            : liveDraft.cachedModels.filter { $0.lowercased().contains(q) }
+        return NavigationStack {
+            List {
+                ForEach(filtered, id: \.self) { m in
+                    Button {
+                        liveDraft.model = m
+                        dirty = true
+                        showLiveModelPicker = false
+                    } label: {
+                        HStack {
+                            Text(m)
+                                .font(.system(size: 14, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer()
+                            if liveDraft.trimmedModel == m {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(appearance.accent)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .searchable(text: $liveModelSearch, prompt: "搜索模型 ID…")
+            .navigationTitle("选择实时语音模型")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { showLiveModelPicker = false }
                 }
             }
         }
@@ -787,6 +877,7 @@ struct VoiceSettingsSheet: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func runTTSTest() async {
@@ -823,10 +914,11 @@ struct VoiceSettingsSheet: View {
 
             if sttDraft.mode == .system {
                 Section("系统听写语言") {
-                    Picker("默认识别语言", selection: $speech.localeId) {
+                    Picker("默认识别语言", selection: $sttLocaleDraft) {
                         Text("简体中文 (zh-CN)").tag("zh-CN")
                         Text("English (en-US)").tag("en-US")
                     }
+                    .onChange(of: sttLocaleDraft) { _ in dirty = true }
                 }
             } else {
                 Section("快捷预设") {
@@ -1006,6 +1098,7 @@ struct VoiceSettingsSheet: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
     }
 
     private func toggleSTTTest() async {
