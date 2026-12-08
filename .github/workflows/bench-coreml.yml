@@ -14,3 +14,19 @@ jobs:
           xcrun coremlcompiler compile Agy/ML/SpeakerCAMPP.mlmodel /tmp/mlout
           ls -lh /tmp/mlout/SpeakerCAMPP.mlmodelc
           swift -O .github/scripts/bench-speaker-campp.swift /tmp/mlout/SpeakerCAMPP.mlmodelc
+
+      - name: Test Speaker Verification Accuracy with Real Speech
+        run: |
+          mkdir -p /tmp/wavs
+          say -v Tingting -o /tmp/wavs/a1.aiff "今天天气不错，我想用实时语音助手查一下服务器状态。"
+          say -v Tingting -o /tmp/wavs/a2.aiff "请帮我看看刚才的代码改动，确认没有遗漏任何边界情况。"
+          say -v Tingting -o /tmp/wavs/a3.aiff "晚上八点提醒我整理项目文档，顺便把部署日志备份一下。"
+          say -v Tingting -o /tmp/wavs/a4.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音。"
+          say -v Sinji -o /tmp/wavs/b1.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音。"
+          say -v Sinji -o /tmp/wavs/b2.aiff "请问今天的会议安排在几点开始，需要准备哪些材料。"
+          say -v Samantha -o /tmp/wavs/c1.aiff "Hello Antigravity, please check my realtime voice verification model."
+          for f in /tmp/wavs/*.aiff; do
+            base=$(basename "$f" .aiff)
+            afconvert -f WAVE -d LEI16@16000 -c 1 "$f" "/tmp/wavs/${base}.wav"
+          done
+          swift -O .github/scripts/test-speaker-accuracy.swift /tmp/mlout/SpeakerCAMPP.mlmodelc /tmp/wavs
