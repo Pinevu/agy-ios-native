@@ -462,6 +462,7 @@ final class AppState: ObservableObject {
 
         endBackgroundGraceTask()
         LiveActivityManager.shared.endAllImmediately()
+        RealtimeVoiceManager.shared.stopSession(force: true)
         if !liveVoiceHooks.isEmpty {
             let pending = liveVoiceHooks
             liveVoiceHooks.removeAll()

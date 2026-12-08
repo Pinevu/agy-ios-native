@@ -8,6 +8,20 @@ private final class PassThroughOverlayWindow: UIWindow {
     }
 }
 
+/// 区域选择性透传窗口：仅当触点落在悬浮通话胶囊区域内时拦截响应，其余区域 100% 透传给底层聊天、侧栏、键盘与弹层
+private final class FloatingCallPassThroughWindow: UIWindow {
+    var interactiveFrame: CGRect = .zero
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden,
+              !interactiveFrame.isEmpty,
+              interactiveFrame.insetBy(dx: -8, dy: -8).contains(point) else {
+            return nil
+        }
+        return super.hitTest(point, with: event)
+    }
+}
+
 private struct GlobalToastWindowView: View {
     let text: String?
 
@@ -39,12 +53,15 @@ private struct GlobalToastWindowView: View {
 }
 
 /// 顶层全局覆盖窗口管理器：
-/// 1. 应用锁与后台隐私遮罩独立挂在 alert+10 级 UIWindow，彻底覆盖任何打开的 .sheet / .fullScreenCover（防止绕过锁屏或切后台泄密）
-/// 2. Toast 独立挂在 alert+20 级透传 UIWindow，保证在文件编辑器 / 终端 / 分享海报 / 账号页等任意 Sheet 内部触发提示始终可见
+/// 1. 悬浮实时语音通话按钮独立挂在 alert+5 级区域透传 UIWindow，跨越聊天页、侧边栏历史会话与各类 Sheet 全程可见
+/// 2. 应用锁与后台隐私遮罩独立挂在 alert+10 级 UIWindow，彻底覆盖任何打开的 .sheet / .fullScreenCover 与悬浮通话胶囊
+/// 3. Toast 独立挂在 alert+20 级透传 UIWindow，保证在任意界面触发提示始终可见
 @MainActor
 final class GlobalOverlayWindowManager {
     static let shared = GlobalOverlayWindowManager()
 
+    private var floatingVoiceWindow: FloatingCallPassThroughWindow?
+    private var floatingVoiceHost: UIHostingController<FloatingVoiceCallView>?
     private var lockWindow: UIWindow?
     private var lockHost: UIHostingController<AnyView>?
     private var toastWindow: PassThroughOverlayWindow?
@@ -69,8 +86,46 @@ final class GlobalOverlayWindowManager {
         default: style = .unspecified
         }
         currentStyle = style
+        floatingVoiceWindow?.overrideUserInterfaceStyle = style
         lockWindow?.overrideUserInterfaceStyle = style
         toastWindow?.overrideUserInterfaceStyle = style
+    }
+
+    /// 同步全局悬浮实时语音通话按钮窗口（绝不调用 makeKey，不抢占文本聊天键盘焦点；隐藏再恢复时保留用户拖拽后的位置）
+    func updateFloatingVoiceCall(visible: Bool, onExpand: @escaping () -> Void) {
+        guard visible else {
+            floatingVoiceWindow?.isHidden = true
+            return
+        }
+
+        if let win = floatingVoiceWindow {
+            win.overrideUserInterfaceStyle = currentStyle
+            if win.isHidden {
+                win.isHidden = false
+            }
+            return
+        }
+
+        guard let scene = activeWindowScene else { return }
+        let win = FloatingCallPassThroughWindow(windowScene: scene)
+        win.windowLevel = .alert + 5
+        win.overrideUserInterfaceStyle = currentStyle
+        win.backgroundColor = .clear
+        let root = FloatingVoiceCallView(
+            onExpand: onExpand,
+            onFrameChanged: { [weak win] rect in
+                if !rect.isEmpty {
+                    win?.interactiveFrame = rect
+                }
+            }
+        )
+        let host = UIHostingController(rootView: root)
+        host.view.backgroundColor = .clear
+        win.rootViewController = host
+        win.isHidden = false
+
+        self.floatingVoiceWindow = win
+        self.floatingVoiceHost = host
     }
 
     /// 同步应用锁或 .inactive 隐私遮罩窗口

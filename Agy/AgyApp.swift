@@ -43,6 +43,7 @@ struct AgyApp: App {
 struct RootView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appLock: AppLockManager
+    @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var loaded = false
 
@@ -80,6 +81,12 @@ struct RootView: View {
         .onChange(of: state.toast) { text in
             GlobalOverlayWindowManager.shared.updateToast(text)
         }
+        .onChange(of: state.isLoggedIn) { _ in
+            syncGlobalOverlays()
+        }
+        .onChange(of: liveVoice.shouldShowFloatingButton) { _ in
+            syncGlobalOverlays()
+        }
         .task {
             guard !loaded else { return }
             loaded = true
@@ -113,6 +120,13 @@ struct RootView: View {
 
     private func syncGlobalOverlays() {
         GlobalOverlayWindowManager.shared.updateInterfaceStyle(mode: state.appearanceMode)
+        let showFloatingCall = state.isLoggedIn
+            && !appLock.isLocked
+            && !appLock.isPrivacyShieldActive
+            && liveVoice.shouldShowFloatingButton
+        GlobalOverlayWindowManager.shared.updateFloatingVoiceCall(visible: showFloatingCall) {
+            RealtimeVoiceManager.shared.requestExpandOverlay()
+        }
         GlobalOverlayWindowManager.shared.updateLockOverlay(
             appLock: appLock,
             showLocked: appLock.isLocked,

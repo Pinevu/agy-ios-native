@@ -1038,6 +1038,37 @@ final class RealtimeVoiceManager: ObservableObject {
     @Published var boundConversationId: String? = nil
     @Published var boundSessionTitle: String? = nil
     @Published var isPreparingSessionContext: Bool = false
+    /// 全屏实时语音界面是否处于展示态（与通话生命周期解耦，支持最小化悬浮续聊）
+    @Published var isOverlayPresented: Bool = false
+    /// 通话是否处于最小化悬浮态
+    @Published var isMinimized: Bool = false
+    /// 全局悬浮按钮点击展开信号（由 ChatView 监听并恢复全屏语音页）
+    @Published var expandRequestSeq: Int = 0
+
+    /// 当前是否有进行中的实时语音通话（连接、重连、聆听、思考、执行工具、播报均视为活跃）
+    var isCallOngoing: Bool {
+        phase.isActiveSession
+    }
+
+    /// 是否应显示全局悬浮通话按钮
+    var shouldShowFloatingButton: Bool {
+        isCallOngoing && isMinimized && !isOverlayPresented
+    }
+
+    /// 悬浮按钮展示的简洁状态文案
+    var floatingStatusLabel: String {
+        if isMuted { return "已静音" }
+        if isPreparingSessionContext { return "同步中" }
+        switch phase {
+        case .connecting: return "连接中"
+        case .reconnecting: return "重连中"
+        case .listening, .userSpeaking: return "通话中"
+        case .thinking: return "思考中"
+        case .runningAgent: return "执行中"
+        case .speaking: return "回复中"
+        case .idle, .error: return "通话中"
+        }
+    }
 
     // 内部连接与协议状态
     private let audioPipeline = RealtimeAudioPipeline()
@@ -1262,6 +1293,8 @@ final class RealtimeVoiceManager: ObservableObject {
     ) async {
         stopSession(force: true)
         activeOverlayToken = overlayToken
+        isOverlayPresented = true
+        isMinimized = false
 
         guard config.resolvedWebSocketURL != nil, !config.trimmedModel.isEmpty else {
             phase = .error("请先在「语音服务 → 实时语音」中配置接口地址与模型")
@@ -1551,12 +1584,62 @@ final class RealtimeVoiceManager: ObservableObject {
         failSession(message: "实时语音连接中断：\(error.localizedDescription)")
     }
 
+    /// 将当前进行中的全屏实时语音界面最小化为全局悬浮按钮，保持 WebSocket 与 AVAudioSession 零中断
+    func minimizeToFloating() {
+        guard isCallOngoing else {
+            isMinimized = false
+            isOverlayPresented = false
+            return
+        }
+        isMinimized = true
+        isOverlayPresented = false
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    /// 从任意页面的全局悬浮按钮恢复/展开全屏实时语音界面
+    func requestExpandOverlay() {
+        guard isCallOngoing else {
+            isMinimized = false
+            return
+        }
+        isMinimized = false
+        expandRequestSeq &+= 1
+    }
+
+    /// 标记全屏语音页已呈现（接管当前覆盖层归属令牌，恢复常亮）
+    func markOverlayPresented(token: UUID) {
+        activeOverlayToken = token
+        isOverlayPresented = true
+        isMinimized = false
+        if isCallOngoing {
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+    }
+
+    /// 全屏语音页消失回调：仅在非最小化态且令牌匹配时终止通话，最小化切换页面绝不销毁会话
+    func markOverlayDisappeared(token: UUID) {
+        if activeOverlayToken == token {
+            isOverlayPresented = false
+        }
+        if isMinimized && isCallOngoing {
+            UIApplication.shared.isIdleTimerDisabled = false
+            return
+        }
+        stopSession(ifMatching: token)
+    }
+
     /// P1-1: 统一失败收口——完整取消所有任务、释放 URLSession、递增世代号，防止迟到回调覆盖错误态
     private func failSession(message: String) {
+        let wasHidden = !isOverlayPresented
+        let appStateRef = boundAppState
+        isMinimized = false
         connectionEpoch &+= 1
         transportGuard.invalidate(epoch: connectionEpoch)
         teardownAllTasksAndAudio()
         phase = .error(message)
+        if wasHidden {
+            appStateRef?.showToast(message)
+        }
     }
 
     func stopSession(ifMatching token: UUID? = nil, force: Bool = false) {
@@ -1565,6 +1648,8 @@ final class RealtimeVoiceManager: ObservableObject {
             return
         }
         activeOverlayToken = nil
+        isOverlayPresented = false
+        isMinimized = false
         isPreparingSessionContext = false
         connectionEpoch &+= 1
         transportGuard.invalidate(epoch: connectionEpoch)

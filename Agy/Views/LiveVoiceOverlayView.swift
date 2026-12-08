@@ -8,6 +8,7 @@ struct LiveVoiceOverlayView: View {
     @Environment(\.dismiss) private var dismiss
 
     var sessionContext: LiveVoiceSessionContext? = nil
+    var resumeExistingCall: Bool = false
 
     @State private var showSettings = false
     @State private var showQuickModelSheet = false
@@ -55,22 +56,33 @@ struct LiveVoiceOverlayView: View {
                         .layoutPriority(2)
 
                     if live.isConfigured, let title = boundSessionDisplayTitle {
-                        HStack(spacing: 6) {
-                            Image(systemName: "bubble.left.and.bubble.right.fill")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(phaseColors[0])
-                            Text("续聊 · \(title)")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.76))
-                                .lineLimit(1)
+                        Button {
+                            minimizeOrClose()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "bubble.left.and.bubble.right.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(phaseColors[0])
+                                Text("续聊 · \(title)")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.76))
+                                    .lineLimit(1)
+                                if live.isCallOngoing {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.45))
+                                }
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 4.5)
+                            .background(.white.opacity(0.08), in: Capsule())
+                            .overlay(Capsule().stroke(.white.opacity(0.11), lineWidth: 0.5))
                         }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 4.5)
-                        .background(.white.opacity(0.08), in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.11), lineWidth: 0.5))
+                        .buttonStyle(.plain)
                         .padding(.horizontal, 24)
                         .padding(.top, 6)
                         .layoutPriority(2)
+                        .accessibilityLabel("返回聊天页查看会话「\(title)」，通话保持在悬浮按钮中")
                     }
 
                     if !live.isConfigured {
@@ -145,8 +157,21 @@ struct LiveVoiceOverlayView: View {
             }
         }
         .onAppear {
+            live.markOverlayPresented(token: overlayToken)
             guard !didAutoStart else { return }
             didAutoStart = true
+            // 从全局悬浮按钮恢复或当前已有进行中的同一通话：零中断直接展示，绝不重新建连
+            if resumeExistingCall && live.isCallOngoing {
+                return
+            }
+            if live.isCallOngoing,
+               let wantedSid = sessionContext?.sessionId,
+               wantedSid == live.boundSessionId {
+                return
+            }
+            if live.isCallOngoing && sessionContext?.sessionId == nil {
+                return
+            }
             if live.isConfigured {
                 Task {
                     await live.startSession(
@@ -158,7 +183,7 @@ struct LiveVoiceOverlayView: View {
             }
         }
         .onDisappear {
-            live.stopSession(ifMatching: overlayToken)
+            live.markOverlayDisappeared(token: overlayToken)
         }
         .onChange(of: live.phase) { newPhase in
             if UIAccessibility.isVoiceOverRunning {
@@ -267,10 +292,35 @@ struct LiveVoiceOverlayView: View {
         }
     }
 
+    /// 最小化为全局悬浮按钮（通话不中断）；若当前尚未在通话中则直接关闭页面
+    private func minimizeOrClose() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if live.isCallOngoing {
+            live.minimizeToFloating()
+            dismiss()
+        } else {
+            live.stopSession(ifMatching: overlayToken)
+            dismiss()
+        }
+    }
+
     // MARK: - 顶部栏
 
     private var topBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
+            Button {
+                minimizeOrClose()
+            } label: {
+                Image(systemName: live.isCallOngoing ? "pip.enter" : "chevron.down")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.90))
+                    .frame(width: 38, height: 38)
+                    .background(.white.opacity(0.11), in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.14), lineWidth: 0.6))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(live.isCallOngoing ? "最小化为悬浮通话按钮，返回文本聊天" : "关闭实时语音页面")
+
             Button {
                 showQuickModelSheet = true
             } label: {
@@ -1030,7 +1080,7 @@ struct LiveVoiceOverlayView: View {
             }
             .frame(maxWidth: .infinity)
 
-            // 挂断退出
+            // 挂断退出（显式终止通话并收起悬浮按钮）
             dockButton(
                 icon: "xmark",
                 label: "挂断",
@@ -1039,7 +1089,7 @@ struct LiveVoiceOverlayView: View {
                 fg: .white
             ) {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                live.stopSession(ifMatching: overlayToken)
+                live.stopSession(force: true)
                 dismiss()
             }
             .frame(maxWidth: .infinity)

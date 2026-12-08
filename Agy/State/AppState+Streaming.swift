@@ -434,36 +434,70 @@ extension AppState {
     ) async -> String {
         let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return "指令为空，未执行任何操作。" }
-        // 若刚刚切入历史会话且回放仍在载入，先等回放完成，防止新建的用户气泡被 api.replay 覆盖
-        if loadingSession != nil {
+        // 支持用户最小化语音通话后自由浏览其他历史会话：
+        // 若语音绑定的目标会话与当前屏幕正在查看的会话不同，则严格在目标会话缓冲内执行，不污染当前正在浏览的会话
+        let boundTargetSid: String? = (expectedSessionId?.isEmpty == false) ? expectedSessionId : nil
+        let isViewingBoundSession = (boundTargetSid == nil) || (boundTargetSid == currentSession?.id)
+
+        if isViewingBoundSession && loadingSession != nil {
             await ensureCurrentSessionLoaded(timeoutSeconds: 3.0)
         }
-        guard currentRunningTask == nil else {
-            return "当前会话已有另一个 Antigravity 任务正在执行，请告知用户稍等片刻或先在聊天页停止当前任务。"
-        }
-        if currentSession == nil, let expectedSid = expectedSessionId, !expectedSid.isEmpty,
-           let matched = sessions.first(where: { $0.id == expectedSid || $0.conversationId == expectedSid }) {
-            currentSession = matched
-            if conversationId == nil || conversationId?.isEmpty == true {
-                conversationId = matched.conversationId
+
+        let targetSessionKey: String
+        let effectiveSessionId: String?
+        let effectiveConversationId: String?
+
+        if isViewingBoundSession {
+            guard currentRunningTask == nil else {
+                return "当前会话已有另一个 Antigravity 任务正在执行，请告知用户稍等片刻或先在聊天页停止当前任务。"
             }
-        }
-        let effectiveSessionId = currentSession?.id ?? expectedSessionId
-        let effectiveConversationId: String? = {
-            if let c = conversationId, !c.isEmpty { return c }
-            if let c = currentSession?.conversationId, !c.isEmpty { return c }
-            if let c = expectedConversationId, !c.isEmpty { return c }
-            return nil
-        }()
-        if (conversationId == nil || conversationId?.isEmpty == true), let c = effectiveConversationId {
-            conversationId = c
+            if currentSession == nil, let expectedSid = boundTargetSid,
+               let matched = sessions.first(where: { $0.id == expectedSid || $0.conversationId == expectedSid }) {
+                currentSession = matched
+                if conversationId == nil || conversationId?.isEmpty == true {
+                    conversationId = matched.conversationId
+                }
+            }
+            effectiveSessionId = currentSession?.id ?? boundTargetSid
+            effectiveConversationId = {
+                if let c = conversationId, !c.isEmpty { return c }
+                if let c = currentSession?.conversationId, !c.isEmpty { return c }
+                if let c = expectedConversationId, !c.isEmpty { return c }
+                return nil
+            }()
+            if (conversationId == nil || conversationId?.isEmpty == true), let c = effectiveConversationId {
+                conversationId = c
+            }
+            targetSessionKey = activeSessionKey
+        } else {
+            let sid = boundTargetSid!
+            let busyOnTarget = running.values.contains(where: { $0.sessionId == sid })
+                || serverRunning[sid] != nil
+            guard !busyOnTarget else {
+                return "语音绑定的原会话已有另一个 Antigravity 任务正在执行，请稍等片刻后再试。"
+            }
+            effectiveSessionId = sid
+            let matchedSession = sessions.first(where: { $0.id == sid || $0.conversationId == sid })
+            effectiveConversationId = {
+                if let c = expectedConversationId, !c.isEmpty { return c }
+                if let c = matchedSession?.conversationId, !c.isEmpty { return c }
+                return nil
+            }()
+            targetSessionKey = sid
         }
 
         let bubbleId = UUID()
-        items.append(ChatItem(id: bubbleId,
-                              kind: .user(text: prompt, attachments: [], remotePaths: []),
-                              rawText: prompt))
-        assistantIndex = nil
+        let userItem = ChatItem(id: bubbleId,
+                                kind: .user(text: prompt, attachments: [], remotePaths: []),
+                                rawText: prompt)
+        if isViewingBoundSession {
+            items.append(userItem)
+            assistantIndex = nil
+        } else {
+            var targetBuf = sessionItems[targetSessionKey] ?? []
+            targetBuf.append(userItem)
+            sessionItems[targetSessionKey] = targetBuf
+        }
 
         do {
             let r = try await api.run(
@@ -475,18 +509,29 @@ extension AppState {
                 mode: agentMode == "auto" ? nil : agentMode,
                 resume: false
             )
-            if let c = r.conversationId { conversationId = c }
-            rememberModel(model, forSessionId: currentSession?.id ?? r.conversationId ?? r.id, conversationId: r.conversationId ?? conversationId)
-            lastActiveTaskId = r.id
-            if let idx = items.firstIndex(where: { $0.id == bubbleId }) {
-                items[idx].taskId = r.id
+            let resolvedConvId = r.conversationId ?? effectiveConversationId
+            if isViewingBoundSession, let c = r.conversationId { conversationId = c }
+            rememberModel(model, forSessionId: effectiveSessionId ?? r.conversationId ?? r.id, conversationId: resolvedConvId)
+            if isViewingBoundSession {
+                lastActiveTaskId = r.id
+                if let idx = items.firstIndex(where: { $0.id == bubbleId }) {
+                    items[idx].taskId = r.id
+                }
+            } else if var targetBuf = sessionItems[targetSessionKey],
+                      let idx = targetBuf.firstIndex(where: { $0.id == bubbleId }) {
+                targetBuf[idx].taskId = r.id
+                sessionItems[targetSessionKey] = targetBuf
             }
-            let sid = activeSessionKey
             let now = Date()
             if liveActivityEnabled {
+                let activityTitle: String = {
+                    if isViewingBoundSession { return displayTitleForCurrent(fallback: prompt) }
+                    if let s = sessions.first(where: { $0.id == targetSessionKey }) { return title(of: s) }
+                    return String(prompt.prefix(24))
+                }()
                 LiveActivityManager.shared.start(
-                    title: displayTitleForCurrent(fallback: prompt),
-                    sessionKey: sid,
+                    title: activityTitle,
+                    sessionKey: targetSessionKey,
                     step: "语音任务执行中…",
                     startedAt: now,
                     subagentCount: max(0, running.count)
@@ -494,13 +539,13 @@ extension AppState {
             }
             running[r.id] = RunningTask(
                 taskId: r.id,
-                sessionId: sid,
-                conversationId: conversationId,
+                sessionId: targetSessionKey,
+                conversationId: resolvedConvId,
                 title: String(prompt.prefix(18)),
                 startedAt: now,
                 accountEmail: activeAccount?.email
             )
-            taskBuffers[r.id] = items
+            taskBuffers[r.id] = isViewingBoundSession ? items : (sessionItems[targetSessionKey] ?? [userItem])
             listen(taskId: r.id)
             syncWidgetSnapshot()
 
@@ -523,7 +568,11 @@ extension AppState {
                 }
             }
         } catch is CancellationError {
-            items.removeAll { $0.id == bubbleId }
+            if isViewingBoundSession {
+                items.removeAll { $0.id == bubbleId }
+            } else {
+                sessionItems[targetSessionKey]?.removeAll { $0.id == bubbleId }
+            }
             return ""
         } catch let apiErr as APIError {
             if case .unauthorized = apiErr {
@@ -532,17 +581,33 @@ extension AppState {
                 return "Antigravity 登录已过期，请让用户重新登录后再试。"
             }
             if Task.isCancelled {
-                items.removeAll { $0.id == bubbleId }
+                if isViewingBoundSession {
+                    items.removeAll { $0.id == bubbleId }
+                } else {
+                    sessionItems[targetSessionKey]?.removeAll { $0.id == bubbleId }
+                }
                 return ""
             }
-            items.append(ChatItem(kind: .error(text: apiErr.localizedDescription)))
+            if isViewingBoundSession {
+                items.append(ChatItem(kind: .error(text: apiErr.localizedDescription)))
+            } else {
+                sessionItems[targetSessionKey, default: []].append(ChatItem(kind: .error(text: apiErr.localizedDescription)))
+            }
             return "执行失败：\(apiErr.localizedDescription)"
         } catch {
             if Task.isCancelled || (error as NSError).code == NSURLErrorCancelled {
-                items.removeAll { $0.id == bubbleId }
+                if isViewingBoundSession {
+                    items.removeAll { $0.id == bubbleId }
+                } else {
+                    sessionItems[targetSessionKey]?.removeAll { $0.id == bubbleId }
+                }
                 return ""
             }
-            items.append(ChatItem(kind: .error(text: error.localizedDescription)))
+            if isViewingBoundSession {
+                items.append(ChatItem(kind: .error(text: error.localizedDescription)))
+            } else {
+                sessionItems[targetSessionKey, default: []].append(ChatItem(kind: .error(text: error.localizedDescription)))
+            }
             return "执行失败：\(error.localizedDescription)"
         }
     }

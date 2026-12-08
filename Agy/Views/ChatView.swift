@@ -180,6 +180,7 @@ private func sameChatKind(_ a: ChatItemKind, _ b: ChatItemKind) -> Bool {
 private struct LiveVoiceLaunchRequest: Identifiable, Equatable {
     let id = UUID()
     let context: LiveVoiceSessionContext
+    var resumeExisting: Bool = false
 }
 
 private enum ChatFullScreenCover: Identifiable, Equatable {
@@ -516,6 +517,10 @@ struct ChatView: View {
         .onChange(of: speech.errorMessage) { err in
             if let err, !err.isEmpty { state.showToast(err) }
         }
+        .onChange(of: liveVoice.expandRequestSeq) { _ in
+            guard liveVoice.isCallOngoing else { return }
+            presentLiveVoice(resumeExisting: true)
+        }
         .confirmationDialog("消息", isPresented: Binding(
             get: { assistantMenu != nil },
             set: { if !$0 { assistantMenu = nil } }
@@ -528,6 +533,10 @@ struct ChatView: View {
                     }
                 }
                 Button(speech.speakingItemId == item.id ? "停止朗读" : "朗读这段") {
+                    if liveVoice.isCallOngoing {
+                        state.showToast("实时语音通话进行中，请先挂断后再使用朗读")
+                        return
+                    }
                     if case .assistant(let x) = item.kind {
                         speech.toggleSpeak(text: x, itemId: item.id)
                     }
@@ -614,7 +623,10 @@ struct ChatView: View {
                         CameraPicker(image: $capturedImage)
                             .ignoresSafeArea()
                     case .liveVoice(let req):
-                        LiveVoiceOverlayView(sessionContext: req.context)
+                        LiveVoiceOverlayView(
+                            sessionContext: req.context,
+                            resumeExistingCall: req.resumeExisting
+                        )
                             .environmentObject(state)
                     }
                 }
@@ -737,13 +749,25 @@ struct ChatView: View {
     /// 1) 清理键盘/侧边栏/弹层并避免与 UIKit 退场动画冲突；
     /// 2) 显式绑定目标历史会话 ID / conversationId / 标题；
     /// 3) 每次生成唯一 UUID 请求体，杜绝 activeCover 卡死在旧值导致点击无响应。
-    private func presentLiveVoice(for targetSession: Session? = nil, fromMenu: Bool = false) {
+    private func presentLiveVoice(
+        for targetSession: Session? = nil,
+        fromMenu: Bool = false,
+        resumeExisting: Bool = false
+    ) {
         pendingLiveVoiceTask?.cancel()
         dismissKeyboard()
 
-        let hadDrawer = showDrawer
+        // 判断本次是“恢复正在进行的最小化通话”还是“开启新会话/切换会话通话”
+        let shouldResumeExisting: Bool = {
+            if resumeExisting && liveVoice.isCallOngoing { return true }
+            if targetSession == nil && liveVoice.isCallOngoing && liveVoice.isMinimized { return true }
+            if let s = targetSession, liveVoice.isCallOngoing, liveVoice.boundSessionId == s.id { return true }
+            return false
+        }()
+
+        let hadDrawer = !shouldResumeExisting && showDrawer
         let hadModalOverlay = fromMenu
-            || (chatSubpage != nil)
+            || (!shouldResumeExisting && chatSubpage != nil)
             || (chatToolSheet != nil)
             || showRunningList
             || showModelPicker
@@ -754,10 +778,13 @@ struct ChatView: View {
             || (assistantMenu != nil)
             || (activeCover != nil)
 
-        if showDrawer {
-            withAnimation(.easeOut(duration: 0.20)) { showDrawer = false }
+        // 恢复最小化通话时不关闭侧边栏与侧滑子页，再次收起可无缝回到用户刚才浏览的历史列表或设置页
+        if !shouldResumeExisting {
+            if showDrawer {
+                withAnimation(.easeOut(duration: 0.20)) { showDrawer = false }
+            }
+            if chatSubpage != nil { closeChatSubpageImmediate() }
         }
-        if chatSubpage != nil { closeChatSubpageImmediate() }
         if chatToolSheet != nil { chatToolSheet = nil }
         if showRunningList { showRunningList = false }
         if showModelPicker { showModelPicker = false }
@@ -770,33 +797,42 @@ struct ChatView: View {
 
         let fallbackSession = targetSession ?? state.currentSession
         let fallbackContext = LiveVoiceSessionContext(
-            sessionId: fallbackSession?.id,
-            conversationId: targetSession?.conversationId ?? state.conversationId ?? fallbackSession?.conversationId,
-            sessionTitle: fallbackSession.map { state.title(of: $0) }
+            sessionId: shouldResumeExisting ? (liveVoice.boundSessionId ?? fallbackSession?.id) : fallbackSession?.id,
+            conversationId: shouldResumeExisting
+                ? (liveVoice.boundConversationId ?? state.conversationId ?? fallbackSession?.conversationId)
+                : (targetSession?.conversationId ?? state.conversationId ?? fallbackSession?.conversationId),
+            sessionTitle: shouldResumeExisting
+                ? (liveVoice.boundSessionTitle ?? fallbackSession.map { state.title(of: $0) })
+                : fallbackSession.map { state.title(of: $0) }
         )
 
         pendingLiveVoiceTask = Task { @MainActor in
-            if let s = targetSession, state.currentSession?.id != s.id || state.items.isEmpty {
+            if !shouldResumeExisting, let s = targetSession, state.currentSession?.id != s.id || state.items.isEmpty {
                 Task { await state.open(s) }
             }
             if hadDrawer || hadModalOverlay {
-                try? await Task.sleep(nanoseconds: fromMenu ? 260_000_000 : 230_000_000)
+                try? await Task.sleep(nanoseconds: fromMenu ? 260_000_000 : 220_000_000)
             }
             await Self.waitUntilPresentationReady(maxWaitMs: 900)
             guard !Task.isCancelled else { return }
 
             let activeSession = targetSession ?? state.currentSession
-            let ctx = LiveVoiceSessionContext(
-                sessionId: activeSession?.id ?? fallbackContext.sessionId,
-                conversationId: {
-                    if let c = state.conversationId, !c.isEmpty { return c }
-                    if let c = activeSession?.conversationId, !c.isEmpty { return c }
-                    return fallbackContext.conversationId
-                }(),
-                sessionTitle: activeSession.map { state.title(of: $0) } ?? fallbackContext.sessionTitle
-            )
+            let ctx: LiveVoiceSessionContext
+            if shouldResumeExisting {
+                ctx = fallbackContext
+            } else {
+                ctx = LiveVoiceSessionContext(
+                    sessionId: activeSession?.id ?? fallbackContext.sessionId,
+                    conversationId: {
+                        if let c = state.conversationId, !c.isEmpty { return c }
+                        if let c = activeSession?.conversationId, !c.isEmpty { return c }
+                        return fallbackContext.conversationId
+                    }(),
+                    sessionTitle: activeSession.map { state.title(of: $0) } ?? fallbackContext.sessionTitle
+                )
+            }
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            activeCover = .liveVoice(LiveVoiceLaunchRequest(context: ctx))
+            activeCover = .liveVoice(LiveVoiceLaunchRequest(context: ctx, resumeExisting: shouldResumeExisting))
         }
     }
 
@@ -836,7 +872,17 @@ struct ChatView: View {
         guard state.isLoggedIn, let route = router.consume() else { return }
         pendingLiveVoiceTask?.cancel()
         if case .liveVoice = activeCover {
-            RealtimeVoiceManager.shared.stopSession(force: true)
+            switch route {
+            case .voice, .voiceSettings:
+                RealtimeVoiceManager.shared.stopSession(force: true)
+            default:
+                // 点击通知/小组件跳转会话时自动最小化为悬浮通话按钮，避免误挂断进行中的语音通话
+                if RealtimeVoiceManager.shared.isCallOngoing {
+                    RealtimeVoiceManager.shared.minimizeToFloating()
+                } else {
+                    RealtimeVoiceManager.shared.stopSession(force: true)
+                }
+            }
             activeCover = nil
         }
         showDrawer = false
@@ -1452,6 +1498,10 @@ struct ChatView: View {
                 Task { await state.deleteFrom(itemId: it.id) }
             },
             speak: { it, text in
+                if liveVoice.isCallOngoing {
+                    state.showToast("实时语音通话进行中，请先挂断后再使用朗读")
+                    return
+                }
                 speech.toggleSpeak(text: text, itemId: it.id)
             },
             resumeContinue: {
@@ -1720,6 +1770,10 @@ struct ChatView: View {
     // MARK: - 输入栏（支持原生语音波形 + 草稿转移 + 下滑收键盘）
 
     private func startVoiceInput() {
+        if liveVoice.isCallOngoing {
+            state.showToast("实时语音通话进行中，请先挂断后再使用语音输入")
+            return
+        }
         dismissKeyboard()
         draftBeforeVoice = input
         Task {
@@ -2510,7 +2564,7 @@ struct ChatView: View {
                         } else if isIdleEmptyComposer {
                             Image(systemName: "waveform")
                                 .font(.system(size: 15.5, weight: .bold))
-                                .foregroundStyle(liveVoice.isConfigured ? appearance.onAccent : appearance.accent)
+                                .foregroundStyle((liveVoice.isCallOngoing && liveVoice.isMinimized) ? .white : (liveVoice.isConfigured ? appearance.onAccent : appearance.accent))
                         } else {
                             Image(systemName: isQueueMode ? "arrow.up.to.line" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
                                 .font(.system(size: 15, weight: .bold))
@@ -2528,7 +2582,7 @@ struct ChatView: View {
                 }
                 .disabled(state.isUploadingAttachments)
                 .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel(isIdleEmptyComposer ? "开启实时语音对话" : (state.isCurrentTaskRunning ? "停止" : "发送"))
+                .accessibilityLabel(isIdleEmptyComposer ? ((liveVoice.isCallOngoing && liveVoice.isMinimized) ? "展开进行中的实时语音通话" : "开启实时语音对话") : (state.isCurrentTaskRunning ? "停止" : "发送"))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -2643,6 +2697,9 @@ struct ChatView: View {
         if state.isUploadingAttachments { return appearance.accent.opacity(0.78) }
         if isQueueMode { return appearance.accent }
         if state.isCurrentTaskRunning { return .red }
+        if isIdleEmptyComposer && liveVoice.isCallOngoing && liveVoice.isMinimized {
+            return Color(red: 0.12, green: 0.72, blue: 0.45)
+        }
         if isIdleEmptyComposer && !liveVoice.isConfigured {
             return appearance.accent.opacity(0.13)
         }
