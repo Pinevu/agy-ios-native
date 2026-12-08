@@ -690,6 +690,23 @@ struct VoiceSettingsSheet: View {
 
     // MARK: - Tab 3: 端侧声纹门禁（3D-Speaker CAM++ FP16 Core ML + Keychain 多模板注册）
 
+    private var voiceprintTelemetrySummary: String {
+        let m = speakerVerify.inferenceMetrics
+        if m.totalInferences > 0 {
+            return String(
+                format: "已预热 · 热推理 %.1f ms（Fbank %.1f ms · 桶 T=%d）· 音频绝不上传",
+                m.lastInferenceMs, m.lastFbankMs, m.lastBucketFrames
+            )
+        }
+        if speakerVerify.isModelReady && (m.coldLoadMs > 0 || m.warmupMs > 0) {
+            return String(
+                format: "已预热就绪（加载 %.0f ms + 预热 %.0f ms）· 异步门禁零阻塞",
+                m.coldLoadMs, m.warmupMs
+            )
+        }
+        return "16 kHz / 80维 Log-Mel Fbank + CMVN · 音频与声纹绝不上传"
+    }
+
     private var voiceprintForm: some View {
         Form {
             Section {
@@ -762,10 +779,10 @@ struct VoiceSettingsSheet: View {
                     Image(systemName: speakerVerify.isModelReady ? "cpu.fill" : "cpu")
                         .font(.system(size: 13))
                         .foregroundStyle(speakerVerify.isModelReady ? Color.green : Color.secondary)
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text("端侧模型：3D-Speaker CAM++ (FP16 · 192维)")
                             .font(.system(size: 12.5, weight: .medium))
-                        Text(speakerVerify.modelLoadError ?? "16 kHz / 80维 Log-Mel Fbank + CMVN · 音频与声纹绝不上传")
+                        Text(speakerVerify.modelLoadError ?? voiceprintTelemetrySummary)
                             .font(.system(size: 11))
                             .foregroundStyle(speakerVerify.modelLoadError != nil ? Color.red : Color.secondary)
                     }

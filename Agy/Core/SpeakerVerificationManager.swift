@@ -336,55 +336,110 @@ final class KaldiFbankExtractor: @unchecked Sendable {
     }
 }
 
-// MARK: - 3D-Speaker CAM++ Core ML 推理引擎（FP16，输出 192 维 L2 归一化嵌入向量）
+// MARK: - 3D-Speaker CAM++ Core ML 推理引擎（FP16，固定分桶 + 预分配复用 + 真正预热，输出 192 维 L2 归一化嵌入向量）
+
+struct SpeakerInferenceMetrics: Equatable {
+    var coldLoadMs: Double = 0
+    var warmupMs: Double = 0
+    var lastFbankMs: Double = 0
+    var lastInferenceMs: Double = 0
+    var lastBucketFrames: Int = 0
+    var totalInferences: Int = 0
+}
 
 final class SpeakerCAMPPModel: @unchecked Sendable {
     static let embeddingDim = 192
-    static let maxWindowFrames = 200
-    static let windowHopFrames = 100
+    /// 固定形状分桶：消除 1281 层动态 RangeDim 每次新帧长触发 Espresso/ANE 重新规划编译
+    static let fastBucketFrames = 36      // ~375ms 实时门禁首包快速判定
+    static let mediumBucketFrames = 80    // ~815ms 实时复核 / 现场测试
+    static let fullBucketFrames = 160     // ~1.615s 与 model.espresso.shape 默认编译形状一致，用于注册长句
+    static let maxWindowFrames = 160
+    static let windowHopFrames = 80
 
     private let fbankExtractor = KaldiFbankExtractor()
-    private let lock = NSLock()
+    private let loadLock = NSLock()
+    private let warmupLock = NSLock()
+    private let inferenceLock = NSLock()
     private var mlModel: MLModel?
+    private var isWarmedUp: Bool = false
     private var loadError: String?
+    private var cachedInputs: [Int: MLMultiArray] = [:]
+    private var metrics = SpeakerInferenceMetrics()
 
     var isLoaded: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return mlModel != nil
+        loadLock.lock()
+        defer { loadLock.unlock() }
+        return mlModel != nil && isWarmedUp
     }
 
     var lastLoadError: String? {
-        lock.lock()
-        defer { lock.unlock() }
+        loadLock.lock()
+        defer { loadLock.unlock() }
         return loadError
     }
 
+    var latestMetrics: SpeakerInferenceMetrics {
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
+        return metrics
+    }
+
+    /// 仅加载模型实例（线程安全单次加载）
     @discardableResult
     func preloadIfNeeded() -> Bool {
-        lock.lock()
+        loadLock.lock()
         if mlModel != nil {
-            lock.unlock()
+            loadLock.unlock()
             return true
         }
-        lock.unlock()
+        defer { loadLock.unlock() }
+        if mlModel != nil { return true }
 
         do {
+            let t0 = CACurrentMediaTime()
             let url = try resolveCompiledModelURL()
             let cfg = MLModelConfiguration()
             cfg.computeUnits = .all
             let loaded = try MLModel(contentsOf: url, configuration: cfg)
-            lock.lock()
+            let loadMs = (CACurrentMediaTime() - t0) * 1000.0
             self.mlModel = loaded
             self.loadError = nil
-            lock.unlock()
+            inferenceLock.lock()
+            self.metrics.coldLoadMs = loadMs
+            inferenceLock.unlock()
             return true
         } catch {
-            lock.lock()
             self.loadError = error.localizedDescription
-            lock.unlock()
             return false
         }
+    }
+
+    /// 完整预热：加载 MLModel 并对实时固定桶（T=36 / T=80）各执行一次空跑推理，提前完成 Core ML / Espresso / ANE 图编译
+    @discardableResult
+    func preloadAndWarmup() -> Bool {
+        guard preloadIfNeeded() else { return false }
+        warmupLock.lock()
+        defer { warmupLock.unlock() }
+        loadLock.lock()
+        let alreadyWarmed = isWarmedUp
+        loadLock.unlock()
+        if alreadyWarmed { return true }
+
+        let t0 = CACurrentMediaTime()
+        let dummy36 = [Float](repeating: 0, count: Self.fastBucketFrames * KaldiFbankExtractor.numMelBins)
+        _ = runInferenceOnBucket(dummy36, bucketFrames: Self.fastBucketFrames, recordMetrics: false)
+        let dummy80 = [Float](repeating: 0, count: Self.mediumBucketFrames * KaldiFbankExtractor.numMelBins)
+        _ = runInferenceOnBucket(dummy80, bucketFrames: Self.mediumBucketFrames, recordMetrics: false)
+        let warmMs = (CACurrentMediaTime() - t0) * 1000.0
+
+        loadLock.lock()
+        self.isWarmedUp = true
+        loadLock.unlock()
+
+        inferenceLock.lock()
+        self.metrics.warmupMs = warmMs
+        inferenceLock.unlock()
+        return true
     }
 
     private func resolveCompiledModelURL() throws -> URL {
@@ -414,92 +469,188 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
     }
 
     /// 提取任意长度 16 kHz 语音的 192 维 L2 归一化说话人嵌入向量
-    /// - 短语音（<= 200 帧 / 2.0s）单次前向推理；长语音（如注册短语 3~5s）自动 50% 重叠分窗均值再 L2 归一化
-    func extractEmbedding(samples16k: [Float]) -> [Float]? {
+    /// - preferFixedBucket = true（实时门禁）：强制对齐至预热固定桶 T=36 或 T=80，零动态形状重编译
+    /// - preferFixedBucket = false（注册/现场测试）：长语音按固定 T=160 窗口 50% 重叠滑动均值再 L2 归一化
+    func extractEmbedding(samples16k: [Float], preferFixedBucket: Bool = false) -> [Float]? {
         guard preloadIfNeeded() else { return nil }
+        let tFbank0 = CACurrentMediaTime()
         guard let fb = fbankExtractor.extractFbank(samples16k: samples16k) else { return nil }
+        let fbankMs = (CACurrentMediaTime() - tFbank0) * 1000.0
+
+        inferenceLock.lock()
+        self.metrics.lastFbankMs = fbankMs
+        inferenceLock.unlock()
 
         let totalFrames = fb.frames
-        if totalFrames <= Self.maxWindowFrames {
-            return runInferenceOnFbankSlice(fb.features, startFrame: 0, frameCount: totalFrames)
+        if preferFixedBucket {
+            // 实时链路仅使用已预热的 36 帧 / 80 帧两个固定桶，彻底避免 Espresso 动态 shape 重编译
+            if totalFrames >= Self.mediumBucketFrames {
+                let slice = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: totalFrames - Self.mediumBucketFrames, targetFrames: Self.mediumBucketFrames)
+                return runInferenceOnBucket(slice, bucketFrames: Self.mediumBucketFrames, recordMetrics: true)
+            } else {
+                let slice = Self.fitFramesToBucket(fb.features, totalFrames: totalFrames, targetFrames: Self.fastBucketFrames)
+                return runInferenceOnBucket(slice, bucketFrames: Self.fastBucketFrames, recordMetrics: true)
+            }
         }
 
-        // 长语音分窗滑动提取并 L2 融合
+        // 注册 / 现场测试：统一复用 {36, 80, 160} 固定桶，避免任意动态帧数触发重新规划
+        if totalFrames < Self.mediumBucketFrames {
+            let slice = Self.fitFramesToBucket(fb.features, totalFrames: totalFrames, targetFrames: Self.fastBucketFrames)
+            return runInferenceOnBucket(slice, bucketFrames: Self.fastBucketFrames, recordMetrics: true)
+        }
+        if totalFrames < Self.fullBucketFrames {
+            // 80..159 帧：首尾各取一个 80 帧窗口融合，覆盖全句语音信息
+            if totalFrames <= Self.mediumBucketFrames + 16 {
+                let slice = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: 0, targetFrames: Self.mediumBucketFrames)
+                return runInferenceOnBucket(slice, bucketFrames: Self.mediumBucketFrames, recordMetrics: true)
+            }
+            var accum = [Float](repeating: 0, count: Self.embeddingDim)
+            var cnt = 0
+            let s1 = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: 0, targetFrames: Self.mediumBucketFrames)
+            if let e1 = runInferenceOnBucket(s1, bucketFrames: Self.mediumBucketFrames, recordMetrics: true) {
+                for i in 0..<Self.embeddingDim { accum[i] += e1[i] }
+                cnt += 1
+            }
+            let s2 = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: totalFrames - Self.mediumBucketFrames, targetFrames: Self.mediumBucketFrames)
+            if let e2 = runInferenceOnBucket(s2, bucketFrames: Self.mediumBucketFrames, recordMetrics: true) {
+                for i in 0..<Self.embeddingDim { accum[i] += e2[i] }
+                cnt += 1
+            }
+            return cnt > 0 ? Self.l2Normalize(accum) : nil
+        }
+
+        // 长语音（>= 160 帧）：固定 T=160 窗口 50% 重叠滑动并 L2 融合
         var accum = [Float](repeating: 0, count: Self.embeddingDim)
         var winCount = 0
         var start = 0
-        while start < totalFrames {
-            let remaining = totalFrames - start
-            let count = min(Self.maxWindowFrames, remaining)
-            if count < KaldiFbankExtractor.minFrames {
-                // 尾部不足 20 帧时回退取最后 200 帧补足
-                let tailStart = max(0, totalFrames - Self.maxWindowFrames)
-                let tailCount = totalFrames - tailStart
-                if tailStart != start,
-                   let emb = runInferenceOnFbankSlice(fb.features, startFrame: tailStart, frameCount: tailCount) {
-                    for i in 0..<Self.embeddingDim { accum[i] += emb[i] }
-                    winCount += 1
-                }
-                break
-            }
-            if let emb = runInferenceOnFbankSlice(fb.features, startFrame: start, frameCount: count) {
+        while start + Self.fullBucketFrames <= totalFrames {
+            let slice = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: start, targetFrames: Self.fullBucketFrames)
+            if let emb = runInferenceOnBucket(slice, bucketFrames: Self.fullBucketFrames, recordMetrics: true) {
                 for i in 0..<Self.embeddingDim { accum[i] += emb[i] }
                 winCount += 1
             }
-            if start + Self.maxWindowFrames >= totalFrames { break }
+            if start + Self.fullBucketFrames == totalFrames { break }
             start += Self.windowHopFrames
+            if start + Self.fullBucketFrames > totalFrames {
+                let tailStart = totalFrames - Self.fullBucketFrames
+                if tailStart > start - Self.windowHopFrames {
+                    let tailSlice = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: tailStart, targetFrames: Self.fullBucketFrames)
+                    if let emb = runInferenceOnBucket(tailSlice, bucketFrames: Self.fullBucketFrames, recordMetrics: true) {
+                        for i in 0..<Self.embeddingDim { accum[i] += emb[i] }
+                        winCount += 1
+                    }
+                }
+                break
+            }
         }
         guard winCount > 0 else { return nil }
         return Self.l2Normalize(accum)
     }
 
-    private func runInferenceOnFbankSlice(_ features: [Float], startFrame: Int, frameCount: Int) -> [Float]? {
-        guard frameCount >= KaldiFbankExtractor.minFrames,
-              frameCount <= Self.maxWindowFrames else { return nil }
+    private static func sliceFrames(_ features: [Float], totalFrames: Int, startFrame: Int, targetFrames: Int) -> [Float] {
+        let bins = KaldiFbankExtractor.numMelBins
+        let safeStart = max(0, min(startFrame, max(0, totalFrames - targetFrames)))
+        let off = safeStart * bins
+        let count = targetFrames * bins
+        return Array(features[off..<(off + count)])
+    }
 
-        lock.lock()
+    /// 将短句（20..35 帧）循环延拓至固定 36 帧（保持真实语音谱均值与方差分布，避免零填充扭曲 StatsPool）
+    private static func fitFramesToBucket(_ features: [Float], totalFrames: Int, targetFrames: Int) -> [Float] {
+        let bins = KaldiFbankExtractor.numMelBins
+        if totalFrames >= targetFrames {
+            return sliceFrames(features, totalFrames: totalFrames, startFrame: totalFrames - targetFrames, targetFrames: targetFrames)
+        }
+        var out = [Float](repeating: 0, count: targetFrames * bins)
+        features.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let sBase = src.baseAddress, let dBase = dst.baseAddress else { return }
+                for f in 0..<targetFrames {
+                    let srcF = f % totalFrames
+                    memcpy(dBase.advanced(by: f * bins), sBase.advanced(by: srcF * bins), bins * MemoryLayout<Float>.size)
+                }
+            }
+        }
+        return out
+    }
+
+    private func runInferenceOnBucket(_ features: [Float], bucketFrames: Int, recordMetrics: Bool) -> [Float]? {
+        let bins = KaldiFbankExtractor.numMelBins
+        guard bucketFrames >= KaldiFbankExtractor.minFrames,
+              bucketFrames <= Self.maxWindowFrames,
+              features.count >= bucketFrames * bins else { return nil }
+
+        loadLock.lock()
         let model = self.mlModel
-        lock.unlock()
+        loadLock.unlock()
         guard let model else { return nil }
 
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
+
         do {
-            let multi = try MLMultiArray(
-                shape: [1, NSNumber(value: frameCount), NSNumber(value: KaldiFbankExtractor.numMelBins)],
-                dataType: .float32
-            )
-            let elemCount = frameCount * KaldiFbankExtractor.numMelBins
-            let srcOffset = startFrame * KaldiFbankExtractor.numMelBins
+            let multi: MLMultiArray
+            if let existing = cachedInputs[bucketFrames] {
+                multi = existing
+            } else {
+                let created = try MLMultiArray(
+                    shape: [1, NSNumber(value: bucketFrames), NSNumber(value: bins)],
+                    dataType: .float32
+                )
+                cachedInputs[bucketFrames] = created
+                multi = created
+            }
+
+            let elemCount = bucketFrames * bins
             let s1 = multi.strides[1].intValue
             let s2 = multi.strides[2].intValue
             let dstPtr = multi.dataPointer.assumingMemoryBound(to: Float.self)
             features.withUnsafeBufferPointer { buf in
                 guard let base = buf.baseAddress else { return }
-                if s2 == 1 && s1 == KaldiFbankExtractor.numMelBins {
-                    memcpy(dstPtr, base.advanced(by: srcOffset), elemCount * MemoryLayout<Float>.size)
+                if s2 == 1 && s1 == bins {
+                    memcpy(dstPtr, base, elemCount * MemoryLayout<Float>.size)
                 } else {
-                    for f in 0..<frameCount {
-                        let rowSrc = srcOffset + f * KaldiFbankExtractor.numMelBins
+                    for f in 0..<bucketFrames {
+                        let rowSrc = f * bins
                         let rowDst = f * s1
-                        for b in 0..<KaldiFbankExtractor.numMelBins {
+                        for b in 0..<bins {
                             dstPtr[rowDst + b * s2] = base[rowSrc + b]
                         }
                     }
                 }
             }
 
+            let t0 = CACurrentMediaTime()
             let provider = try MLDictionaryFeatureProvider(dictionary: [
                 "fbank": MLFeatureValue(multiArray: multi)
             ])
             let output = try model.prediction(from: provider)
+            let inferMs = (CACurrentMediaTime() - t0) * 1000.0
+
+            if recordMetrics {
+                metrics.lastInferenceMs = inferMs
+                metrics.lastBucketFrames = bucketFrames
+                metrics.totalInferences &+= 1
+            }
+
             guard let embArray = output.featureValue(for: "embedding")?.multiArrayValue,
                   embArray.count >= Self.embeddingDim else {
                 return nil
             }
             var vec = [Float](repeating: 0, count: Self.embeddingDim)
-            for i in 0..<Self.embeddingDim {
-                let v = embArray[i].floatValue
-                if !v.isFinite { return nil }
-                vec[i] = v
+            if embArray.dataType == .float32 && embArray.strides.last?.intValue == 1 {
+                let srcPtr = embArray.dataPointer.assumingMemoryBound(to: Float.self)
+                for i in 0..<Self.embeddingDim {
+                    let v = srcPtr[i]
+                    if !v.isFinite { return nil }
+                    vec[i] = v
+                }
+            } else {
+                for i in 0..<Self.embeddingDim {
+                    let v = embArray[i].floatValue
+                    if !v.isFinite { return nil }
+                    vec[i] = v
+                }
             }
             return Self.l2Normalize(vec)
         } catch {
@@ -539,7 +690,7 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
     }
 }
 
-// MARK: - 实时音频流声纹门禁（挂在 RealtimeAudioPipeline 30ms 切片链路，零 MainActor 阻塞）
+// MARK: - 实时音频流异步声纹门禁（独立后台 verifyQueue，零音频/播放队列阻塞 + 严格 FIFO 顺序保证）
 
 final class SpeakerVerificationGate: @unchecked Sendable {
     private enum GateState {
@@ -549,37 +700,59 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         case blockedOther
     }
 
+    private enum VerifyReason {
+        case initialOnset
+        case shortUtteranceEnd
+        case periodicPassRecheck
+        case blockedSwitchCheck
+    }
+
     private let model: SpeakerCAMPPModel
     private let configLock = NSLock()
     private let stateLock = NSLock()
+    /// 专用后台声纹推理队列，彻底与麦克风采集队列和 TTS 播放队列解耦
+    private let verifyQueue = DispatchQueue(label: "cc.nooh.agy.voiceprint.verify", qos: .userInitiated)
 
     private var enabled: Bool = false
     private var threshold: Float = 0.60
     private var graceWindowSeconds: CFTimeInterval = 6.0
     private var profile: VoiceprintProfile? = nil
+    private var isAssistantSpeaking: Bool = false
 
-    // 实时门控状态（由 stateLock 保护，音频串行队列与会话复位均线程安全）
+    // 实时门控状态（由 stateLock 保护）
     private var state: GateState = .gatedIdle
+    private var sessionGeneration: UInt64 = 0
+    private var isInferenceInFlight: Bool = false
     private var speechWindow16k: [Float] = []
+    private var preRollChunks: [Data] = []
     private var pendingChunks: [Data] = []
+    /// 异步验证通过后待首发的有序预缓冲（通过 drainReadyBurst + processChunk 联合保证严格 FIFO 零乱序）
+    private var readyBurstChunks: [Data] = []
+    private var readyBurstNormLevel: Float = 0.1
     private var trailingSilenceChunks: Int = 0
     private var chunksSinceLastVerify: Int = 0
     private var lastVerifiedTime: CFTimeInterval = 0
 
-    /// 30ms 切片本地人声能量门槛（normLevel 已缩放 4.5x）
-    private let speechNormLevelThreshold: Float = 0.042
-    /// 首次判定所需最小有效语音样本数（480ms @ 16kHz = 7680 样本 / 46 Fbank 帧，兼顾低延迟与稳定识别）
-    private let minVerifySamples16k: Int = 7680
-    /// 滚动滑动窗口上限（1.6s @ 16kHz = 25600 样本）
-    private let maxWindowSamples16k: Int = 25600
-    /// 预缓冲原始 PCM 切片上限（最多 32 片 ≈ 960ms，避免句首被截断）
-    private let maxPendingChunks: Int = 32
+    /// 30ms 切片本地能量双门槛（滞回防抖：AI 安静时灵敏捕获自然语速，AI 播报时略微抬高防残余回声误触发）
+    private let onsetNormThresholdIdle: Float = 0.026
+    private let onsetNormThresholdDuringPlayback: Float = 0.045
+    private let sustainNormThreshold: Float = 0.016
+    /// 首次判定窗口（375ms @ 16kHz = 6000 样本，精准对应预热固定桶 T=36 帧，较旧版 480ms 高门槛缩短约 350~500ms）
+    private let minVerifySamples16k: Int = 6000
+    /// 滚动滑动窗口上限（1.2s @ 16kHz = 19200 样本）
+    private let maxWindowSamples16k: Int = 19200
+    /// 句首静音前导环形缓存（6 × 30ms = 180ms，避免吞掉开头清辅音并给 server_vad 提供干净前导静音）
+    private let maxPreRollChunks: Int = 6
+    /// 预缓冲原始 PCM 切片上限（最多 36 片 ≈ 1.08s）
+    private let maxPendingChunks: Int = 36
     /// 机主说完后透传尾静音切片数（36 × 30ms ≈ 1.08s，确保远端 server_vad 顺利完成断句）
     private let trailingSilencePassLimit: Int = 36
-    /// 拦截他人声音后的静音复位切片数（12 × 30ms ≈ 360ms）
-    private let blockedSilenceResetLimit: Int = 12
+    /// 拦截他人声音后的静音复位切片数（10 × 30ms ≈ 300ms）
+    private let blockedSilenceResetLimit: Int = 10
 
-    var onVerificationEvent: ((Bool, Float) -> Void)?
+    var onVerificationEvent: ((Bool, Float, SpeakerInferenceMetrics) -> Void)?
+    /// 当后台 verifyQueue 放行待发音频时通知音频采集队列立刻拉取发送（无需等下一个 30ms 切片）
+    var onAsyncWakeup: (() -> Void)?
 
     init(model: SpeakerCAMPPModel) {
         self.model = model
@@ -594,9 +767,16 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         configLock.unlock()
     }
 
+    func setAssistantSpeaking(_ speaking: Bool) {
+        configLock.lock()
+        self.isAssistantSpeaking = speaking
+        configLock.unlock()
+    }
+
     /// 复位单轮语音门控状态（保留宽限期时间戳）
     func reset() {
         stateLock.lock()
+        sessionGeneration &+= 1
         resetTurnLocked()
         stateLock.unlock()
     }
@@ -604,15 +784,19 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     /// 新通话开始/结束时彻底复位（含清空宽限期时间戳）
     func resetSession() {
         stateLock.lock()
+        sessionGeneration &+= 1
         resetTurnLocked()
+        preRollChunks.removeAll(keepingCapacity: true)
         lastVerifiedTime = 0
         stateLock.unlock()
     }
 
     private func resetTurnLocked() {
         state = .gatedIdle
+        isInferenceInFlight = false
         speechWindow16k.removeAll(keepingCapacity: true)
         pendingChunks.removeAll(keepingCapacity: true)
+        readyBurstChunks.removeAll(keepingCapacity: true)
         trailingSilenceChunks = 0
         chunksSinceLastVerify = 0
     }
@@ -626,15 +810,28 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         return [combined]
     }
 
-    /// 处理每个 30ms 麦克风 PCM16 切片：
-    /// - 门禁关闭或未注册时直接原样透传；
-    /// - 门禁开启时，仅授权机主声音通过（含句首完整预缓冲），相似度低于阈值的他人声音直接丢弃不发送给 server_vad
+    /// 供采集队列在收到 onAsyncWakeup 时拉取已通过声纹校验的预缓冲语音（与 processChunk 共享 stateLock，保证严格 FIFO）
+    func drainReadyBurst() -> (chunks: [Data], normLevel: Float)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !readyBurstChunks.isEmpty else { return nil }
+        let burst = Self.mergeChunks(readyBurstChunks)
+        let lvl = readyBurstNormLevel
+        readyBurstChunks.removeAll(keepingCapacity: true)
+        return (burst, lvl)
+    }
+
+    /// 非阻塞处理每个 30ms 麦克风 PCM16 切片（< 0.05ms，绝不在音频采集队列同步跑 Core ML 推理）：
+    /// - 门禁关闭或未注册时零拷贝原样透传；
+    /// - 门禁开启时，句首缓冲达 375ms 即异步投递至 verifyQueue（固定桶 T=36），通过后立即合并放行（含 180ms 句首 pre-roll），
+    ///   后续切片直通零延迟；旁人声音直接丢弃绝不发送给 server_vad。
     func processChunk(_ pcm16Chunk: Data, sampleRate: Double, normLevel: Float) -> [Data] {
         configLock.lock()
         let isGateActive = self.enabled
         let curThreshold = self.threshold
         let curGrace = self.graceWindowSeconds
         let curProfile = self.profile
+        let aiSpeaking = self.isAssistantSpeaking
         configLock.unlock()
 
         guard isGateActive, let prof = curProfile, prof.isValid else {
@@ -645,127 +842,124 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         defer { stateLock.unlock() }
 
         let now = CACurrentMediaTime()
-        let isSpeech = normLevel >= speechNormLevelThreshold
-        let samples16k = isSpeech ? KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate) : []
-
+        let onsetThresh = aiSpeaking ? onsetNormThresholdDuringPlayback : onsetNormThresholdIdle
+        let isOnsetSpeech = normLevel >= onsetThresh
+        let isSustainedSpeech = normLevel >= sustainNormThreshold
         let withinGrace = (lastVerifiedTime > 0) && ((now - lastVerifiedTime) <= curGrace)
-        let effectiveThreshold = withinGrace ? max(0.45, curThreshold - 0.08) : curThreshold
+        let effectiveThreshold = withinGrace ? max(0.46, curThreshold - 0.06) : curThreshold
 
         switch state {
         case .gatedIdle:
-            guard isSpeech else {
-                // 安静环境不发送，避免环境底噪触发远端 VAD
+            guard isOnsetSpeech else {
+                // 安静环境不发送给 server_vad，同时维护 180ms pre-roll 环形缓冲防吞句首音节
+                preRollChunks.append(pcm16Chunk)
+                if preRollChunks.count > maxPreRollChunks {
+                    preRollChunks.removeFirst(preRollChunks.count - maxPreRollChunks)
+                }
                 return []
             }
             state = .pendingVerify
+            isInferenceInFlight = false
             speechWindow16k.removeAll(keepingCapacity: true)
             pendingChunks.removeAll(keepingCapacity: true)
+            readyBurstChunks.removeAll(keepingCapacity: true)
             trailingSilenceChunks = 0
             chunksSinceLastVerify = 0
-            appendToSpeechWindow(samples16k)
+
+            // 预置前导静音与首字起点
+            if !preRollChunks.isEmpty {
+                pendingChunks.append(contentsOf: preRollChunks)
+                preRollChunks.removeAll(keepingCapacity: true)
+            }
             pendingChunks.append(pcm16Chunk)
+            let samples16k = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
+            appendToSpeechWindow(samples16k)
             return []
 
         case .pendingVerify:
-            if isSpeech {
-                trailingSilenceChunks = 0
+            if pendingChunks.count < maxPendingChunks {
+                pendingChunks.append(pcm16Chunk)
+            }
+            // 在 pendingVerify 期间连贯纳入语音与极短词间间隙（<= 90ms），避免因微停顿把 375ms 拖慢到 800ms+
+            if isSustainedSpeech || trailingSilenceChunks < 3 {
+                let samples16k = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
                 appendToSpeechWindow(samples16k)
-                if pendingChunks.count < maxPendingChunks {
-                    pendingChunks.append(pcm16Chunk)
-                }
+            }
+
+            if isSustainedSpeech {
+                trailingSilenceChunks = 0
             } else {
                 trailingSilenceChunks += 1
-                if pendingChunks.count < maxPendingChunks {
-                    pendingChunks.append(pcm16Chunk)
-                }
-                // 短词结束后（静音达到 180ms）：若有效人声已满足最小推理窗，执行一次声纹比对，避免“停一下/好的”被漏判
-                if trailingSilenceChunks >= 6 {
-                    let minShortSamples = withinGrace ? 3600 : 4800 // 225ms（宽限期内）/ 300ms（严格判定）
-                    if speechWindow16k.count >= minShortSamples {
-                        if let score = evaluateWindow(against: prof) {
-                            if score >= effectiveThreshold {
-                                lastVerifiedTime = now
-                                state = .verifiedPass
-                                let burst = Self.mergeChunks(pendingChunks)
-                                pendingChunks.removeAll(keepingCapacity: true)
-                                onVerificationEvent?(true, score)
-                                return burst
-                            } else {
-                                onVerificationEvent?(false, score)
-                            }
+                // 短词说完（静音达 120ms）：若有效人声已满足 225ms~300ms 最小推理窗，立刻异步验证一次
+                if trailingSilenceChunks >= 4 {
+                    if !isInferenceInFlight {
+                        let minShortSamples = withinGrace ? 3600 : 4400
+                        if speechWindow16k.count >= minShortSamples {
+                            dispatchAsyncVerifyLocked(
+                                samples: speechWindow16k,
+                                profile: prof,
+                                threshold: effectiveThreshold,
+                                normLevel: normLevel,
+                                reason: .shortUtteranceEnd
+                            )
+                        } else {
+                            resetTurnLocked()
                         }
                     }
-                    resetTurnLocked()
                     return []
                 }
             }
 
-            if speechWindow16k.count >= minVerifySamples16k {
-                if let score = evaluateWindow(against: prof) {
-                    if score >= effectiveThreshold {
-                        lastVerifiedTime = now
-                        state = .verifiedPass
-                        trailingSilenceChunks = 0
-                        chunksSinceLastVerify = 0
-                        let burst = Self.mergeChunks(pendingChunks)
-                        pendingChunks.removeAll(keepingCapacity: true)
-                        onVerificationEvent?(true, score)
-                        return burst
-                    } else {
-                        // 相似度低于阈值：丢弃他人音频，不送入 server_vad
-                        state = .blockedOther
-                        pendingChunks.removeAll(keepingCapacity: true)
-                        trailingSilenceChunks = 0
-                        chunksSinceLastVerify = 0
-                        trimSpeechWindow(maxSamples: 6400)
-                        onVerificationEvent?(false, score)
-                        return []
-                    }
-                } else {
-                    // 模型异常兜底放行，避免用户彻底无法对话
-                    state = .verifiedPass
-                    let burst = Self.mergeChunks(pendingChunks)
-                    pendingChunks.removeAll(keepingCapacity: true)
-                    return burst
-                }
+            // 达到 375ms（精准对应 T=36 预热桶）即异步触发声纹校验，绝不阻塞采集线程
+            if speechWindow16k.count >= minVerifySamples16k && !isInferenceInFlight {
+                dispatchAsyncVerifyLocked(
+                    samples: Array(speechWindow16k.suffix(minVerifySamples16k)),
+                    profile: prof,
+                    threshold: effectiveThreshold,
+                    normLevel: normLevel,
+                    reason: .initialOnset
+                )
             }
             return []
 
         case .verifiedPass:
-            if isSpeech {
+            var out: [Data] = []
+            if !readyBurstChunks.isEmpty {
+                out.append(contentsOf: Self.mergeChunks(readyBurstChunks))
+                readyBurstChunks.removeAll(keepingCapacity: true)
+            }
+
+            if isSustainedSpeech {
                 trailingSilenceChunks = 0
+                let samples16k = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
                 appendToSpeechWindow(samples16k)
                 chunksSinceLastVerify += 1
-                // 持续说话期间每 ~450ms 复核最近 1.2s 窗口，防止他人半途抢话
-                if chunksSinceLastVerify >= 15 && speechWindow16k.count >= minVerifySamples16k {
+                // 持续长句每 ~1.5s（50 切片）在后台 verifyQueue 异步复核一次（T=80 桶），零阻塞且降低 70% 推理频次
+                if chunksSinceLastVerify >= 50 && !isInferenceInFlight && speechWindow16k.count >= 13040 {
                     chunksSinceLastVerify = 0
-                    let recentWindow = Array(speechWindow16k.suffix(19200))
-                    if let emb = model.extractEmbedding(samples16k: recentWindow) {
-                        let score = SpeakerCAMPPModel.scoreEmbedding(emb, against: prof)
-                        if score >= max(0.42, curThreshold - 0.12) {
-                            lastVerifiedTime = now
-                            onVerificationEvent?(true, score)
-                        } else {
-                            state = .blockedOther
-                            trimSpeechWindow(maxSamples: 6400)
-                            onVerificationEvent?(false, score)
-                            return []
-                        }
-                    }
+                    dispatchAsyncVerifyLocked(
+                        samples: Array(speechWindow16k.suffix(13200)),
+                        profile: prof,
+                        threshold: max(0.42, curThreshold - 0.12),
+                        normLevel: normLevel,
+                        reason: .periodicPassRecheck
+                    )
                 }
-                return [pcm16Chunk]
+                out.append(pcm16Chunk)
+                return out
             } else {
                 trailingSilenceChunks += 1
                 if trailingSilenceChunks >= trailingSilencePassLimit {
                     // 尾静音已充分送达远端 server_vad，回到门禁待命态
                     resetTurnLocked()
-                    return []
+                    return out
                 }
-                return [pcm16Chunk]
+                out.append(pcm16Chunk)
+                return out
             }
 
         case .blockedOther:
-            if !isSpeech {
+            if !isSustainedSpeech {
                 trailingSilenceChunks += 1
                 if trailingSilenceChunks >= blockedSilenceResetLimit {
                     resetTurnLocked()
@@ -773,26 +967,123 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 return []
             }
             trailingSilenceChunks = 0
+            let samples16k = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
             appendToSpeechWindow(samples16k)
             chunksSinceLastVerify += 1
-            // 他人说话后若机主紧接着开口，每 ~300ms 复核最新 0.9s 窗口实现快速切换放行
-            if chunksSinceLastVerify >= 10 && speechWindow16k.count >= minVerifySamples16k {
+            // 他人说完后若机主紧接着开口，每 ~360ms（12 切片）在后台 verifyQueue 异步复核最新 375ms 窗口（T=36 桶）
+            if chunksSinceLastVerify >= 12 && !isInferenceInFlight && speechWindow16k.count >= minVerifySamples16k {
                 chunksSinceLastVerify = 0
-                let recentWindow = Array(speechWindow16k.suffix(14400))
-                if let emb = model.extractEmbedding(samples16k: recentWindow) {
-                    let score = SpeakerCAMPPModel.scoreEmbedding(emb, against: prof)
-                    if score >= effectiveThreshold {
-                        lastVerifiedTime = now
-                        state = .verifiedPass
-                        trailingSilenceChunks = 0
-                        onVerificationEvent?(true, score)
-                        return [pcm16Chunk]
-                    } else {
-                        onVerificationEvent?(false, score)
-                    }
-                }
+                dispatchAsyncVerifyLocked(
+                    samples: Array(speechWindow16k.suffix(minVerifySamples16k)),
+                    profile: prof,
+                    threshold: effectiveThreshold,
+                    normLevel: normLevel,
+                    reason: .blockedSwitchCheck
+                )
             }
             return []
+        }
+    }
+
+    private func dispatchAsyncVerifyLocked(
+        samples: [Float],
+        profile: VoiceprintProfile,
+        threshold: Float,
+        normLevel: Float,
+        reason: VerifyReason
+    ) {
+        isInferenceInFlight = true
+        let gen = sessionGeneration
+        let modelRef = self.model
+        let wakeupRef = self.onAsyncWakeup
+
+        verifyQueue.async { [weak self] in
+            guard let self else { return }
+            let emb = modelRef.extractEmbedding(samples16k: samples, preferFixedBucket: true)
+            let metrics = modelRef.latestMetrics
+            let score: Float? = emb.map { SpeakerCAMPPModel.scoreEmbedding($0, against: profile) }
+
+            var shouldWakeup = false
+            var notifyEvent: (Bool, Float)? = nil
+
+            self.stateLock.lock()
+            guard self.sessionGeneration == gen else {
+                self.stateLock.unlock()
+                return
+            }
+            self.isInferenceInFlight = false
+            let now = CACurrentMediaTime()
+
+            switch reason {
+            case .initialOnset, .shortUtteranceEnd:
+                guard self.state == .pendingVerify else { break }
+                if let s = score {
+                    if s >= threshold {
+                        self.lastVerifiedTime = now
+                        self.state = .verifiedPass
+                        self.chunksSinceLastVerify = 0
+                        if reason == .initialOnset {
+                            self.trailingSilenceChunks = 0
+                        }
+                        self.readyBurstChunks = self.pendingChunks
+                        self.readyBurstNormLevel = normLevel
+                        self.pendingChunks.removeAll(keepingCapacity: true)
+                        shouldWakeup = !self.readyBurstChunks.isEmpty
+                        notifyEvent = (true, s)
+                    } else {
+                        // 相似度低于阈值：直接丢弃他人语音，绝不送入 server_vad
+                        if reason == .shortUtteranceEnd {
+                            self.resetTurnLocked()
+                        } else {
+                            self.state = .blockedOther
+                            self.pendingChunks.removeAll(keepingCapacity: true)
+                            self.trailingSilenceChunks = 0
+                            self.chunksSinceLastVerify = 0
+                            self.trimSpeechWindow(maxSamples: 4800)
+                        }
+                        notifyEvent = (false, s)
+                    }
+                } else {
+                    // 模型异常兜底放行，避免用户彻底无法对话
+                    self.state = .verifiedPass
+                    self.readyBurstChunks = self.pendingChunks
+                    self.readyBurstNormLevel = normLevel
+                    self.pendingChunks.removeAll(keepingCapacity: true)
+                    shouldWakeup = !self.readyBurstChunks.isEmpty
+                }
+
+            case .periodicPassRecheck:
+                guard self.state == .verifiedPass, let s = score else { break }
+                if s >= threshold {
+                    self.lastVerifiedTime = now
+                    notifyEvent = (true, s)
+                } else {
+                    self.state = .blockedOther
+                    self.readyBurstChunks.removeAll(keepingCapacity: true)
+                    self.trimSpeechWindow(maxSamples: 4800)
+                    notifyEvent = (false, s)
+                }
+
+            case .blockedSwitchCheck:
+                guard self.state == .blockedOther, let s = score else { break }
+                if s >= threshold {
+                    self.lastVerifiedTime = now
+                    self.state = .verifiedPass
+                    self.trailingSilenceChunks = 0
+                    self.chunksSinceLastVerify = 0
+                    notifyEvent = (true, s)
+                } else {
+                    notifyEvent = (false, s)
+                }
+            }
+            self.stateLock.unlock()
+
+            if shouldWakeup {
+                wakeupRef?()
+            }
+            if let ev = notifyEvent {
+                self.onVerificationEvent?(ev.0, ev.1, metrics)
+            }
         }
     }
 
@@ -806,11 +1097,6 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         if speechWindow16k.count > maxSamples {
             speechWindow16k.removeFirst(speechWindow16k.count - maxSamples)
         }
-    }
-
-    private func evaluateWindow(against profile: VoiceprintProfile) -> Float? {
-        guard let emb = model.extractEmbedding(samples16k: speechWindow16k) else { return nil }
-        return SpeakerCAMPPModel.scoreEmbedding(emb, against: profile)
     }
 }
 
@@ -838,6 +1124,7 @@ final class SpeakerVerificationManager: ObservableObject {
     @Published private(set) var profile: VoiceprintProfile? = nil
     @Published private(set) var isModelReady: Bool = false
     @Published private(set) var modelLoadError: String? = nil
+    @Published private(set) var inferenceMetrics = SpeakerInferenceMetrics()
 
     // 实时通话门禁运行态反馈
     @Published private(set) var lastRealtimeScore: Float? = nil
@@ -932,11 +1219,13 @@ final class SpeakerVerificationManager: ObservableObject {
             self.config.enabled = false
         }
 
-        self.realtimeGate.onVerificationEvent = { [weak self] passed, score in
+        self.realtimeGate.onVerificationEvent = { [weak self] passed, score, metrics in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.lastRealtimeScore = score
                 self.lastRealtimePassed = passed
+                self.inferenceMetrics = metrics
+                self.isModelReady = true
                 if !passed {
                     self.filteredNonOwnerCount += 1
                     self.lastFilteredAt = Date()
@@ -947,15 +1236,17 @@ final class SpeakerVerificationManager: ObservableObject {
         syncGateConfiguration()
     }
 
-    func preloadModelInBackground() {
+    func preloadModelInBackground(priority: TaskPriority = .userInitiated) {
         let engine = self.inferenceEngine
-        Task.detached(priority: .utility) { [weak self] in
-            let ok = engine.preloadIfNeeded()
+        Task.detached(priority: priority) { [weak self] in
+            let ok = engine.preloadAndWarmup()
             let err = engine.lastLoadError
+            let m = engine.latestMetrics
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isModelReady = ok
                 self.modelLoadError = err
+                self.inferenceMetrics = m
             }
         }
     }
@@ -1092,10 +1383,12 @@ final class SpeakerVerificationManager: ObservableObject {
                 createdAt: Date()
             )
 
+            let metrics = engine.latestMetrics
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isProcessingEmbedding = false
                 self.isModelReady = true
+                self.inferenceMetrics = metrics
                 // 一致性体检：若与已有模板差异过大，仍录入但提示可能不是同一人或噪声过高
                 var consistencyNote = ""
                 if !self.draftTemplates.isEmpty {
@@ -1209,9 +1502,11 @@ final class SpeakerVerificationManager: ObservableObject {
             let msg = passed
                 ? "验证通过（机主）· 相似度 \(String(format: "%.2f", score)) ≥ 阈值 \(String(format: "%.2f", thresh))"
                 : "已拦截（非机主）· 相似度 \(String(format: "%.2f", score)) < 阈值 \(String(format: "%.2f", thresh))"
+            let metrics = engine.latestMetrics
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isProcessingEmbedding = false
+                self.inferenceMetrics = metrics
                 self.liveTestResult = (passed, score, msg)
                 UINotificationFeedbackGenerator().notificationOccurred(passed ? .success : .warning)
             }

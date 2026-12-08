@@ -332,9 +332,17 @@ private final class RealtimeWSDelegate: NSObject, URLSessionWebSocketDelegate, @
 // MARK: - 全双工 PCM16 音频引擎（防自我重启死循环 + VPIO 硬件 AEC 自愈降级 + 单声道提取 + 奇数字节安全）
 
 private final class RealtimeAudioPipeline: @unchecked Sendable {
+    /// 麦克风采集与音频引擎生命周期队列（绝不执行 Core ML 推理）
     private let queue = DispatchQueue(label: "cc.nooh.agy.realtime.audio", qos: .userInteractive)
+    /// 独立下行 TTS 播放调度队列（与采集/声纹推理彻底隔离，消除播放卡顿与串行等待）
+    private let playbackQueue = DispatchQueue(label: "cc.nooh.agy.realtime.playback", qos: .userInteractive)
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
+
+    // 以下播放态仅在 playbackQueue 读写，与采集队列零锁争用
+    private var playbackEngine: AVAudioEngine?
+    private var playbackPlayerNode: AVAudioPlayerNode?
+    private var playbackRunning: Bool = false
 
     private var targetSampleRate: Double = 24000
     private var preferSpeaker: Bool = true
@@ -398,14 +406,31 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.targetSampleRate = Double(max(8000, min(48000, sampleRate)))
             self.preferSpeaker = preferSpeaker
             self.chunkByteThreshold = max(960, Int(self.targetSampleRate * 0.03) * 2)
-            self.prebufferThresholdFrames = max(480, Int(self.targetSampleRate * 0.04))
+            let prebufFrames = max(480, Int(self.targetSampleRate * 0.04))
+            self.speakerGate?.onAsyncWakeup = nil
             self.speakerGate = speakerGate
             self.speakerGate?.resetSession()
+            let currentGen = self.startGeneration
+            self.speakerGate?.onAsyncWakeup = { [weak self] in
+                guard let self else { return }
+                self.queue.async { [weak self] in
+                    guard let self, self.startGeneration == currentGen,
+                          self.isRunning, !self.isInterrupted, !self.isMuted,
+                          let gate = self.speakerGate,
+                          let ready = gate.drainReadyBurst() else { return }
+                    for outChunk in ready.chunks {
+                        self.onMicChunk?(outChunk, ready.normLevel)
+                    }
+                }
+            }
             self.onMicChunk = onMicChunk
-            self.onPlaybackLevel = onPlaybackLevel
-            self.onPlaybackFinished = onPlaybackFinished
             self.onRouteChanged = onRouteChanged
             self.onAudioError = onAudioError
+            self.playbackQueue.sync {
+                self.prebufferThresholdFrames = prebufFrames
+                self.onPlaybackLevel = onPlaybackLevel
+                self.onPlaybackFinished = onPlaybackFinished
+            }
             self.installSessionObserversIfNeeded()
             self.startEngineLocked(gen: self.startGeneration)
         }
@@ -431,7 +456,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
     /// 新回复开始时复位播报流预缓冲状态
     func beginAssistantAudioTurn() {
-        queue.async { [weak self] in
+        playbackQueue.async { [weak self] in
             guard let self else { return }
             self.turnAudioStreamDone = false
             self.pcmCarryByte = nil
@@ -445,7 +470,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
     /// 服务端通知 response.output_audio.done：立即把剩余不足 80ms 的尾包全部排入播放
     func markAssistantAudioStreamDone() {
-        queue.async { [weak self] in
+        playbackQueue.async { [weak self] in
             guard let self else { return }
             self.turnAudioStreamDone = true
             self.pcmCarryByte = nil
@@ -460,8 +485,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
     func enqueuePCM16Output(_ incoming: Data) {
         guard !incoming.isEmpty else { return }
-        queue.async { [weak self] in
-            guard let self, self.isRunning, !self.isInterrupted,
+        playbackQueue.async { [weak self] in
+            guard let self, self.playbackRunning,
                   let playFmt = self.playbackFloatFormat else { return }
 
             // 奇数字节跨包拼接 + 非对齐安全读取，杜绝 bindMemory Fatal Trap 与相位错位白噪
@@ -510,7 +535,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     }
 
     func interruptPlayback() {
-        queue.async { [weak self] in
+        playbackQueue.async { [weak self] in
             guard let self else { return }
             self.playbackGeneration &+= 1
             self.scheduledBuffers = 0
@@ -519,10 +544,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.prebufferedFrames = 0
             self.hasStartedTurnPlayback = false
             self.turnAudioStreamDone = false
-            if let player = self.playerNode {
+            if let player = self.playbackPlayerNode {
                 player.stop()
                 player.reset()
-                if self.isRunning && !self.isInterrupted && (self.engine?.isRunning == true) {
+                if self.playbackRunning && (self.playbackEngine?.isRunning == true) {
                     player.play()
                 }
             }
@@ -538,13 +563,16 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.isInterrupted = false
             self.removeAllObservers()
             self.stopEngineLocked(deactivateSession: true)
+            self.speakerGate?.onAsyncWakeup = nil
             self.speakerGate?.resetSession()
             self.speakerGate = nil
             self.onMicChunk = nil
-            self.onPlaybackLevel = nil
-            self.onPlaybackFinished = nil
             self.onRouteChanged = nil
             self.onAudioError = nil
+            self.playbackQueue.sync {
+                self.onPlaybackLevel = nil
+                self.onPlaybackFinished = nil
+            }
         }
     }
 
@@ -580,7 +608,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     }
 
     private func scheduleOneBufferLocked(_ buffer: AVAudioPCMBuffer, rms: Float) {
-        guard isRunning, !isInterrupted, let eng = engine, let player = playerNode else { return }
+        guard playbackRunning, let eng = playbackEngine, let player = playbackPlayerNode else { return }
         if !eng.isRunning {
             do {
                 try eng.start()
@@ -600,7 +628,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         scheduledBuffers += 1
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
-            self.queue.async {
+            self.playbackQueue.async {
                 guard self.playbackGeneration == gen else { return }
                 self.scheduledBuffers = max(0, self.scheduledBuffers - 1)
                 if self.scheduledBuffers == 0 {
@@ -687,7 +715,6 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 return
             }
             pcm16Format = pcmFmt
-            playbackFloatFormat = floatFmt
 
             // 每次启动新建干净的 AVAudioEngine，彻底避开 engine.reset() 遗留的 VPIO 脏状态
             let eng = AVAudioEngine()
@@ -736,6 +763,12 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             engine = eng
             playerNode = player
             isRunning = true
+            playbackQueue.sync {
+                self.playbackEngine = eng
+                self.playbackPlayerNode = player
+                self.playbackFloatFormat = floatFmt
+                self.playbackRunning = true
+            }
             lastEngineStartTime = CACurrentMediaTime()
             installEngineConfigObserver(for: eng)
 
@@ -874,22 +907,28 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             NotificationCenter.default.removeObserver(o)
             configChangeObserver = nil
         }
-        playbackGeneration &+= 1
-        scheduledBuffers = 0
-        pcmCarryByte = nil
-        prebufferQueue.removeAll(keepingCapacity: false)
-        prebufferedFrames = 0
-        hasStartedTurnPlayback = false
-        turnAudioStreamDone = false
+        playbackQueue.sync {
+            self.playbackRunning = false
+            self.playbackGeneration &+= 1
+            self.scheduledBuffers = 0
+            self.pcmCarryByte = nil
+            self.prebufferQueue.removeAll(keepingCapacity: false)
+            self.prebufferedFrames = 0
+            self.hasStartedTurnPlayback = false
+            self.turnAudioStreamDone = false
+            if let player = self.playbackPlayerNode {
+                player.stop()
+                player.reset()
+            }
+            self.playbackPlayerNode = nil
+            self.playbackEngine = nil
+            self.playbackFloatFormat = nil
+        }
         micBuffer.removeAll(keepingCapacity: false)
         converter = nil
 
         if let eng = engine {
             eng.inputNode.removeTap(onBus: 0)
-            if let player = playerNode {
-                player.stop()
-                player.reset()
-            }
             if eng.isRunning {
                 eng.stop()
             }
@@ -960,14 +999,17 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     if type == .began {
                         self.cancelScheduledRestartsLocked()
                         self.isInterrupted = true
-                        self.playbackGeneration &+= 1
-                        self.scheduledBuffers = 0
-                        self.prebufferQueue.removeAll(keepingCapacity: true)
-                        self.prebufferedFrames = 0
-                        self.hasStartedTurnPlayback = false
-                        if let player = self.playerNode {
-                            player.stop()
-                            player.reset()
+                        self.playbackQueue.sync {
+                            self.playbackRunning = false
+                            self.playbackGeneration &+= 1
+                            self.scheduledBuffers = 0
+                            self.prebufferQueue.removeAll(keepingCapacity: true)
+                            self.prebufferedFrames = 0
+                            self.hasStartedTurnPlayback = false
+                            if let player = self.playbackPlayerNode {
+                                player.stop()
+                                player.reset()
+                            }
                         }
                         if let eng = self.engine, eng.isRunning {
                             eng.pause()
@@ -1327,9 +1369,12 @@ final class RealtimeVoiceManager: ObservableObject {
         boundSessionTitle = context?.sessionTitle ?? appState.currentSession.map { appState.title(of: $0) }
         phase = .connecting
 
-        // 先停止普通听写/朗读，避免音频会话冲突
+        // 先停止普通听写/朗读，避免音频会话冲突；若开启声纹门禁，立刻在后台并行预热 Core ML（与权限/建连完全重叠）
         SpeechManager.shared.stopSpeaking()
         SpeechManager.shared.cancelRecording()
+        if SpeakerVerificationManager.shared.isEffectivelyActive {
+            SpeakerVerificationManager.shared.preloadModelInBackground(priority: .userInitiated)
+        }
 
         let micGranted = await requestMicPermission()
         guard connectionEpoch == epoch, !Task.isCancelled else { return }
@@ -1378,8 +1423,9 @@ final class RealtimeVoiceManager: ObservableObject {
         callStartedAt = Date()
 
         SpeakerVerificationManager.shared.resetRealtimeStats()
+        SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
         if SpeakerVerificationManager.shared.isEffectivelyActive {
-            SpeakerVerificationManager.shared.preloadModelInBackground()
+            SpeakerVerificationManager.shared.preloadModelInBackground(priority: .userInitiated)
         }
 
         openWebSocketConnection(epoch: epoch, isReconnect: false)
@@ -1459,7 +1505,10 @@ final class RealtimeVoiceManager: ObservableObject {
                             pipelineRef.enqueuePCM16Output(pcm)
                             await MainActor.run { [weak self] in
                                 guard let self, self.connectionEpoch == epoch else { return }
-                                self.isAudioPlaying = true
+                                if !self.isAudioPlaying {
+                                    self.isAudioPlaying = true
+                                    SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(true)
+                                }
                                 if self.activeAgentStep == nil && self.phase != .speaking {
                                     self.phase = .speaking
                                 }
@@ -1559,6 +1608,7 @@ final class RealtimeVoiceManager: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionEpoch == epoch else { return }
                     self.isAudioPlaying = false
+                    SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
                     if self.activeAgentStep == nil && !self.isResponseInProgress && self.phase == .speaking {
                         self.phase = .listening
                     }
@@ -1724,6 +1774,7 @@ final class RealtimeVoiceManager: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
 
         isAudioPlaying = false
+        SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
         isResponseInProgress = false
         activeResponseId = nil
         toolsTemporarilyStrippedForTurn2 = false
@@ -1760,6 +1811,7 @@ final class RealtimeVoiceManager: ObservableObject {
         }
         audioPipeline.interruptPlayback()
         isAudioPlaying = false
+        SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
         activeAssistantCaptionId = nil
         sendJSON(["type": "response.cancel"])
         restoreToolsAfterTurn2IfNeeded()

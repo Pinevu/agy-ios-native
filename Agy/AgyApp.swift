@@ -8,6 +8,9 @@ final class AgyAppDelegate: NSObject, UIApplicationDelegate {
     ) -> Bool {
         Task { @MainActor in
             LocalNotificationManager.shared.configureDelegate()
+            if SpeakerVerificationManager.shared.isEffectivelyActive {
+                SpeakerVerificationManager.shared.preloadModelInBackground(priority: .utility)
+            }
         }
         return true
     }
