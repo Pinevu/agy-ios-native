@@ -17,6 +17,9 @@ struct FloatingVoiceCallView: View {
     @State private var pillSize: CGSize = CGSize(width: 158, height: 46)
 
     private var accentColors: [Color] {
+        if live.pendingAgentDispatch != nil {
+            return [Color(red: 1.0, green: 0.74, blue: 0.24), Color(red: 0.96, green: 0.48, blue: 0.16)]
+        }
         if live.isMuted {
             return [Color(red: 0.88, green: 0.24, blue: 0.28), Color(red: 0.62, green: 0.14, blue: 0.22)]
         }
@@ -39,6 +42,7 @@ struct FloatingVoiceCallView: View {
     }
 
     private var statusDotColor: Color {
+        if live.pendingAgentDispatch != nil { return Color(red: 1.0, green: 0.78, blue: 0.26) }
         if live.isMuted { return .red }
         switch live.phase {
         case .listening: return .green
@@ -266,7 +270,10 @@ struct FloatingVoiceCallView: View {
 
     @ViewBuilder
     private var orbGlyph: some View {
-        if live.isMuted {
+        if live.pendingAgentDispatch != nil {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 12, weight: .semibold))
+        } else if live.isMuted {
             Image(systemName: "mic.slash.fill")
                 .font(.system(size: 11.5, weight: .semibold))
         } else if case .connecting = live.phase {

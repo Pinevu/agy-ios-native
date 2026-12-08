@@ -1198,6 +1198,7 @@ final class RealtimeVoiceManager: ObservableObject {
     private var userSpokeSincePendingDispatch = false
     private var lastUserTranscriptSincePending: String = ""
     private var pendingDispatchExpireTask: Task<Void, Never>? = nil
+    private var cancelResponseFallbackTask: Task<Void, Never>? = nil
     private var activeAssistantCaptionId: UUID? = nil
     private var pendingContextSummary: String = ""
     private var sessionUpdateSent = false
@@ -1240,6 +1241,13 @@ final class RealtimeVoiceManager: ObservableObject {
     func syncRuntimePreferencesFromConfig() {
         preferSpeaker = config.preferSpeaker
         showCaptions = config.showCaptionsByDefault
+        if !config.confirmBeforeDispatch {
+            clearPendingAgentDispatchState()
+        }
+        if phase.isActiveSession && sessionUpdateSent {
+            audioPipeline.setPreferSpeaker(preferSpeaker)
+            sendSessionUpdate(flavor: protocolFlavor, epoch: connectionEpoch)
+        }
     }
 
     // MARK: - 动态拉取模型列表 & 连通性探测（P0-6: 杜绝超时死锁，精确捕获 HTTP 错误码）
@@ -1794,6 +1802,8 @@ final class RealtimeVoiceManager: ObservableObject {
     private func teardownConnectionOnly(keepAudioRunning: Bool) {
         handshakeFallbackTask?.cancel()
         handshakeFallbackTask = nil
+        cancelResponseFallbackTask?.cancel()
+        cancelResponseFallbackTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         receiveTask?.cancel()
@@ -1854,9 +1864,11 @@ final class RealtimeVoiceManager: ObservableObject {
         config.showCaptionsByDefault = showCaptions
     }
 
-    /// 手动打断当前语音播报（P1-3: 标记当前 response_id 已取消，丢弃在途残包）
+    /// 手动打断当前语音播报（P1-3: 标记当前 response_id 已取消，丢弃在途残包；含非标准网关 response.done 兜底）
     func interruptNow() {
-        if let rid = activeResponseId {
+        let epoch = connectionEpoch
+        let cancelledRid = activeResponseId
+        if let rid = cancelledRid {
             transportGuard.markResponseCancelled(rid)
         }
         audioPipeline.interruptPlayback()
@@ -1864,6 +1876,30 @@ final class RealtimeVoiceManager: ObservableObject {
         SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
         activeAssistantCaptionId = nil
         sendJSON(["type": "response.cancel"])
+
+        cancelResponseFallbackTask?.cancel()
+        cancelResponseFallbackTask = nil
+        if isResponseInProgress {
+            cancelResponseFallbackTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard let self, !Task.isCancelled, self.connectionEpoch == epoch else { return }
+                // 兜底：部分非标准网关在 response.cancel 后不补发 response.done，避免 pendingToolOutputs 永久排队
+                if self.isResponseInProgress && self.activeResponseId == cancelledRid {
+                    self.isResponseInProgress = false
+                    self.activeResponseId = nil
+                    self.cancelResponseFallbackTask = nil
+                    if !self.pendingToolOutputs.isEmpty {
+                        self.flushPendingToolOutputsIfReady()
+                    } else {
+                        self.restoreToolsAfterTurn2IfNeeded()
+                        if !self.isAudioPlaying && self.activeAgentStep == nil && self.phase.isActiveSession {
+                            self.phase = .listening
+                        }
+                    }
+                }
+            }
+        }
+
         restoreToolsAfterTurn2IfNeeded()
         if activeAgentStep == nil && phase.isActiveSession {
             phase = .listening
@@ -1928,15 +1964,81 @@ final class RealtimeVoiceManager: ObservableObject {
         lastUserTranscriptSincePending = ""
     }
 
+    private static func containsWholeEnglishWord(_ word: String, in text: String) -> Bool {
+        let pattern = "(?<![a-z0-9])" + NSRegularExpression.escapedPattern(for: word) + "(?![a-z0-9])"
+        return text.range(of: pattern, options: .regularExpression) != nil
+    }
+
     private static func looksLikeCancellation(_ text: String) -> Bool {
         let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
-        let confirmHits = ["确认", "可以", "好的", "执行", "派发", "开始", "同意", "去查", "继续", "ok", "yes", "confirm"]
-        if confirmHits.contains(where: { lower.contains($0) }) {
+        // 双重否定（如“别取消 / 不要取消 / 不用取消”）不视为取消
+        let keepOverrides = ["不要取消", "别取消", "不用取消", "don't cancel", "do not cancel"]
+        if keepOverrides.contains(where: { lower.contains($0) }) {
             return false
         }
-        let cancelHits = ["取消", "算了", "不用", "不要", "别派", "别查", "别执行", "不查了", "不做了", "停下", "cancel", "no"]
-        return cancelHits.contains(where: { lower.contains($0) })
+        // 优先匹配明确的中文否定/取消短语，避免“别执行 / 取消派发 / 不可以”被确认词抢先误判
+        let cancelZhHits = [
+            "取消", "算了", "不用", "不要", "不可以", "不行", "别派", "别查",
+            "别执行", "别做", "别弄", "别发", "不查了", "不做了", "不派",
+            "停下", "先别", "先不", "放弃"
+        ]
+        if cancelZhHits.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        let cancelEnWords = ["cancel", "abort", "stop", "nevermind", "never mind", "don't", "do not", "nope", "no"]
+        return cancelEnWords.contains(where: { containsWholeEnglishWord($0, in: lower) })
+    }
+
+    private static func looksLikeConfirmation(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty, !looksLikeCancellation(lower) else { return false }
+
+        let stripped = lower.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let exactShortConfirms: Set<String> = [
+            "好", "行", "嗯", "对", "中", "妥", "是的", "可以", "确认",
+            "同意", "执行", "派发", "查吧", "继续", "开始", "好的", "好呀", "好吧",
+            "ok", "okay", "yes", "yeah", "yep", "sure", "confirm", "confirmed", "go"
+        ]
+        if exactShortConfirms.contains(stripped) {
+            return true
+        }
+
+        let confirmZhSubstrings = [
+            "确认", "可以", "好的", "好呀", "好吧", "行啊", "行吧", "没问题",
+            "同意", "去查", "查吧", "派发吧", "执行吧", "开始吧", "继续吧",
+            "没错", "是的", "嗯嗯", "嗯，", "嗯,", "搞吧", "发吧"
+        ]
+        if confirmZhSubstrings.contains(where: { lower.contains($0) }) {
+            return true
+        }
+
+        let confirmEnWords = ["ok", "okay", "yes", "yeah", "yep", "sure", "confirm", "confirmed", "go ahead", "proceed", "do it"]
+        return confirmEnWords.contains(where: { containsWholeEnglishWord($0, in: lower) })
+    }
+
+    /// 计算两次任务描述的 2-gram 重合度，用于在用户忽略旧卡片直接改提新任务时识别主题切换
+    private static func promptsShareContext(_ pendingPrompt: String, _ candidatePrompt: String) -> Bool {
+        func bigrams(of s: String) -> Set<String> {
+            let chars = s.lowercased().unicodeScalars.filter {
+                CharacterSet.alphanumerics.contains($0) || ($0.value >= 0x4E00 && $0.value <= 0x9FFF)
+            }.map { Character($0) }
+            guard chars.count >= 2 else {
+                return chars.isEmpty ? [] : [String(chars)]
+            }
+            var set = Set<String>()
+            set.reserveCapacity(chars.count - 1)
+            for i in 0..<(chars.count - 1) {
+                set.insert(String([chars[i], chars[i + 1]]))
+            }
+            return set
+        }
+        let a = bigrams(of: pendingPrompt)
+        let b = bigrams(of: candidatePrompt)
+        let denom = min(a.count, b.count)
+        guard denom > 0 else { return false }
+        let overlap = a.intersection(b).count
+        return Double(overlap) / Double(denom) >= 0.30
     }
 
     // MARK: - 控制与字幕事件分发
@@ -1998,6 +2100,8 @@ final class RealtimeVoiceManager: ObservableObject {
             }
 
         case "response.created":
+            cancelResponseFallbackTask?.cancel()
+            cancelResponseFallbackTask = nil
             isResponseInProgress = true
             let rid = (obj["response"] as? [String: Any])?["id"] as? String
                 ?? obj["response_id"] as? String
@@ -2089,6 +2193,8 @@ final class RealtimeVoiceManager: ObservableObject {
             }
 
         case "response.done":
+            cancelResponseFallbackTask?.cancel()
+            cancelResponseFallbackTask = nil
             isResponseInProgress = false
             activeResponseId = nil
             activeAssistantCaptionId = nil
@@ -2123,6 +2229,13 @@ final class RealtimeVoiceManager: ObservableObject {
                 ?? "实时语音服务端返回错误"
             let lower = msg.lowercased()
             if lower.contains("no active response") || lower.contains("cancellation failed") {
+                cancelResponseFallbackTask?.cancel()
+                cancelResponseFallbackTask = nil
+                isResponseInProgress = false
+                activeResponseId = nil
+                if !pendingToolOutputs.isEmpty {
+                    flushPendingToolOutputsIfReady()
+                }
                 return
             }
             appendCaption(role: .system, text: "错误：\(msg)")
@@ -2236,13 +2349,13 @@ final class RealtimeVoiceManager: ObservableObject {
         switch config.routingMode {
         case .smartBridge:
             if config.confirmBeforeDispatch {
-                lines.append("工具策略：日常寒暄、简短确认直接口语秒回；涉及查询服务器/VPS、读写项目文件、写代码、查最新资料、调用 MCP 工具或复杂排查时，先调用 ask_antigravity(confirmed=false) 生成待确认任务。收到 awaiting_user_confirmation 后，立刻用简短自然的一句话复述任务要点向用户确认（如“需要我派发给 Antigravity 帮你查一下……吗？说确认或点屏幕确认就行”）；只有等用户明确口头同意后，再调用 ask_antigravity(confirmed=true) 真正执行；若用户拒绝则回应已取消。")
+                lines.append("工具策略：日常寒暄、简短确认直接口语秒回；涉及查询服务器/VPS、读写项目文件、写代码、查最新资料、调用 MCP 工具或复杂排查时，先调用 ask_antigravity(confirmed=false) 生成待确认任务。收到 awaiting_user_confirmation 后，立刻用简短自然的一句话复述任务要点向用户确认（如“需要我派发给 Antigravity 帮你查一下……吗？说确认或点屏幕确认就行”）；只有等用户明确口头同意后，再调用 ask_antigravity(confirmed=true) 真正执行；若用户拒绝则回应已取消；若用户忽略待确认任务并改提全新任务，必须传 confirmed=false 重新发起确认。")
             } else {
                 lines.append("工具策略：日常寒暄、简短确认直接口语秒回；只要涉及查询服务器/VPS、读写项目文件、写代码、查最新资料、调用 MCP 工具或复杂排查，先用一句话自然告知用户正在处理，并立即调用 ask_antigravity 工具，拿到真实结果后再口语化汇报核心结论。")
             }
         case .alwaysAgent:
             if config.confirmBeforeDispatch {
-                lines.append("工具策略：除极简单的打招呼或确认外，实质性任务先调用 ask_antigravity(confirmed=false) 弹出确认卡片；收到 awaiting_user_confirmation 后用一句简短口语复述任务并询问用户是否确认派发，等用户明确同意后再调用 ask_antigravity(confirmed=true) 执行。")
+                lines.append("工具策略：除极简单的打招呼或确认外，实质性任务先调用 ask_antigravity(confirmed=false) 弹出确认卡片；收到 awaiting_user_confirmation 后用一句简短口语复述任务并询问用户是否确认派发，等用户明确同意后再调用 ask_antigravity(confirmed=true) 执行；若用户改提全新任务，必须传 confirmed=false 重新确认。")
             } else {
                 lines.append("工具策略：除极简单的打招呼或确认外，所有实质性提问与任务都先简短回应一句“好，我交给 Antigravity 处理”，然后调用 ask_antigravity 工具，等结果返回后提炼重点口语播报。")
             }
@@ -2292,18 +2405,25 @@ final class RealtimeVoiceManager: ObservableObject {
             return
         }
         var prompt = ""
-        var modelMarkedConfirmed = false
+        var explicitConfirmedArg: Bool? = nil
         if let data = argumentsJSON.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let p = obj["prompt"] as? String {
                 prompt = p.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            if let b = obj["confirmed"] as? Bool {
-                modelMarkedConfirmed = b
-            } else if let n = obj["confirmed"] as? NSNumber {
-                modelMarkedConfirmed = n.boolValue
-            } else if let s = obj["confirmed"] as? String {
-                modelMarkedConfirmed = (s.lowercased() == "true" || s == "1")
+            if let raw = obj["confirmed"] {
+                if let b = raw as? Bool {
+                    explicitConfirmedArg = b
+                } else if let n = raw as? NSNumber {
+                    explicitConfirmedArg = n.boolValue
+                } else if let s = raw as? String {
+                    let lower = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if lower == "true" || lower == "1" {
+                        explicitConfirmedArg = true
+                    } else if lower == "false" || lower == "0" {
+                        explicitConfirmedArg = false
+                    }
+                }
             }
         }
         // P1-2: 拒绝字面量 "{}" 或空对象作为用户指令
@@ -2322,7 +2442,8 @@ final class RealtimeVoiceManager: ObservableObject {
             return
         }
 
-        // 派发前强确认门控：只有已有待确认任务且用户在其后开口同意，才放行真正执行，杜绝模型擅自绕过确认
+        // 派发前强确认门控：只有已有待确认任务且用户在其后开口同意，才放行真正执行；
+        // 若用户忽略旧卡片改提全新任务（模型传 confirmed=false，或长句新任务且无确认词/无主题重合），一律刷新确认卡片
         if config.confirmBeforeDispatch {
             let canProceedConfirmed: Bool = {
                 guard let pending = pendingAgentDispatch,
@@ -2331,10 +2452,22 @@ final class RealtimeVoiceManager: ObservableObject {
                       userSpokeSincePendingDispatch else {
                     return false
                 }
-                if Self.looksLikeCancellation(lastUserTranscriptSincePending) {
+                if explicitConfirmedArg == false {
                     return false
                 }
-                return modelMarkedConfirmed || !lastUserTranscriptSincePending.isEmpty
+                let tr = lastUserTranscriptSincePending.trimmingCharacters(in: .whitespacesAndNewlines)
+                if Self.looksLikeCancellation(tr) {
+                    return false
+                }
+                if explicitConfirmedArg == true {
+                    return tr.isEmpty
+                        || tr.count <= 12
+                        || Self.looksLikeConfirmation(tr)
+                        || Self.promptsShareContext(pending.prompt, prompt)
+                }
+                // 模型未显式传 confirmed 字段时，仅在用户说出明确确认词（且非全新无关长任务）时放行
+                return Self.looksLikeConfirmation(tr)
+                    && (tr.count <= 24 || Self.promptsShareContext(pending.prompt, prompt))
             }()
 
             if !canProceedConfirmed {
