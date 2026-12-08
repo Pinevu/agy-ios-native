@@ -1,0 +1,16 @@
+name: Bench CoreML SpeakerCAMPP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and Benchmark SpeakerCAMPP.mlmodelc
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.memsize
+          xcrun coremlcompiler compile Agy/ML/SpeakerCAMPP.mlmodel /tmp/mlout
+          ls -lh /tmp/mlout/SpeakerCAMPP.mlmodelc
+          swift -O .github/scripts/bench-speaker-campp.swift /tmp/mlout/SpeakerCAMPP.mlmodelc
