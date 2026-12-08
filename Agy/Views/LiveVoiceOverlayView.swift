@@ -101,6 +101,14 @@ struct LiveVoiceOverlayView: View {
                                 .layoutPriority(2)
                         }
 
+                        if let pending = live.pendingAgentDispatch {
+                            pendingDispatchConfirmationCard(pending)
+                                .padding(.top, hasCaptions ? 8 : 12)
+                                .padding(.horizontal, 14)
+                                .layoutPriority(2)
+                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                        }
+
                         if hasCaptions {
                             captionsPanel(isExpanded: expanded, isSmallScreen: isSmallScreen)
                                 .padding(.horizontal, 14)
@@ -122,6 +130,7 @@ struct LiveVoiceOverlayView: View {
                 .animation(.spring(response: 0.40, dampingFraction: 0.86), value: hasCaptions)
                 .animation(.spring(response: 0.38, dampingFraction: 0.86), value: expanded)
                 .animation(.easeOut(duration: 0.22), value: hasAgentPill)
+                .animation(.spring(response: 0.34, dampingFraction: 0.86), value: live.pendingAgentDispatch?.id)
                 .animation(.easeInOut(duration: 0.24), value: speakerVerify.showTransientFilteredAlert)
             }
         }
@@ -808,6 +817,79 @@ struct LiveVoiceOverlayView: View {
 
     // MARK: - 错误提示与快速重试
 
+    /// 派发任务给 Antigravity 前的双通道确认卡片（支持一键点击确认/取消，也支持直接口头回复“确认/取消”）
+    private func pendingDispatchConfirmationCard(_ pending: PendingAgentDispatch) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(Color(red: 1.0, green: 0.74, blue: 0.28))
+                Text("确认派发给 Antigravity？")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer(minLength: 4)
+                Text("可口头说“确认/取消”")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+
+            Text(pending.prompt)
+                .font(.system(size: 13))
+                .foregroundStyle(.white.opacity(0.88))
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Button {
+                    live.cancelPendingAgentDispatch()
+                } label: {
+                    Text("取消")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.84))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(.white.opacity(0.11), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.15), lineWidth: 0.6))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    live.confirmPendingAgentDispatch()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("确认派发")
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.black)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        LinearGradient(
+                            colors: [Color(red: 1.0, green: 0.80, blue: 0.34), Color(red: 0.98, green: 0.58, blue: 0.22)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color(red: 0.14, green: 0.11, blue: 0.08).opacity(0.92))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Color.orange.opacity(0.45), lineWidth: 0.9)
+                )
+        )
+        .shadow(color: .black.opacity(0.32), radius: 14, y: 6)
+    }
+
     private func errorBanner(_ message: String) -> some View {
         VStack(spacing: 10) {
             HStack(alignment: .top, spacing: 8) {
@@ -1129,6 +1211,19 @@ struct LiveVoiceOverlayView: View {
                                     Label(mode.label, systemImage: "checkmark")
                                 } else {
                                     Text(mode.label)
+                                }
+                            }
+                        }
+                        if live.config.routingMode != .voiceOnly {
+                            Divider()
+                            Button {
+                                live.setConfirmBeforeDispatch(!live.config.confirmBeforeDispatch)
+                                state.showToast(live.config.confirmBeforeDispatch ? "已开启派发任务前确认" : "已关闭派发任务前确认")
+                            } label: {
+                                if live.config.confirmBeforeDispatch {
+                                    Label("派发任务前先确认", systemImage: "checkmark.shield.fill")
+                                } else {
+                                    Label("派发任务前先确认", systemImage: "shield")
                                 }
                             }
                         }

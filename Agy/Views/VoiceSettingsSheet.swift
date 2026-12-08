@@ -522,6 +522,11 @@ struct VoiceSettingsSheet: View {
                 }
                 .onChange(of: liveDraft.routingMode) { _ in dirty = true }
 
+                if liveDraft.routingMode != .voiceOnly {
+                    Toggle("派发任务前先向我确认", isOn: $liveDraft.confirmBeforeDispatch)
+                        .onChange(of: liveDraft.confirmBeforeDispatch) { _ in dirty = true }
+                }
+
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text("VAD 人声检测阈值")

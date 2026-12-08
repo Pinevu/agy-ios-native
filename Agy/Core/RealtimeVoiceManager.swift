@@ -46,12 +46,32 @@ struct RealtimeVoiceConfig: Codable, Equatable {
     var voice: String = "Ara"
     var sampleRate: Int = 24000
     var routingMode: RealtimeRoutingMode = .smartBridge
+    /// 派发任务给 Antigravity 前先向用户确认（支持口头或屏幕点击确认，默认开启）
+    var confirmBeforeDispatch: Bool = true
     var customInstructions: String = ""
     var vadThreshold: Double = 0.72
     var silenceDurationMs: Int = 300
     var showCaptionsByDefault: Bool = true
     var preferSpeaker: Bool = true
     var cachedModels: [String] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        voice = try c.decodeIfPresent(String.self, forKey: .voice) ?? "Ara"
+        sampleRate = try c.decodeIfPresent(Int.self, forKey: .sampleRate) ?? 24000
+        routingMode = try c.decodeIfPresent(RealtimeRoutingMode.self, forKey: .routingMode) ?? .smartBridge
+        confirmBeforeDispatch = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeDispatch) ?? true
+        customInstructions = try c.decodeIfPresent(String.self, forKey: .customInstructions) ?? ""
+        vadThreshold = try c.decodeIfPresent(Double.self, forKey: .vadThreshold) ?? 0.72
+        silenceDurationMs = try c.decodeIfPresent(Int.self, forKey: .silenceDurationMs) ?? 300
+        showCaptionsByDefault = try c.decodeIfPresent(Bool.self, forKey: .showCaptionsByDefault) ?? true
+        preferSpeaker = try c.decodeIfPresent(Bool.self, forKey: .preferSpeaker) ?? true
+        cachedModels = try c.decodeIfPresent([String].self, forKey: .cachedModels) ?? []
+    }
 
     var isConfigured: Bool {
         resolvedWebSocketURL != nil && !trimmedModel.isEmpty
@@ -197,6 +217,14 @@ struct LiveVoiceSessionContext: Equatable {
     let sessionId: String?
     let conversationId: String?
     let sessionTitle: String?
+}
+
+/// 待用户确认后才派发给 Antigravity 执行的实时语音任务
+struct PendingAgentDispatch: Identifiable, Equatable {
+    let id: String
+    let prompt: String
+    let epoch: Int
+    let createdAt: Date
 }
 
 struct LiveCaptionEntry: Identifiable, Equatable {
@@ -1104,6 +1132,7 @@ final class RealtimeVoiceManager: ObservableObject {
     @Published var audioLevel: CGFloat = 0
     @Published var captions: [LiveCaptionEntry] = []
     @Published var activeAgentStep: String? = nil
+    @Published var pendingAgentDispatch: PendingAgentDispatch? = nil
     @Published var callStartedAt: Date? = nil
     @Published var connectedServerModel: String? = nil
     @Published var boundSessionId: String? = nil
@@ -1129,6 +1158,7 @@ final class RealtimeVoiceManager: ObservableObject {
 
     /// 悬浮按钮展示的简洁状态文案
     var floatingStatusLabel: String {
+        if pendingAgentDispatch != nil { return "待确认" }
         if isMuted { return "已静音" }
         if isPreparingSessionContext { return "同步中" }
         switch phase {
@@ -1163,8 +1193,11 @@ final class RealtimeVoiceManager: ObservableObject {
     private var isAudioPlaying = false
     private var isResponseInProgress = false
     private var activeResponseId: String? = nil
-    private var pendingToolOutputs: [(callId: String, output: String)] = []
+    private var pendingToolOutputs: [(callId: String?, output: String, stripTools: Bool)] = []
     private var toolsTemporarilyStrippedForTurn2 = false
+    private var userSpokeSincePendingDispatch = false
+    private var lastUserTranscriptSincePending: String = ""
+    private var pendingDispatchExpireTask: Task<Void, Never>? = nil
     private var activeAssistantCaptionId: UUID? = nil
     private var pendingContextSummary: String = ""
     private var sessionUpdateSent = false
@@ -1427,6 +1460,7 @@ final class RealtimeVoiceManager: ObservableObject {
         audioLevel = 0
         captions = []
         activeAgentStep = nil
+        clearPendingAgentDispatchState()
         activeAssistantCaptionId = nil
         handledCallIds.removeAll()
         pendingToolOutputs.removeAll()
@@ -1795,6 +1829,7 @@ final class RealtimeVoiceManager: ObservableObject {
         toolsTemporarilyStrippedForTurn2 = false
         audioLevel = 0
         activeAgentStep = nil
+        clearPendingAgentDispatchState()
         activeAssistantCaptionId = nil
         sessionUpdateSent = false
     }
@@ -1847,6 +1882,61 @@ final class RealtimeVoiceManager: ObservableObject {
         if phase.isActiveSession && sessionUpdateSent {
             sendSessionUpdate(flavor: protocolFlavor, epoch: connectionEpoch)
         }
+    }
+
+    /// 通话中热切换「派发任务前先确认」开关
+    func setConfirmBeforeDispatch(_ enabled: Bool) {
+        config.confirmBeforeDispatch = enabled
+        if !enabled {
+            clearPendingAgentDispatchState()
+        }
+        if phase.isActiveSession && sessionUpdateSent {
+            sendSessionUpdate(flavor: protocolFlavor, epoch: connectionEpoch)
+        }
+    }
+
+    /// 用户点击屏幕「确认派发」：立即执行待确认任务，完成后由语音助手口语播报结论
+    func confirmPendingAgentDispatch() {
+        guard let pending = pendingAgentDispatch, pending.epoch == connectionEpoch else {
+            clearPendingAgentDispatchState()
+            return
+        }
+        clearPendingAgentDispatchState()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if isAudioPlaying || isResponseInProgress {
+            interruptNow()
+        }
+        executeConfirmedAgentTask(callId: nil, prompt: pending.prompt, epoch: pending.epoch)
+    }
+
+    /// 用户点击屏幕「取消」：放弃本次待派发任务
+    func cancelPendingAgentDispatch() {
+        guard pendingAgentDispatch != nil else { return }
+        clearPendingAgentDispatchState()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if isAudioPlaying || isResponseInProgress {
+            interruptNow()
+        }
+        appendCaption(role: .system, text: "已取消派发任务")
+    }
+
+    private func clearPendingAgentDispatchState() {
+        pendingDispatchExpireTask?.cancel()
+        pendingDispatchExpireTask = nil
+        pendingAgentDispatch = nil
+        userSpokeSincePendingDispatch = false
+        lastUserTranscriptSincePending = ""
+    }
+
+    private static func looksLikeCancellation(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let confirmHits = ["确认", "可以", "好的", "执行", "派发", "开始", "同意", "去查", "继续", "ok", "yes", "confirm"]
+        if confirmHits.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        let cancelHits = ["取消", "算了", "不用", "不要", "别派", "别查", "别执行", "不查了", "不做了", "停下", "cancel", "no"]
+        return cancelHits.contains(where: { lower.contains($0) })
     }
 
     // MARK: - 控制与字幕事件分发
@@ -1920,6 +2010,9 @@ final class RealtimeVoiceManager: ObservableObject {
             if let rid = activeResponseId {
                 transportGuard.markResponseCancelled(rid)
             }
+            if pendingAgentDispatch != nil {
+                userSpokeSincePendingDispatch = true
+            }
             audioPipeline.interruptPlayback()
             isAudioPlaying = false
             SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
@@ -1940,6 +2033,14 @@ final class RealtimeVoiceManager: ObservableObject {
             let tr = (obj["transcript"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !tr.isEmpty {
                 appendCaption(role: .user, text: tr)
+                if pendingAgentDispatch != nil {
+                    userSpokeSincePendingDispatch = true
+                    lastUserTranscriptSincePending = tr
+                    if Self.looksLikeCancellation(tr) {
+                        clearPendingAgentDispatchState()
+                        appendCaption(role: .system, text: "已根据口头指令取消派发任务")
+                    }
+                }
             }
 
         case "response.output_audio.done", "response.audio.done":
@@ -2044,19 +2145,29 @@ final class RealtimeVoiceManager: ObservableObject {
             "silence_duration_ms": config.silenceDurationMs,
             "prefix_padding_ms": 300
         ]
+        var toolProps: [String: Any] = [
+            "prompt": [
+                "type": "string",
+                "description": "要派发给 Antigravity 执行的清晰完整任务指令"
+            ]
+        ]
+        if config.confirmBeforeDispatch {
+            toolProps["confirmed"] = [
+                "type": "boolean",
+                "description": "仅当已向用户复述任务且用户明确口头同意后才传 true；首次提议任务时必须传 false"
+            ]
+        }
+        let toolDesc = config.confirmBeforeDispatch
+            ? "将任务或深度问题交给当前 Antigravity Agent 会话执行。首次调用时（confirmed=false）客户端会先弹出确认卡片并暂停执行，等待你向用户口头复述确认；只有用户明确同意后再传 confirmed=true 才会真正执行。"
+            : "将任务或深度问题交给当前 Antigravity Agent 会话执行。Antigravity 拥有完整 VPS 终端、文件读写、代码分析、MCP 工具、联网检索与长期记忆能力。凡是需要查询真实服务器/代码/文件/网络状态、修改文件、执行命令或复杂推理的请求，都应调用此工具。"
         let toolDefs: [[String: Any]] = (config.routingMode == .voiceOnly) ? [] : [
             [
                 "type": "function",
                 "name": "ask_antigravity",
-                "description": "将任务或深度问题交给当前 Antigravity Agent 会话执行。Antigravity 拥有完整 VPS 终端、文件读写、代码分析、MCP 工具、联网检索与长期记忆能力。凡是需要查询真实服务器/代码/文件/网络状态、修改文件、执行命令或复杂推理的请求，都应调用此工具。",
+                "description": toolDesc,
                 "parameters": [
                     "type": "object",
-                    "properties": [
-                        "prompt": [
-                            "type": "string",
-                            "description": "要派发给 Antigravity 执行的清晰完整任务指令"
-                        ]
-                    ],
+                    "properties": toolProps,
                     "required": ["prompt"]
                 ]
             ]
@@ -2124,9 +2235,17 @@ final class RealtimeVoiceManager: ObservableObject {
         ]
         switch config.routingMode {
         case .smartBridge:
-            lines.append("工具策略：日常寒暄、简短确认直接口语秒回；只要涉及查询服务器/VPS、读写项目文件、写代码、查最新资料、调用 MCP 工具或复杂排查，先用一句话自然告知用户正在处理，并立即调用 ask_antigravity 工具，拿到真实结果后再口语化汇报核心结论。")
+            if config.confirmBeforeDispatch {
+                lines.append("工具策略：日常寒暄、简短确认直接口语秒回；涉及查询服务器/VPS、读写项目文件、写代码、查最新资料、调用 MCP 工具或复杂排查时，先调用 ask_antigravity(confirmed=false) 生成待确认任务。收到 awaiting_user_confirmation 后，立刻用简短自然的一句话复述任务要点向用户确认（如“需要我派发给 Antigravity 帮你查一下……吗？说确认或点屏幕确认就行”）；只有等用户明确口头同意后，再调用 ask_antigravity(confirmed=true) 真正执行；若用户拒绝则回应已取消。")
+            } else {
+                lines.append("工具策略：日常寒暄、简短确认直接口语秒回；只要涉及查询服务器/VPS、读写项目文件、写代码、查最新资料、调用 MCP 工具或复杂排查，先用一句话自然告知用户正在处理，并立即调用 ask_antigravity 工具，拿到真实结果后再口语化汇报核心结论。")
+            }
         case .alwaysAgent:
-            lines.append("工具策略：除极简单的打招呼或确认外，所有实质性提问与任务都先简短回应一句“好，我交给 Antigravity 处理”，然后调用 ask_antigravity 工具，等结果返回后提炼重点口语播报。")
+            if config.confirmBeforeDispatch {
+                lines.append("工具策略：除极简单的打招呼或确认外，实质性任务先调用 ask_antigravity(confirmed=false) 弹出确认卡片；收到 awaiting_user_confirmation 后用一句简短口语复述任务并询问用户是否确认派发，等用户明确同意后再调用 ask_antigravity(confirmed=true) 执行。")
+            } else {
+                lines.append("工具策略：除极简单的打招呼或确认外，所有实质性提问与任务都先简短回应一句“好，我交给 Antigravity 处理”，然后调用 ask_antigravity 工具，等结果返回后提炼重点口语播报。")
+            }
         case .voiceOnly:
             lines.append("当前为纯语音直聊模式，直接自然对话即可。")
         }
@@ -2169,14 +2288,23 @@ final class RealtimeVoiceManager: ObservableObject {
 
     private func handleToolCall(callId: String, name: String, argumentsJSON: String, epoch: Int) {
         guard name == "ask_antigravity" else {
-            enqueueOrSendToolOutput(callId: callId, output: "{\"error\":\"unsupported tool: \(name)\"}")
+            enqueueOrSendToolOutput(callId: callId, output: "{\"error\":\"unsupported tool: \(name)\"}", stripTools: true)
             return
         }
         var prompt = ""
+        var modelMarkedConfirmed = false
         if let data = argumentsJSON.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let p = obj["prompt"] as? String {
-            prompt = p.trimmingCharacters(in: .whitespacesAndNewlines)
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let p = obj["prompt"] as? String {
+                prompt = p.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let b = obj["confirmed"] as? Bool {
+                modelMarkedConfirmed = b
+            } else if let n = obj["confirmed"] as? NSNumber {
+                modelMarkedConfirmed = n.boolValue
+            } else if let s = obj["confirmed"] as? String {
+                modelMarkedConfirmed = (s.lowercased() == "true" || s == "1")
+            }
         }
         // P1-2: 拒绝字面量 "{}" 或空对象作为用户指令
         if prompt.isEmpty {
@@ -2186,14 +2314,75 @@ final class RealtimeVoiceManager: ObservableObject {
             }
         }
         guard !prompt.isEmpty else {
-            enqueueOrSendToolOutput(callId: callId, output: "{\"error\":\"missing prompt argument\"}")
+            enqueueOrSendToolOutput(callId: callId, output: "{\"error\":\"missing prompt argument\"}", stripTools: true)
             return
         }
-        guard let appState = boundAppState else {
-            enqueueOrSendToolOutput(callId: callId, output: "{\"error\":\"Antigravity session unavailable\"}")
+        guard boundAppState != nil else {
+            enqueueOrSendToolOutput(callId: callId, output: "{\"error\":\"Antigravity session unavailable\"}", stripTools: true)
             return
         }
 
+        // 派发前强确认门控：只有已有待确认任务且用户在其后开口同意，才放行真正执行，杜绝模型擅自绕过确认
+        if config.confirmBeforeDispatch {
+            let canProceedConfirmed: Bool = {
+                guard let pending = pendingAgentDispatch,
+                      pending.epoch == epoch,
+                      Date().timeIntervalSince(pending.createdAt) <= 120,
+                      userSpokeSincePendingDispatch else {
+                    return false
+                }
+                if Self.looksLikeCancellation(lastUserTranscriptSincePending) {
+                    return false
+                }
+                return modelMarkedConfirmed || !lastUserTranscriptSincePending.isEmpty
+            }()
+
+            if !canProceedConfirmed {
+                let pending = PendingAgentDispatch(id: callId, prompt: prompt, epoch: epoch, createdAt: Date())
+                pendingAgentDispatch = pending
+                userSpokeSincePendingDispatch = false
+                lastUserTranscriptSincePending = ""
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                appendCaption(role: .system, text: "待确认任务：\(prompt)")
+
+                pendingDispatchExpireTask?.cancel()
+                pendingDispatchExpireTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 90_000_000_000)
+                    guard let self, !Task.isCancelled, self.pendingAgentDispatch?.id == callId else { return }
+                    self.clearPendingAgentDispatchState()
+                }
+
+                let payloadObj: [String: Any] = [
+                    "status": "awaiting_user_confirmation",
+                    "prompt": prompt,
+                    "instruction": "任务尚未执行，客户端已弹出确认卡片。请立刻用一句简短自然的口语向用户复述即将派发的任务要点并询问是否确认执行；待用户口头同意后再传 confirmed=true 调用。"
+                ]
+                let payloadStr: String = {
+                    if let d = try? JSONSerialization.data(withJSONObject: payloadObj),
+                       let s = String(data: d, encoding: .utf8) {
+                        return s
+                    }
+                    return "{\"status\":\"awaiting_user_confirmation\",\"instruction\":\"请向用户确认是否派发该任务\"}"
+                }()
+                // 保持 tools 定义不被剥离，方便用户口头确认后模型直接二次调用 confirmed=true
+                enqueueOrSendToolOutput(callId: callId, output: payloadStr, stripTools: false)
+                return
+            }
+            clearPendingAgentDispatchState()
+        }
+
+        executeConfirmedAgentTask(callId: callId, prompt: prompt, epoch: epoch)
+    }
+
+    private func executeConfirmedAgentTask(callId: String?, prompt: String, epoch: Int) {
+        guard let appState = boundAppState else {
+            if let cid = callId {
+                enqueueOrSendToolOutput(callId: cid, output: "{\"error\":\"Antigravity session unavailable\"}", stripTools: true)
+            }
+            return
+        }
+
+        let taskKey = callId ?? "manual-\(UUID().uuidString)"
         let stepText = "正在派发任务…"
         activeAgentStep = stepText
         phase = .runningAgent(step: stepText)
@@ -2204,7 +2393,7 @@ final class RealtimeVoiceManager: ObservableObject {
         let task = Task { @MainActor [weak self] in
             defer {
                 if let self, self.connectionEpoch == epoch {
-                    self.activeToolTasks.removeValue(forKey: callId)
+                    self.activeToolTasks.removeValue(forKey: taskKey)
                 }
             }
             let result = await appState.executeLiveVoiceTask(
@@ -2219,7 +2408,7 @@ final class RealtimeVoiceManager: ObservableObject {
             guard let self, self.connectionEpoch == epoch, !Task.isCancelled else { return }
 
             // P1-2: 仅当所有并发工具任务均已结束时才清空胶囊，避免误擦除仍在执行的任务
-            let otherRunning = self.activeToolTasks.keys.contains { $0 != callId }
+            let otherRunning = self.activeToolTasks.keys.contains { $0 != taskKey }
             if !otherRunning {
                 self.activeAgentStep = nil
                 self.phase = .thinking
@@ -2233,17 +2422,22 @@ final class RealtimeVoiceManager: ObservableObject {
                 trimmedResult = result
             }
             self.appendCaption(role: .agent, text: "执行完成，正在口语播报…")
-            self.enqueueOrSendToolOutput(callId: callId, output: trimmedResult)
+            if let cid = callId {
+                self.enqueueOrSendToolOutput(callId: cid, output: trimmedResult, stripTools: true)
+            } else {
+                let injected = "[用户已点击确认并由 Antigravity 执行完成，请用简洁自然的口语向用户汇报核心结果]\n任务：\(prompt)\n结果：\(trimmedResult)"
+                self.enqueueOrSendToolOutput(callId: nil, output: injected, stripTools: true)
+            }
         }
-        activeToolTasks[callId] = task
+        activeToolTasks[taskKey] = task
     }
 
-    /// v6.10.3: 工具结果 Turn 2 强制 reasoning.effort="none" 并临时去掉 tools 定义（流水线发送不额外等往返），消除 3s+ 工具推理等待
-    private func enqueueOrSendToolOutput(callId: String, output: String) {
+    /// v6.10.3: 工具结果 Turn 2 强制 reasoning.effort="none" 并按需剥离 tools 定义（确认询问轮保留 tools，终答播报轮剥离以消除 3s+ 等待）
+    private func enqueueOrSendToolOutput(callId: String?, output: String, stripTools: Bool) {
         if isResponseInProgress {
-            pendingToolOutputs.append((callId, output))
+            pendingToolOutputs.append((callId, output, stripTools))
         } else {
-            dispatchToolResultTurn2(items: [(callId, output)])
+            dispatchToolResultTurn2(items: [(callId, output, stripTools)])
         }
     }
 
@@ -2254,10 +2448,11 @@ final class RealtimeVoiceManager: ObservableObject {
         dispatchToolResultTurn2(items: items)
     }
 
-    private func dispatchToolResultTurn2(items: [(callId: String, output: String)]) {
+    private func dispatchToolResultTurn2(items: [(callId: String?, output: String, stripTools: Bool)]) {
         guard !items.isEmpty else { return }
-        // 1. 流水线临时剥离 tools 并锁定 reasoning.effort="none"，避免语音层在播报工具结果时陷入 3s+ 重思考/二次工具规划
-        if config.routingMode != .voiceOnly {
+        let shouldStripTools = items.allSatisfy { $0.stripTools }
+        // 1. 终答播报轮临时剥离 tools 并锁定 reasoning.effort="none"；确认询问轮保留 tools 供用户口头确认后再次调用
+        if shouldStripTools && config.routingMode != .voiceOnly {
             var fastSession: [String: Any] = ["tools": []]
             if protocolFlavor == .xaiNested {
                 fastSession["reasoning"] = ["effort": "none"]
@@ -2267,16 +2462,29 @@ final class RealtimeVoiceManager: ObservableObject {
             sendJSON(["type": "session.update", "session": fastSession])
             toolsTemporarilyStrippedForTurn2 = true
         }
-        // 2. 紧接着写入 function_call_output 并触发播报
+        // 2. 紧接着写入 function_call_output（或屏幕手动确认结果消息）并触发播报
         for entry in items {
-            sendJSON([
-                "type": "conversation.item.create",
-                "item": [
-                    "type": "function_call_output",
-                    "call_id": entry.callId,
-                    "output": entry.output
-                ]
-            ])
+            if let cid = entry.callId {
+                sendJSON([
+                    "type": "conversation.item.create",
+                    "item": [
+                        "type": "function_call_output",
+                        "call_id": cid,
+                        "output": entry.output
+                    ]
+                ])
+            } else {
+                sendJSON([
+                    "type": "conversation.item.create",
+                    "item": [
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            ["type": "input_text", "text": entry.output]
+                        ]
+                    ]
+                ])
+            }
         }
         sendJSON(["type": "response.create"])
     }
