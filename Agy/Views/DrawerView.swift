@@ -113,6 +113,7 @@ struct DrawerView: View {
     @ObservedObject private var appearance = AppearanceSettings.shared
     @Binding var isPresented: Bool
     @Binding var subpageOpen: Bool
+    var onStartLiveVoice: ((Session) -> Void)? = nil
 
     @State private var query = ""
     @State private var showSearch = false
@@ -711,65 +712,91 @@ struct DrawerView: View {
         let runningNow = state.isSessionRunning(s)
         let unread = state.isUnread(s)
 
-        return Button {
-            if batchMode {
-                if isSelected { selectedIds.remove(s.id) } else { selectedIds.insert(s.id) }
-            } else {
-                Task { await state.open(s) }
-                isPresented = false
-            }
-        } label: {
-            HStack(spacing: 9) {
+        return HStack(spacing: 6) {
+            Button {
                 if batchMode {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 18))
-                        .foregroundStyle(isSelected ? appearance.accent : .secondary)
+                    if isSelected { selectedIds.remove(s.id) } else { selectedIds.insert(s.id) }
+                } else {
+                    Task { await state.open(s) }
+                    withAnimation(.easeOut(duration: 0.22)) { isPresented = false }
                 }
+            } label: {
+                HStack(spacing: 9) {
+                    if batchMode {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 18))
+                            .foregroundStyle(isSelected ? appearance.accent : .secondary)
+                    }
 
-                if let g = grp {
-                    Circle()
-                        .fill(Color(agyHex: g.color))
-                        .frame(width: 7, height: 7)
-                }
+                    if let g = grp {
+                        Circle()
+                            .fill(Color(agyHex: g.color))
+                            .frame(width: 7, height: 7)
+                    }
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(state.title(of: s))
-                        .font(.system(size: 15.5, weight: isCurrent ? .semibold : .regular))
-                        .foregroundStyle(isCurrent ? appearance.accent : Color.primary)
-                        .lineLimit(1)
-                }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(state.title(of: s))
+                            .font(.system(size: 15.5, weight: isCurrent ? .semibold : .regular))
+                            .foregroundStyle(isCurrent ? appearance.accent : Color.primary)
+                            .lineLimit(1)
+                    }
 
-                Spacer(minLength: 6)
+                    Spacer(minLength: 6)
 
-                if runningNow {
-                    Circle().fill(Color.orange).frame(width: 6.5, height: 6.5)
-                } else if unread {
-                    Circle().fill(appearance.accent).frame(width: 6.5, height: 6.5)
-                }
+                    if runningNow {
+                        Circle().fill(Color.orange).frame(width: 6.5, height: 6.5)
+                    } else if unread {
+                        Circle().fill(appearance.accent).frame(width: 6.5, height: 6.5)
+                    }
 
-                if state.isPinned(s) {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 10))
+                    if state.isPinned(s) {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    Text(s.displayDate)
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
                         .foregroundStyle(.tertiary)
                 }
-
-                Text(s.displayDate)
-                    .font(.system(size: 11.5))
-                    .monospacedDigit()
-                    .foregroundStyle(.tertiary)
+                .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .frame(height: 46)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(isCurrent ? appearance.accent.opacity(0.10) : Color.clear)
-            )
-            .padding(.horizontal, 10)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            if isCurrent && !batchMode, let startLive = onStartLiveVoice {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    startLive(s)
+                } label: {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(appearance.accent)
+                        .frame(width: 28, height: 28)
+                        .background(appearance.accent.opacity(0.15), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("使用实时语音续聊此会话")
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .frame(height: 46)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(isCurrent ? appearance.accent.opacity(0.10) : Color.clear)
+        )
+        .padding(.horizontal, 10)
         .contextMenu {
+            if let startLive = onStartLiveVoice {
+                Button {
+                    startLive(s)
+                } label: {
+                    Label("实时语音续聊", systemImage: "waveform.and.mic")
+                }
+                Divider()
+            }
             Button {
                 state.togglePin(s)
             } label: {

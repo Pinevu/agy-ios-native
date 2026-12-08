@@ -426,11 +426,37 @@ extension AppState {
 
     // MARK: - 实时语音 Live 桥接执行（同步写入当前会话并回传最终结论给语音层）
 
-    func executeLiveVoiceTask(prompt rawPrompt: String, onStep: @escaping (String) -> Void) async -> String {
+    func executeLiveVoiceTask(
+        prompt rawPrompt: String,
+        expectedSessionId: String? = nil,
+        expectedConversationId: String? = nil,
+        onStep: @escaping (String) -> Void
+    ) async -> String {
         let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return "指令为空，未执行任何操作。" }
+        // 若刚刚切入历史会话且回放仍在载入，先等回放完成，防止新建的用户气泡被 api.replay 覆盖
+        if loadingSession != nil {
+            await ensureCurrentSessionLoaded(timeoutSeconds: 3.0)
+        }
         guard currentRunningTask == nil else {
             return "当前会话已有另一个 Antigravity 任务正在执行，请告知用户稍等片刻或先在聊天页停止当前任务。"
+        }
+        if currentSession == nil, let expectedSid = expectedSessionId, !expectedSid.isEmpty,
+           let matched = sessions.first(where: { $0.id == expectedSid || $0.conversationId == expectedSid }) {
+            currentSession = matched
+            if conversationId == nil || conversationId?.isEmpty == true {
+                conversationId = matched.conversationId
+            }
+        }
+        let effectiveSessionId = currentSession?.id ?? expectedSessionId
+        let effectiveConversationId: String? = {
+            if let c = conversationId, !c.isEmpty { return c }
+            if let c = currentSession?.conversationId, !c.isEmpty { return c }
+            if let c = expectedConversationId, !c.isEmpty { return c }
+            return nil
+        }()
+        if (conversationId == nil || conversationId?.isEmpty == true), let c = effectiveConversationId {
+            conversationId = c
         }
 
         let bubbleId = UUID()
@@ -443,8 +469,8 @@ extension AppState {
             let r = try await api.run(
                 prompt: prompt,
                 model: model,
-                conversationId: conversationId,
-                sessionId: currentSession?.id,
+                conversationId: effectiveConversationId,
+                sessionId: effectiveSessionId,
                 effort: reasoningEffort.isEmpty ? nil : reasoningEffort,
                 mode: agentMode == "auto" ? nil : agentMode,
                 resume: false

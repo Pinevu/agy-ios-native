@@ -291,11 +291,30 @@ extension AppState {
         do {
             let events = try await api.replay(session.id)
             guard epoch == instanceEpoch, currentSession?.id == session.id else { return }
+            // 回填历史会话的 conversationId（兼容 /api/tasks 中 conversation_id 为空的旧记录）
+            if (conversationId == nil || conversationId?.isEmpty == true),
+               let foundCid = events.reversed().compactMap(\.conversationId).first(where: { !$0.isEmpty }) {
+                conversationId = foundCid
+            }
             apply(events, live: false)
             sessionItems[session.id] = items
         } catch {
             guard epoch == instanceEpoch else { return }
             showToast(error.localizedDescription)
+        }
+    }
+
+    /// 等待当前历史会话回放载入完毕（避免点击历史会话后立即进入实时语音读到空上下文或被回放覆盖）
+    func ensureCurrentSessionLoaded(timeoutSeconds: Double = 3.5) async {
+        guard loadingSession != nil else { return }
+        let epoch = instanceEpoch
+        let targetSid = currentSession?.id
+        let deadline = Date().addingTimeInterval(max(0.2, timeoutSeconds))
+        while loadingSession != nil && Date() < deadline {
+            if Task.isCancelled || epoch != instanceEpoch || currentSession?.id != targetSid {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 40_000_000)
         }
     }
 

@@ -192,6 +192,13 @@ enum LiveVoicePhase: Equatable {
     }
 }
 
+/// 进入实时语音时显式传递的目标会话上下文（避免从历史会话跳转时丢失 sessionId / conversationId / 标题）
+struct LiveVoiceSessionContext: Equatable {
+    let sessionId: String?
+    let conversationId: String?
+    let sessionTitle: String?
+}
+
 struct LiveCaptionEntry: Identifiable, Equatable {
     enum Role: String, Equatable {
         case user
@@ -1027,10 +1034,15 @@ final class RealtimeVoiceManager: ObservableObject {
     @Published var activeAgentStep: String? = nil
     @Published var callStartedAt: Date? = nil
     @Published var connectedServerModel: String? = nil
+    @Published var boundSessionId: String? = nil
+    @Published var boundConversationId: String? = nil
+    @Published var boundSessionTitle: String? = nil
+    @Published var isPreparingSessionContext: Bool = false
 
     // 内部连接与协议状态
     private let audioPipeline = RealtimeAudioPipeline()
     private let transportGuard = RealtimeTransportGuard()
+    private var activeOverlayToken: UUID? = nil
     private var wsSession: URLSession?
     private var wsDelegate: RealtimeWSDelegate?
     private var wsTask: URLSessionWebSocketTask?
@@ -1243,8 +1255,13 @@ final class RealtimeVoiceManager: ObservableObject {
 
     // MARK: - 启动、重连、应用锁联动与清理
 
-    func startSession(appState: AppState) async {
-        stopSession()
+    func startSession(
+        appState: AppState,
+        context: LiveVoiceSessionContext? = nil,
+        overlayToken: UUID? = nil
+    ) async {
+        stopSession(force: true)
+        activeOverlayToken = overlayToken
 
         guard config.resolvedWebSocketURL != nil, !config.trimmedModel.isEmpty else {
             phase = .error("请先在「语音服务 → 实时语音」中配置接口地址与模型")
@@ -1254,6 +1271,13 @@ final class RealtimeVoiceManager: ObservableObject {
         // P1-5: 在权限弹窗 await 之前即推进世代号，避免弹窗期间退出产生僵尸通话
         connectionEpoch &+= 1
         let epoch = connectionEpoch
+
+        // 预先展示目标会话标题并进入连接态，避免载入历史会话上下文期间界面短暂闪现 .idle
+        boundAppState = appState
+        boundSessionId = context?.sessionId ?? appState.currentSession?.id
+        boundConversationId = context?.conversationId ?? appState.conversationId ?? appState.currentSession?.conversationId
+        boundSessionTitle = context?.sessionTitle ?? appState.currentSession.map { appState.title(of: $0) }
+        phase = .connecting
 
         // 先停止普通听写/朗读，避免音频会话冲突
         SpeechManager.shared.stopSpeaking()
@@ -1266,7 +1290,28 @@ final class RealtimeVoiceManager: ObservableObject {
             return
         }
 
+        // 若从历史会话切入且该会话尚未切换或回放仍在加载，先等待回放就绪，确保上下文与 conversationId 完整
+        if let wantedSid = context?.sessionId, !wantedSid.isEmpty, appState.currentSession?.id != wantedSid {
+            isPreparingSessionContext = true
+            await appState.openSessionById(wantedSid)
+            isPreparingSessionContext = false
+            guard connectionEpoch == epoch, !Task.isCancelled else { return }
+        } else if appState.loadingSession != nil {
+            isPreparingSessionContext = true
+            await appState.ensureCurrentSessionLoaded(timeoutSeconds: 3.5)
+            isPreparingSessionContext = false
+            guard connectionEpoch == epoch, !Task.isCancelled else { return }
+        }
+
         boundAppState = appState
+        boundSessionId = appState.currentSession?.id ?? context?.sessionId
+        boundConversationId = {
+            if let c = appState.conversationId, !c.isEmpty { return c }
+            if let c = appState.currentSession?.conversationId, !c.isEmpty { return c }
+            if let c = context?.conversationId, !c.isEmpty { return c }
+            return nil
+        }()
+        boundSessionTitle = appState.currentSession.map { appState.title(of: $0) } ?? context?.sessionTitle
         pendingContextSummary = buildRecentChatContext(from: appState.items)
         preferSpeaker = config.preferSpeaker
         showCaptions = config.showCaptionsByDefault
@@ -1514,11 +1559,20 @@ final class RealtimeVoiceManager: ObservableObject {
         phase = .error(message)
     }
 
-    func stopSession() {
+    func stopSession(ifMatching token: UUID? = nil, force: Bool = false) {
+        // 防止旧弹窗滞后的 onDisappear 误杀刚刚重新打开的新实时语音连接
+        if !force, let token, let active = activeOverlayToken, token != active {
+            return
+        }
+        activeOverlayToken = nil
+        isPreparingSessionContext = false
         connectionEpoch &+= 1
         transportGuard.invalidate(epoch: connectionEpoch)
         teardownAllTasksAndAudio()
         boundAppState = nil
+        boundSessionId = nil
+        boundConversationId = nil
+        boundSessionTitle = nil
         callStartedAt = nil
         externalAudioRouteName = nil
         phase = .idle
@@ -1903,6 +1957,9 @@ final class RealtimeVoiceManager: ObservableObject {
         if !custom.isEmpty {
             lines.append("用户自定义补充指令：\(custom)")
         }
+        if let title = boundSessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            lines.append("当前已绑定历史会话「\(title)」，用户正在接着该会话继续语音交流；请结合下方最近聊天上下文自然承接。")
+        }
         if !pendingContextSummary.isEmpty {
             lines.append("当前文字会话最近上下文供参考：\n\(pendingContextSummary)")
         }
@@ -1911,24 +1968,24 @@ final class RealtimeVoiceManager: ObservableObject {
 
     private func buildRecentChatContext(from items: [ChatItem]) -> String {
         var snippets: [String] = []
-        for item in items.suffix(12) {
+        for item in items.suffix(16) {
             switch item.kind {
             case .user(let text, _, _):
                 let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty {
-                    snippets.append("用户：\(String(clean.prefix(240)))")
+                    snippets.append("用户：\(String(clean.prefix(260)))")
                 }
             case .assistant(let text):
                 let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty {
-                    snippets.append("Antigravity：\(String(clean.prefix(320)))")
+                    snippets.append("Antigravity：\(String(clean.prefix(360)))")
                 }
             default:
                 break
             }
         }
-        let joined = snippets.suffix(6).joined(separator: "\n")
-        return String(joined.prefix(1500))
+        let joined = snippets.suffix(8).joined(separator: "\n")
+        return String(joined.prefix(2000))
     }
 
     // MARK: - Antigravity 工具桥接执行（防并发清空 + response.create 排队防冲突）
@@ -1965,13 +2022,19 @@ final class RealtimeVoiceManager: ObservableObject {
         phase = .runningAgent(step: stepText)
         appendCaption(role: .agent, text: "派发任务：\(prompt)")
 
+        let expectedSid = boundSessionId
+        let expectedCid = boundConversationId
         let task = Task { @MainActor [weak self] in
             defer {
                 if let self, self.connectionEpoch == epoch {
                     self.activeToolTasks.removeValue(forKey: callId)
                 }
             }
-            let result = await appState.executeLiveVoiceTask(prompt: prompt) { [weak self] step in
+            let result = await appState.executeLiveVoiceTask(
+                prompt: prompt,
+                expectedSessionId: expectedSid,
+                expectedConversationId: expectedCid
+            ) { [weak self] step in
                 guard let self, self.connectionEpoch == epoch else { return }
                 self.activeAgentStep = step
                 self.phase = .runningAgent(step: step)

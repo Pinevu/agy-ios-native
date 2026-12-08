@@ -7,11 +7,21 @@ struct LiveVoiceOverlayView: View {
     @ObservedObject private var live = RealtimeVoiceManager.shared
     @Environment(\.dismiss) private var dismiss
 
+    var sessionContext: LiveVoiceSessionContext? = nil
+
     @State private var showSettings = false
     @State private var showQuickModelSheet = false
     @State private var didAutoStart = false
     @State private var resumeAfterSettings = false
     @State private var isCaptionsExpanded = false
+    @State private var overlayToken = UUID()
+
+    private var boundSessionDisplayTitle: String? {
+        let raw = (live.boundSessionTitle ?? sessionContext?.sessionTitle)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw, !raw.isEmpty else { return nil }
+        return raw
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -43,6 +53,25 @@ struct LiveVoiceOverlayView: View {
                         .padding(.horizontal, 18)
                         .padding(.top, 8)
                         .layoutPriority(2)
+
+                    if live.isConfigured, let title = boundSessionDisplayTitle {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bubble.left.and.bubble.right.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(phaseColors[0])
+                            Text("续聊 · \(title)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.76))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 4.5)
+                        .background(.white.opacity(0.08), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.11), lineWidth: 0.5))
+                        .padding(.horizontal, 24)
+                        .padding(.top, 6)
+                        .layoutPriority(2)
+                    }
 
                     if !live.isConfigured {
                         unconfiguredView
@@ -119,11 +148,17 @@ struct LiveVoiceOverlayView: View {
             guard !didAutoStart else { return }
             didAutoStart = true
             if live.isConfigured {
-                Task { await live.startSession(appState: state) }
+                Task {
+                    await live.startSession(
+                        appState: state,
+                        context: sessionContext,
+                        overlayToken: overlayToken
+                    )
+                }
             }
         }
         .onDisappear {
-            live.stopSession()
+            live.stopSession(ifMatching: overlayToken)
         }
         .onChange(of: live.phase) { newPhase in
             if UIAccessibility.isVoiceOverRunning {
@@ -140,7 +175,13 @@ struct LiveVoiceOverlayView: View {
             let shouldResume = resumeAfterSettings
             resumeAfterSettings = false
             if live.isConfigured && (shouldResume || !live.phase.isActiveSession) {
-                Task { await live.startSession(appState: state) }
+                Task {
+                    await live.startSession(
+                        appState: state,
+                        context: sessionContext,
+                        overlayToken: overlayToken
+                    )
+                }
             }
         }) {
             VoiceSettingsSheet(initialTab: 0)
@@ -150,7 +191,13 @@ struct LiveVoiceOverlayView: View {
             QuickLiveModelSheet(onApplyAndReconnect: {
                 showQuickModelSheet = false
                 if live.isConfigured {
-                    Task { await live.startSession(appState: state) }
+                    Task {
+                        await live.startSession(
+                            appState: state,
+                            context: sessionContext,
+                            overlayToken: overlayToken
+                        )
+                    }
                 }
             }, onOpenFullSettings: {
                 showQuickModelSheet = false
@@ -167,7 +214,7 @@ struct LiveVoiceOverlayView: View {
     private func openLiveSettingsSafely() {
         resumeAfterSettings = live.isConfigured
         if live.phase.isActiveSession {
-            live.stopSession()
+            live.stopSession(ifMatching: overlayToken)
         }
         showSettings = true
     }
@@ -348,7 +395,7 @@ struct LiveVoiceOverlayView: View {
             Spacer()
 
             Button {
-                live.stopSession()
+                live.stopSession(ifMatching: overlayToken)
                 dismiss()
             } label: {
                 Text("返回聊天")
@@ -593,7 +640,7 @@ struct LiveVoiceOverlayView: View {
             }
 
             VStack(spacing: 3) {
-                Text(live.isMuted ? "麦克风已静音" : live.phase.title)
+                Text(live.isMuted ? "麦克风已静音" : (live.isPreparingSessionContext ? "正在同步会话上下文…" : live.phase.title))
                     .font(.system(size: compactLayout ? 17 : 19, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
@@ -653,7 +700,13 @@ struct LiveVoiceOverlayView: View {
             }
             HStack(spacing: 10) {
                 Button {
-                    Task { await live.startSession(appState: state) }
+                    Task {
+                        await live.startSession(
+                            appState: state,
+                            context: sessionContext,
+                            overlayToken: overlayToken
+                        )
+                    }
                 } label: {
                     Label("重新连接", systemImage: "arrow.clockwise")
                         .font(.system(size: 13, weight: .semibold))
@@ -986,7 +1039,7 @@ struct LiveVoiceOverlayView: View {
                 fg: .white
             ) {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                live.stopSession()
+                live.stopSession(ifMatching: overlayToken)
                 dismiss()
             }
             .frame(maxWidth: .infinity)

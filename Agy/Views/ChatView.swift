@@ -177,14 +177,19 @@ private func sameChatKind(_ a: ChatItemKind, _ b: ChatItemKind) -> Bool {
     }
 }
 
+private struct LiveVoiceLaunchRequest: Identifiable, Equatable {
+    let id = UUID()
+    let context: LiveVoiceSessionContext
+}
+
 private enum ChatFullScreenCover: Identifiable, Equatable {
     case camera
-    case liveVoice
+    case liveVoice(LiveVoiceLaunchRequest)
 
     var id: String {
         switch self {
         case .camera: return "camera"
-        case .liveVoice: return "liveVoice"
+        case .liveVoice(let req): return "liveVoice-\(req.id.uuidString)"
         }
     }
 }
@@ -306,6 +311,7 @@ struct ChatView: View {
     @State private var showResumeAccountPicker = false
     @State private var showAccountsManager = false
     @State private var activeCover: ChatFullScreenCover? = nil
+    @State private var pendingLiveVoiceTask: Task<Void, Never>? = nil
     @State private var showPhotoPicker = false
     @State private var lastObservedSessionId: String? = nil
     @State private var isImportingFiles = false
@@ -416,7 +422,13 @@ struct ChatView: View {
             )
 
             if showDrawer {
-                DrawerView(isPresented: $showDrawer, subpageOpen: $drawerSubpageOpen)
+                DrawerView(
+                    isPresented: $showDrawer,
+                    subpageOpen: $drawerSubpageOpen,
+                    onStartLiveVoice: { session in
+                        presentLiveVoice(for: session, fromMenu: true)
+                    }
+                )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(.systemBackground).ignoresSafeArea())
                     .transition(.move(edge: .leading))
@@ -593,15 +605,19 @@ struct ChatView: View {
                     .presentationDragIndicator(.visible)
             }
         }
-        .fullScreenCover(item: $activeCover) { cover in
-            switch cover {
-            case .camera:
-                CameraPicker(image: $capturedImage)
-                    .ignoresSafeArea()
-            case .liveVoice:
-                LiveVoiceOverlayView()
-                    .environmentObject(state)
-            }
+        // 将 .fullScreenCover 隔离在独立底层锚点上，彻底避免与上方 8 个 .sheet / .confirmationDialog 争抢同一 UIViewController 呈现链
+        .background {
+            Color.clear
+                .fullScreenCover(item: $activeCover) { cover in
+                    switch cover {
+                    case .camera:
+                        CameraPicker(image: $capturedImage)
+                            .ignoresSafeArea()
+                    case .liveVoice(let req):
+                        LiveVoiceOverlayView(sessionContext: req.context)
+                            .environmentObject(state)
+                    }
+                }
         }
         .onChange(of: capturedImage) { img in
             guard let img else { return }
@@ -717,12 +733,110 @@ struct ChatView: View {
         }
     }
 
+    /// 统一且防丢弃的实时语音入口路由：
+    /// 1) 清理键盘/侧边栏/弹层并避免与 UIKit 退场动画冲突；
+    /// 2) 显式绑定目标历史会话 ID / conversationId / 标题；
+    /// 3) 每次生成唯一 UUID 请求体，杜绝 activeCover 卡死在旧值导致点击无响应。
+    private func presentLiveVoice(for targetSession: Session? = nil, fromMenu: Bool = false) {
+        pendingLiveVoiceTask?.cancel()
+        dismissKeyboard()
+
+        let hadDrawer = showDrawer
+        let hadModalOverlay = fromMenu
+            || (chatSubpage != nil)
+            || (chatToolSheet != nil)
+            || showRunningList
+            || showModelPicker
+            || showResumeModelPicker
+            || showResumeAccountPicker
+            || showAccountsManager
+            || showTransferSheet
+            || (assistantMenu != nil)
+            || (activeCover != nil)
+
+        if showDrawer {
+            withAnimation(.easeOut(duration: 0.20)) { showDrawer = false }
+        }
+        if chatSubpage != nil { closeChatSubpageImmediate() }
+        if chatToolSheet != nil { chatToolSheet = nil }
+        if showRunningList { showRunningList = false }
+        if showModelPicker { showModelPicker = false }
+        if showResumeModelPicker { showResumeModelPicker = false }
+        if showResumeAccountPicker { showResumeAccountPicker = false }
+        if showAccountsManager { showAccountsManager = false }
+        if showTransferSheet { showTransferSheet = false }
+        if assistantMenu != nil { assistantMenu = nil }
+        if activeCover != nil { activeCover = nil }
+
+        let fallbackSession = targetSession ?? state.currentSession
+        let fallbackContext = LiveVoiceSessionContext(
+            sessionId: fallbackSession?.id,
+            conversationId: targetSession?.conversationId ?? state.conversationId ?? fallbackSession?.conversationId,
+            sessionTitle: fallbackSession.map { state.title(of: $0) }
+        )
+
+        pendingLiveVoiceTask = Task { @MainActor in
+            if let s = targetSession, state.currentSession?.id != s.id || state.items.isEmpty {
+                Task { await state.open(s) }
+            }
+            if hadDrawer || hadModalOverlay {
+                try? await Task.sleep(nanoseconds: fromMenu ? 260_000_000 : 230_000_000)
+            }
+            await Self.waitUntilPresentationReady(maxWaitMs: 900)
+            guard !Task.isCancelled else { return }
+
+            let activeSession = targetSession ?? state.currentSession
+            let ctx = LiveVoiceSessionContext(
+                sessionId: activeSession?.id ?? fallbackContext.sessionId,
+                conversationId: {
+                    if let c = state.conversationId, !c.isEmpty { return c }
+                    if let c = activeSession?.conversationId, !c.isEmpty { return c }
+                    return fallbackContext.conversationId
+                }(),
+                sessionTitle: activeSession.map { state.title(of: $0) } ?? fallbackContext.sessionTitle
+            )
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            activeCover = .liveVoice(LiveVoiceLaunchRequest(context: ctx))
+        }
+    }
+
+    @MainActor
+    private static func waitUntilPresentationReady(maxWaitMs: Int = 900) async {
+        let deadline = Date().addingTimeInterval(Double(max(120, maxWaitMs)) / 1000.0)
+        while Date() < deadline {
+            guard !Task.isCancelled else { return }
+            if !hasActiveBlockingPresentation() {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+    }
+
+    @MainActor
+    private static func hasActiveBlockingPresentation() -> Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWindow = scenes
+            .flatMap(\.windows)
+            .first(where: { $0.isKeyWindow && $0.windowLevel == .normal })
+            ?? scenes.first(where: { $0.activationState == .foregroundActive })?
+                .windows.first(where: { $0.windowLevel == .normal })
+        guard var vc = keyWindow?.rootViewController else { return false }
+        while let presented = vc.presentedViewController {
+            if presented.isBeingDismissed || presented.isBeingPresented {
+                return true
+            }
+            vc = presented
+        }
+        return vc !== keyWindow?.rootViewController
+    }
+
     // MARK: - DeepLink 分发
 
     private func consumePendingDeepLink() {
         guard state.isLoggedIn, let route = router.consume() else { return }
-        if activeCover == .liveVoice {
-            RealtimeVoiceManager.shared.stopSession()
+        pendingLiveVoiceTask?.cancel()
+        if case .liveVoice = activeCover {
+            RealtimeVoiceManager.shared.stopSession(force: true)
             activeCover = nil
         }
         showDrawer = false
@@ -923,10 +1037,7 @@ struct ChatView: View {
 
                 Menu {
                     Button {
-                        dismissKeyboard()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                            activeCover = .liveVoice
-                        }
+                        presentLiveVoice(fromMenu: true)
                     } label: {
                         Label("实时语音对话 (Live)", systemImage: "waveform.and.mic")
                     }
@@ -1656,10 +1767,7 @@ struct ChatView: View {
                 tagColor: .cyan
             ) {
                 input = ""
-                dismissKeyboard()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                    activeCover = .liveVoice
-                }
+                presentLiveVoice()
             },
             SlashMenuItem(
                 id: "cmd-files",
@@ -2369,9 +2477,7 @@ struct ChatView: View {
                     let empty = trimmed.isEmpty && state.attachments.isEmpty
                     if empty && !state.isCurrentTaskRunning {
                         if speech.isTranscribing { return }
-                        dismissKeyboard()
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        activeCover = .liveVoice
+                        presentLiveVoice()
                         return
                     }
                     inputFocused = false
