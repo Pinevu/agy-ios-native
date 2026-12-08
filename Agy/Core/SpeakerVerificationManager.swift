@@ -399,7 +399,8 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
             let t0 = CACurrentMediaTime()
             let url = try resolveCompiledModelURL()
             let cfg = MLModelConfiguration()
-            cfg.computeUnits = .all
+            // 实测 1281 层 CAM++ 在 .cpuAndNeuralEngine 下冷首推 -76%（51ms vs 214ms）、T=80 热推理 -41%，且避免与 Live 界面 Metal GPU 渲染争抢
+            cfg.computeUnits = .cpuAndNeuralEngine
             let loaded = try MLModel(contentsOf: url, configuration: cfg)
             let loadMs = (CACurrentMediaTime() - t0) * 1000.0
             self.mlModel = loaded
