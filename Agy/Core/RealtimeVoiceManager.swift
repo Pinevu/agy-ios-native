@@ -392,7 +392,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var pcm16Format: AVAudioFormat?
     private var playbackFloatFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
+    private var voiceprint16kFormat: AVAudioFormat?
+    private var voiceprintConverter: AVAudioConverter?
     private var micBuffer = Data()
+    private var micRaw16kSamples: [Float] = []
     private var micRawSumSq: Float = 0
     private var micRawFrameCount: Int = 0
     private var chunkByteThreshold: Int = 2880 // ~60ms @ 24kHz PCM16 mono
@@ -426,6 +429,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var lastLevelEmitTime: CFTimeInterval = 0
 
     private var onMicChunk: ((Data, Float) -> Void)?
+    private var onMicLevel: ((Float) -> Void)?
     private var onPlaybackLevel: ((Float) -> Void)?
     private var onPlaybackFinished: ((Bool) -> Void)?
     private var onRouteChanged: ((String?) -> Void)?
@@ -441,6 +445,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         preferSpeaker: Bool,
         speakerGate: SpeakerVerificationGate? = nil,
         onMicChunk: @escaping (Data, Float) -> Void,
+        onMicLevel: ((Float) -> Void)? = nil,
         onPlaybackLevel: @escaping (Float) -> Void,
         onPlaybackFinished: @escaping (Bool) -> Void,
         onRouteChanged: @escaping (String?) -> Void,
@@ -475,6 +480,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 }
             }
             self.onMicChunk = onMicChunk
+            self.onMicLevel = onMicLevel
             self.onRouteChanged = onRouteChanged
             self.onAudioError = onAudioError
             self.playbackQueue.sync {
@@ -493,6 +499,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self?.isMuted = muted
             if muted {
                 self?.micBuffer.removeAll(keepingCapacity: true)
+                self?.micRaw16kSamples.removeAll(keepingCapacity: true)
                 self?.micRawSumSq = 0
                 self?.micRawFrameCount = 0
                 self?.speakerGate?.reset()
@@ -723,6 +730,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.speakerGate?.resetSession()
             self.speakerGate = nil
             self.onMicChunk = nil
+            self.onMicLevel = nil
             self.onRouteChanged = nil
             self.onAudioError = nil
             self.playbackQueue.sync {
@@ -981,7 +989,15 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             }
             formatRetryCount = 0
             converter = nil
+            voiceprint16kFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: 16000,
+                channels: 1,
+                interleaved: false
+            )
+            voiceprintConverter = nil
             micBuffer.removeAll(keepingCapacity: true)
+            micRaw16kSamples.removeAll(keepingCapacity: true)
             micRawSumSq = 0
             micRawFrameCount = 0
             tapCallbacksInCurrentRun = 0
@@ -1089,11 +1105,52 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         return nil
     }
 
+    /// 将未施加软件 AGC / 软限幅的干净单声道 Float32 麦克风帧抗混叠降采样至 16kHz，供声纹模型提取特征（与注册信道一致）
+    private func appendCleanVoiceprint16kLocked(_ inputBuffer: AVAudioPCMBuffer) {
+        let inFrames = Int(inputBuffer.frameLength)
+        let sr = inputBuffer.format.sampleRate
+        guard inFrames > 0, sr > 0, let inPtr = inputBuffer.floatChannelData?[0] else { return }
+        if abs(sr - 16000.0) < 1.0 {
+            micRaw16kSamples.append(contentsOf: UnsafeBufferPointer(start: inPtr, count: inFrames))
+            return
+        }
+        guard let vpFmt = voiceprint16kFormat else { return }
+        if voiceprintConverter == nil || abs(voiceprintConverter!.inputFormat.sampleRate - sr) > 1.0 {
+            voiceprintConverter = AVAudioConverter(from: inputBuffer.format, to: vpFmt)
+        }
+        guard let conv = voiceprintConverter else { return }
+        let outCap = AVAudioFrameCount(ceil(Double(inFrames) * (16000.0 / sr))) + 32
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: vpFmt, frameCapacity: outCap) else { return }
+        var consumed = false
+        var vpErr: NSError?
+        let status = conv.convert(to: outBuf, error: &vpErr) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return inputBuffer
+        }
+        if status != .error, vpErr == nil, outBuf.frameLength > 0, let outPtr = outBuf.floatChannelData?[0] {
+            micRaw16kSamples.append(contentsOf: UnsafeBufferPointer(start: outPtr, count: Int(outBuf.frameLength)))
+            if micRaw16kSamples.count > 8000 {
+                micRaw16kSamples.removeFirst(micRaw16kSamples.count - 8000)
+            }
+        }
+    }
+
     private func processOwnedCapturedBuffer(_ inputBuffer: AVAudioPCMBuffer, gen: Int) {
         queue.async { [weak self] in
             guard let self, self.startGeneration == gen, self.isRunning, !self.isInterrupted else { return }
             self.tapCallbacksInCurrentRun &+= 1
             guard !self.isMuted, let targetFmt = self.pcm16Format else { return }
+
+            let voiceprintActiveForFrame = (self.speakerGate?.isEffectivelyEnabled == true)
+            if voiceprintActiveForFrame {
+                // 在软件 AGC / tanhf 软限幅篡改波形之前提取干净抗混叠 16kHz 音频，彻底对齐声纹注册信道
+                self.appendCleanVoiceprint16kLocked(inputBuffer)
+            }
 
             // 远场自适应软件语音增益 + 逐采样斜坡平滑 + 软限幅：
             // 1) 在施加增益前记录原始 rawRMS 供声纹门禁能量门控完全解耦；
@@ -1216,6 +1273,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             if self.micBuffer.count >= self.chunkByteThreshold {
                 let chunk = self.micBuffer
                 self.micBuffer = Data(capacity: self.chunkByteThreshold * 2)
+                let clean16kChunk = self.micRaw16kSamples
+                self.micRaw16kSamples.removeAll(keepingCapacity: true)
                 let rawChunkRMS: Float? = self.micRawFrameCount > 0
                     ? sqrtf(self.micRawSumSq / Float(self.micRawFrameCount))
                     : nil
@@ -1271,9 +1330,18 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     self.echoGateBargeInUnlocked = false
                 }
 
+                // 声纹待验期间同样实时反馈麦克风能量给语音球 UI，避免用户开口时界面无动静误以为未收到声音
+                self.onMicLevel?(normLevel)
+
                 if let gate = self.speakerGate {
-                    // 端侧声纹门禁：能量门控使用未施加软件 AGC 的 rawChunkRMS 彻底解耦，仅放行授权机主声音
-                    let passedChunks = gate.processChunk(chunk, sampleRate: self.targetSampleRate, normLevel: normLevel, rawRMS: rawChunkRMS)
+                    // 端侧声纹门禁：能量门控使用未施加软件 AGC 的 rawChunkRMS，特征提取使用前置抗混叠干净 16kHz 音频
+                    let passedChunks = gate.processChunk(
+                        chunk,
+                        sampleRate: self.targetSampleRate,
+                        normLevel: normLevel,
+                        rawRMS: rawChunkRMS,
+                        cleanSamples16k: clean16kChunk.isEmpty ? nil : clean16kChunk
+                    )
                     for outChunk in passedChunks {
                         self.onMicChunk?(outChunk, normLevel)
                     }
@@ -1806,11 +1874,14 @@ final class RealtimeVoiceManager: ObservableObject {
         boundSessionTitle = context?.sessionTitle ?? appState.currentSession.map { appState.title(of: $0) }
         phase = .connecting
 
-        // 先停止普通听写/朗读，避免音频会话冲突；若开启声纹门禁，立刻在后台并行预热 Core ML（与权限/建连完全重叠）
+        // 先停止普通听写/朗读，避免音频会话冲突；同时并行预热声纹 Core ML 与刷新服务端长期记忆（与权限/载入完全重叠）
         SpeechManager.shared.stopSpeaking()
         SpeechManager.shared.cancelRecording()
         if SpeakerVerificationManager.shared.isEffectivelyActive {
             SpeakerVerificationManager.shared.preloadModelInBackground(priority: .userInitiated)
+        }
+        let memoryRefreshTask = Task { @MainActor in
+            await appState.refreshAgentMemory()
         }
 
         let micGranted = await requestMicPermission()
@@ -1866,9 +1937,19 @@ final class RealtimeVoiceManager: ObservableObject {
 
         SpeakerVerificationManager.shared.resetRealtimeStats()
         SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
-        if SpeakerVerificationManager.shared.isEffectivelyActive {
-            SpeakerVerificationManager.shared.preloadModelInBackground(priority: .userInitiated)
+
+        // 最多等待 1.2s 确保已拉取服务端最新长期记忆与专题笔记，超时则直接复用本地缓存不阻塞建连
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                _ = await memoryRefreshTask.value
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+            }
+            await group.next()
+            group.cancelAll()
         }
+        guard connectionEpoch == epoch, !Task.isCancelled else { return }
 
         openWebSocketConnection(epoch: epoch, isReconnect: false)
     }
@@ -1951,9 +2032,10 @@ final class RealtimeVoiceManager: ObservableObject {
                             if accepted {
                                 await MainActor.run { [weak self] in
                                     guard let self, self.connectionEpoch == epoch else { return }
+                                    // 声纹门禁的 isAssistantSpeaking 已由 audioPipeline.playbackQueue 精确同步维护，
+                                    // 此处仅更新 UI 播报态，杜绝 MainActor 异步滞后把门禁反锁在播报高门槛状态
                                     if !self.isAudioPlaying {
                                         self.isAudioPlaying = true
-                                        SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(true)
                                     }
                                     if self.activeAgentStep == nil && self.phase != .speaking {
                                         self.phase = .speaking
@@ -2020,7 +2102,7 @@ final class RealtimeVoiceManager: ObservableObject {
             sampleRate: config.effectiveSampleRate,
             preferSpeaker: preferSpeaker,
             speakerGate: SpeakerVerificationManager.shared.realtimeGate,
-            onMicChunk: { [weak self] pcmData, rms in
+            onMicChunk: { [weak self] pcmData, _ in
                 // P1-4: 麦克风 Base64 编码与 WS 发送完全在音频串行队列完成，零 MainActor 阻塞
                 if let ws = guardRef.currentTaskForMicSend(epoch: epoch) {
                     let b64 = pcmData.base64EncodedString()
@@ -2032,7 +2114,9 @@ final class RealtimeVoiceManager: ObservableObject {
                         }
                     }
                 }
-                // 仅节流推送音量浮点值到主线程驱动语音球
+            },
+            onMicLevel: { [weak self] rms in
+                // 节流推送麦克风音量到主线程驱动语音球（即使声纹门禁待验中也能即时响应）
                 let now = CACurrentMediaTime()
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionEpoch == epoch else { return }
@@ -2056,7 +2140,6 @@ final class RealtimeVoiceManager: ObservableObject {
                     guard let self, self.connectionEpoch == epoch else { return }
                     let wasPlaying = self.isAudioPlaying || self.phase == .speaking
                     self.isAudioPlaying = false
-                    SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
                     if wasPlaying {
                         self.audioLevel = 0
                     }
@@ -3150,6 +3233,10 @@ final class RealtimeVoiceManager: ObservableObject {
         if !custom.isEmpty {
             lines.append("用户自定义补充指令：\(custom)")
         }
+        let memoryContext = buildAgentMemoryContext()
+        if !memoryContext.isEmpty {
+            lines.append("以下为用户在「记忆与设定」中保存的跨会话长期记忆与专题笔记，请直接信任并在对话中自然运用（涉及用户所在城市、个人信息或偏好时无需重复询问；若需派发 ask_antigravity 查询天气等实时信息，请直接带上记忆中的位置等关键事实）：\n\(memoryContext)")
+        }
         if let title = boundSessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             lines.append("当前已绑定历史会话「\(title)」，用户正在接着该会话继续语音交流；请结合下方最近聊天上下文自然承接。")
         }
@@ -3157,6 +3244,53 @@ final class RealtimeVoiceManager: ObservableObject {
             lines.append("当前文字会话最近上下文供参考：\n\(pendingContextSummary)")
         }
         return lines.joined(separator: "\n")
+    }
+
+    private func buildAgentMemoryContext() -> String {
+        guard let appState = boundAppState, appState.agentMemoryEnabled else { return "" }
+        var sections: [String] = []
+
+        var soulLines: [String] = []
+        let soul = appState.agentSoul
+        let sName = soul.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sName.isEmpty { soulLines.append("- 助手称呼：\(sName)") }
+        let sRole = soul.role.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sRole.isEmpty { soulLines.append("- 角色定位：\(sRole)") }
+        let sStyle = soul.style.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sStyle.isEmpty { soulLines.append("- 回复风格：\(sStyle)") }
+        let sLang = soul.language.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sLang.isEmpty && sLang != "默认" && sLang != "跟随提问语言" {
+            soulLines.append("- 首选语言：\(sLang)")
+        }
+        if !soulLines.isEmpty {
+            sections.append("【Agent 身份与沟通偏好】\n" + soulLines.joined(separator: "\n"))
+        }
+
+        let sRules = soul.rules.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sRules.isEmpty {
+            sections.append("【全局行为准则】\n" + String(sRules.prefix(600)))
+        }
+
+        let coreMem = appState.globalMemory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !coreMem.isEmpty {
+            sections.append("【长期核心记忆】\n" + String(coreMem.prefix(1800)))
+        }
+
+        if appState.agentInjectNotes && !appState.memoryFiles.isEmpty {
+            var noteBlocks: [String] = []
+            for file in appState.memoryFiles.prefix(8) {
+                let text = (file.content ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                let title = file.name.hasSuffix(".md") ? String(file.name.dropLast(3)) : file.name
+                noteBlocks.append("### \(title)\n" + String(text.prefix(800)))
+            }
+            if !noteBlocks.isEmpty {
+                sections.append("【专题记忆笔记】\n" + noteBlocks.joined(separator: "\n\n"))
+            }
+        }
+
+        guard !sections.isEmpty else { return "" }
+        return String(sections.joined(separator: "\n\n").prefix(3600))
     }
 
     private func buildRecentChatContext(from items: [ChatItem]) -> String {

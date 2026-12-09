@@ -8,12 +8,12 @@ import UIKit
 // MARK: - 声纹门禁配置与注册模板模型（安全存入 Keychain）
 
 struct SpeakerVerificationConfig: Codable, Equatable {
-    var schemaVersion: Int? = 3
+    var schemaVersion: Int? = 4
     var enabled: Bool = false
     /// 余弦相似度通过阈值（3D-Speaker CAM++ 官方通用参考 0.33，实时短句推荐 0.30~0.44，默认 0.36）
     var threshold: Double = 0.36
-    /// 机主刚验证通过后的短词续话宽限期（秒），避免“对/好的/继续”等极短回复被误拒
-    var graceWindowSeconds: Double = 6.0
+    /// 机主刚验证通过后的短词续话宽限期（秒），AI 播报期间自动暂停扣减，避免“对/好的/继续”等短回复被误拒
+    var graceWindowSeconds: Double = 12.0
 }
 
 struct VoiceprintCheckLog: Identifiable, Equatable {
@@ -376,6 +376,7 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
     private let warmupLock = NSLock()
     private let inferenceLock = NSLock()
     private var mlModel: MLModel?
+    private var isFastBucketWarmed: Bool = false
     private var isWarmedUp: Bool = false
     private var loadError: String?
     private var cachedInputs: [Int: MLMultiArray] = [:]
@@ -385,6 +386,13 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         loadLock.lock()
         defer { loadLock.unlock() }
         return mlModel != nil && isWarmedUp
+    }
+
+    /// 实时快速桶（T=36）是否已完成预热；冷启动尚未就绪时门禁可安全降级直通，避免卡顿或丢句
+    var isFastBucketReady: Bool {
+        loadLock.lock()
+        defer { loadLock.unlock() }
+        return mlModel != nil && isFastBucketWarmed
     }
 
     var lastLoadError: String? {
@@ -431,7 +439,8 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         }
     }
 
-    /// 完整预热：加载 MLModel 并对实时固定桶（T=36 / T=80）各执行一次空跑推理，提前完成 Core ML / Espresso / ANE 图编译
+    /// 轻量快速预热：仅预热实时门禁使用的 T=36 与 T=80 固定桶（T=36 完成后立刻放行快桶标志），
+    /// 不再阻塞预热耗时的 T=160 长句桶，显著降低冷启动锁争用与首句延迟
     @discardableResult
     func preloadAndWarmup() -> Bool {
         guard preloadIfNeeded() else { return false }
@@ -445,10 +454,12 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         let t0 = CACurrentMediaTime()
         let dummy36 = [Float](repeating: 0, count: Self.fastBucketFrames * KaldiFbankExtractor.numMelBins)
         _ = runInferenceOnBucket(dummy36, bucketFrames: Self.fastBucketFrames, recordMetrics: false)
+        loadLock.lock()
+        self.isFastBucketWarmed = true
+        loadLock.unlock()
+
         let dummy80 = [Float](repeating: 0, count: Self.mediumBucketFrames * KaldiFbankExtractor.numMelBins)
         _ = runInferenceOnBucket(dummy80, bucketFrames: Self.mediumBucketFrames, recordMetrics: false)
-        let dummy160 = [Float](repeating: 0, count: Self.fullBucketFrames * KaldiFbankExtractor.numMelBins)
-        _ = runInferenceOnBucket(dummy160, bucketFrames: Self.fullBucketFrames, recordMetrics: false)
         let warmMs = (CACurrentMediaTime() - t0) * 1000.0
 
         loadLock.lock()
@@ -502,30 +513,11 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
 
         let totalFrames = fb.frames
         if preferFixedBucket {
-            // 实时链路严格复用已预热的 {36, 80, 160} 固定桶：
-            // 1) >= 160 帧 -> T=160；2) >= 80 帧 -> T=80；
-            // 3) 50..79 帧（常见 0.5~0.8s 短句）-> 首尾双 T=36 重叠融合，完整覆盖全句不再丢弃句首！
-            // 4) 20..49 帧 -> T=36 拟合
-            if totalFrames >= Self.fullBucketFrames {
-                let slice = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: totalFrames - Self.fullBucketFrames, targetFrames: Self.fullBucketFrames)
-                return runInferenceOnBucket(slice, bucketFrames: Self.fullBucketFrames, recordMetrics: true)
-            } else if totalFrames >= Self.mediumBucketFrames {
-                let slice = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: totalFrames - Self.mediumBucketFrames, targetFrames: Self.mediumBucketFrames)
+            // 实时链路严格只复用已预热的 {T=36, T=80} 单次推理桶：
+            // 绝不触发冷编译 T=160，也不对 50..79 帧跑冗余双推理，确保单次推理稳定在 15~35ms
+            if totalFrames >= 58 {
+                let slice = Self.fitFramesToBucket(fb.features, totalFrames: totalFrames, targetFrames: Self.mediumBucketFrames)
                 return runInferenceOnBucket(slice, bucketFrames: Self.mediumBucketFrames, recordMetrics: true)
-            } else if totalFrames >= 50 {
-                let s1 = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: 0, targetFrames: Self.fastBucketFrames)
-                let s2 = Self.sliceFrames(fb.features, totalFrames: totalFrames, startFrame: totalFrames - Self.fastBucketFrames, targetFrames: Self.fastBucketFrames)
-                var accum = [Float](repeating: 0, count: Self.embeddingDim)
-                var cnt = 0
-                if let e1 = runInferenceOnBucket(s1, bucketFrames: Self.fastBucketFrames, recordMetrics: true) {
-                    for i in 0..<Self.embeddingDim { accum[i] += e1[i] }
-                    cnt += 1
-                }
-                if let e2 = runInferenceOnBucket(s2, bucketFrames: Self.fastBucketFrames, recordMetrics: true) {
-                    for i in 0..<Self.embeddingDim { accum[i] += e2[i] }
-                    cnt += 1
-                }
-                return cnt > 0 ? Self.l2Normalize(accum) : nil
             } else {
                 let slice = Self.fitFramesToBucket(fb.features, totalFrames: totalFrames, targetFrames: Self.fastBucketFrames)
                 return runInferenceOnBucket(slice, bucketFrames: Self.fastBucketFrames, recordMetrics: true)
@@ -745,9 +737,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     }
 
     private enum VerifyReason {
-        case stage1Fast        // ~0.38s (T=36)：高分秒放行、明确低分秒拦截、灰色边界保留缓存升级 Stage 2
-        case stage2Confirm     // ~0.82s (T=80)：高精度二次确认
-        case stage3Final       // ~1.62s (T=160)：满窗终判（同人 0.75~0.83 vs 异人 ~0.23）
+        case stage1Fast        // ~0.30s (T=36)：快速判定，高分秒放行、极低分秒拦截、灰区升 Stage 2
+        case stage2Confirm     // ~0.65s (T=80)：终判确认（不再憋到 1.62s Stage 3 导致明显卡顿）
         case shortUtteranceEnd // 短句结束立即验真
         case periodicPassRecheck
         case blockedSwitchCheck
@@ -761,7 +752,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
 
     private var enabled: Bool = false
     private var threshold: Float = 0.36
-    private var graceWindowSeconds: CFTimeInterval = 6.0
+    private var graceWindowSeconds: CFTimeInterval = 12.0
     private var profile: VoiceprintProfile? = nil
     private var isAssistantSpeaking: Bool = false
     private var currentPlaybackLevel: Float = 0
@@ -771,6 +762,9 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private var pendingStage: Int = 0
     private var sessionGeneration: UInt64 = 0
     private var isInferenceInFlight: Bool = false
+    private var inferenceDispatchedAt: CFTimeInterval = 0
+    private var pendingUtteranceEnded: Bool = false
+    private var assistantSpeakingStartedAt: CFTimeInterval = 0
     private var speechWindow16k: [Float] = []
     private var preRollChunks: [Data] = []
     private var pendingChunks: [Data] = []
@@ -780,30 +774,31 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private var trailingSilenceChunks: Int = 0
     private var chunksSinceLastVerify: Int = 0
     private var lastVerifiedTime: CFTimeInterval = 0
-    private var idleNoiseFloorLevel: Float = 0.004
-    /// 最近 ~1.08s（36 × 30ms）原始能量滑动窗口，用于全状态识别稳态底噪漂移并消除 .blockedOther/.verifiedPass 死锁
+    private var idleNoiseFloorLevel: Float = 0.0035
+    /// 最近 ~1.08s（36 × 30ms）原始能量滑动窗口，用于识别持续稳态环境底噪（空调/风扇）
     private var recentEnergyWindow: [Float] = []
     private let energyWindowCapacity: Int = 36
     private var noiseCalibrationChunks: Int = 0
 
-    /// 30ms 切片本地能量双门槛（滞回防抖：AI 安静时自适应底噪灵敏捕获远场人声，AI 播报时随扬声器电平动态抬高抑制回声）
-    private let onsetNormThresholdIdle: Float = 0.012
-    private let onsetNormThresholdDuringPlayback: Float = 0.055
-    private let sustainNormThreshold: Float = 0.008
-    /// 渐进式三阶段验证样本数（严格对应预热固定桶 T=36 / T=80 / T=160）
-    private let stage1Samples16k: Int = 6000    // 0.375s -> T=36
-    private let stage2Samples16k: Int = 13200   // 0.825s -> T=80
-    private let stage3Samples16k: Int = 26000   // 1.625s -> T=160
-    /// 滚动滑动窗口上限（1.65s @ 16kHz = 26400 样本，支持完整 T=160 桶）
-    private let maxWindowSamples16k: Int = 26400
+    /// 30ms 切片本地能量双门槛（远场灵敏拾音，AI 播报期间随扬声器电平动态抬高过滤回声）
+    private let onsetNormThresholdIdle: Float = 0.0075
+    private let onsetNormThresholdDuringPlayback: Float = 0.036
+    private let sustainNormThreshold: Float = 0.0045
+    /// 极速两阶段验证样本数（严格对应预热固定桶 T=36 / T=80）
+    private let stage1Samples16k: Int = 4800    // 0.30s -> T=36 快速放行
+    private let stage2Samples16k: Int = 10400   // 0.65s -> T=80 终判
+    /// 滚动滑动窗口上限（1.0s @ 16kHz = 16000 样本，始终保持最新鲜人声）
+    private let maxWindowSamples16k: Int = 16000
     /// 句首静音前导环形缓存（6 × 30ms = 180ms，避免吞掉开头清辅音并给 server_vad 提供干净前导静音）
     private let maxPreRollChunks: Int = 6
-    /// 预缓冲原始 PCM 切片上限（最多 60 片 ≈ 1.80s，确保 Stage 2/3 通过时完整保留整句开头）
-    private let maxPendingChunks: Int = 60
-    /// 机主说完后透传尾静音切片数（18 × 30ms = 540ms，充分覆盖 300ms server_vad 且在 AI 开声前及时关窗防回声）
-    private let trailingSilencePassLimit: Int = 18
-    /// 拦截他人声音后的静音复位切片数（8 × 30ms ≈ 240ms）
-    private let blockedSilenceResetLimit: Int = 8
+    /// 预缓冲原始 PCM 切片上限（最多 40 片 ≈ 1.20s，覆盖 Stage 2 确认与前导静音）
+    private let maxPendingChunks: Int = 40
+    /// 单次推理最大等待时间（超过后在非播报态自动降级放行，绝不让通话卡死或丢句）
+    private let inferenceTimeoutSeconds: CFTimeInterval = 0.45
+    /// 机主说完后透传尾静音切片数（15 × 30ms = 450ms，稳定触发 300ms server_vad 且快速收敛）
+    private let trailingSilencePassLimit: Int = 15
+    /// 拦截他人声音后的静音复位切片数（6 × 30ms = 180ms）
+    private let blockedSilenceResetLimit: Int = 6
 
     var onVerificationEvent: ((VoiceprintCheckLog, SpeakerInferenceMetrics) -> Void)?
     /// 当后台 verifyQueue 放行待发音频时通知音频采集队列立刻拉取发送（无需等下一个 30ms 切片）
@@ -839,14 +834,21 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         configLock.unlock()
 
         if speaking && !wasSpeaking {
-            // AI 开始发声：立刻关闭上轮敞开的 .verifiedPass，并清空底噪滑窗防止扬声器残余能量污染底噪估计
+            // AI 开始发声：立刻关闭上轮敞开的 .verifiedPass，记录播报起点以便播报结束后顺延机主宽限期
             stateLock.lock()
+            assistantSpeakingStartedAt = CACurrentMediaTime()
             recentEnergyWindow.removeAll(keepingCapacity: true)
             stateLock.unlock()
             closeTurnForAssistantReply()
         } else if !speaking && wasSpeaking {
-            // AI 播报结束：清空滑窗；若因播报回声处于 .blockedOther，立刻复位为 .gatedIdle，机主无需等待即可直接开口
+            // AI 播报结束：将 AI 播报时长顺延至 lastVerifiedTime（不消耗机主宽限期），清空滑窗并复位 .blockedOther
             stateLock.lock()
+            let now = CACurrentMediaTime()
+            if assistantSpeakingStartedAt > 0 && lastVerifiedTime > 0 {
+                let spokeDur = max(0, min(60.0, now - assistantSpeakingStartedAt))
+                lastVerifiedTime += spokeDur
+            }
+            assistantSpeakingStartedAt = 0
             recentEnergyWindow.removeAll(keepingCapacity: true)
             if state == .blockedOther {
                 sessionGeneration &+= 1
@@ -889,7 +891,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         recentEnergyWindow.removeAll(keepingCapacity: true)
         noiseCalibrationChunks = 0
         lastVerifiedTime = 0
-        idleNoiseFloorLevel = 0.004
+        assistantSpeakingStartedAt = 0
+        idleNoiseFloorLevel = 0.0035
         stateLock.unlock()
     }
 
@@ -897,6 +900,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         state = .gatedIdle
         pendingStage = 0
         isInferenceInFlight = false
+        inferenceDispatchedAt = 0
+        pendingUtteranceEnded = false
         speechWindow16k.removeAll(keepingCapacity: true)
         pendingChunks.removeAll(keepingCapacity: true)
         readyBurstChunks.removeAll(keepingCapacity: true)
@@ -925,11 +930,17 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     }
 
     /// 非阻塞处理每个 30ms 麦克风 PCM16 切片（< 0.05ms，绝不在音频采集队列同步跑 Core ML 推理）：
-    /// - 门禁关闭或未注册时零拷贝原样透传；
+    /// - 门禁关闭、未注册、或非播报态下 Core ML 冷启动尚未就绪时直接零延迟放行（Fail-Open）；
     /// - `rawRMS` 为未施加前置软件 AGC 增益的原始麦克风 RMS，使声纹门禁能量门控与软件 AGC 彻底解耦；
-    /// - 门禁开启时，句首缓冲达 375ms 即异步投递至 verifyQueue（固定桶 T=36），通过后立即合并放行（含 180ms 句首 pre-roll），
-    ///   后续切片直通零延迟；旁人声音直接丢弃绝不发送给 server_vad。
-    func processChunk(_ pcm16Chunk: Data, sampleRate: Double, normLevel: Float, rawRMS: Float? = nil) -> [Data] {
+    /// - `cleanSamples16k` 为施加软件 AGC / 软限幅前经抗混叠转换的干净 16kHz Float32 语音，与注册信道高度一致；
+    /// - 门禁开启时，0.30s 即触发 Stage 1（T=36），最晚 0.65s 完成 Stage 2（T=80）终判，且具备 450ms 超时降级保护。
+    func processChunk(
+        _ pcm16Chunk: Data,
+        sampleRate: Double,
+        normLevel: Float,
+        rawRMS: Float? = nil,
+        cleanSamples16k: [Float]? = nil
+    ) -> [Data] {
         configLock.lock()
         let isGateActive = self.enabled
         let curThreshold = self.threshold
@@ -943,12 +954,35 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             return [pcm16Chunk]
         }
 
+        // 冷启动模型尚未预热完成时：非播报态直接 Fail-Open 放行，彻底消除刚接通说话卡顿 2~4 秒或首句丢失
+        if !aiSpeaking && !model.isFastBucketReady {
+            stateLock.lock()
+            var out: [Data] = []
+            if !readyBurstChunks.isEmpty {
+                out.append(contentsOf: Self.mergeChunks(readyBurstChunks))
+                readyBurstChunks.removeAll(keepingCapacity: true)
+            }
+            if state != .gatedIdle {
+                sessionGeneration &+= 1
+                resetTurnLocked()
+            }
+            stateLock.unlock()
+            out.append(pcm16Chunk)
+            return out
+        }
+
         stateLock.lock()
         defer { stateLock.unlock() }
 
         let now = CACurrentMediaTime()
-        let samples16kNow = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
-        // 能量门控与前置软件 AGC 完全解耦：优先使用未放大的原始麦克风 RMS，避免软件增益抬高稳态底噪引发门禁死锁
+        let samples16kNow: [Float]
+        if let clean = cleanSamples16k, !clean.isEmpty {
+            samples16kNow = clean
+        } else {
+            samples16kNow = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
+        }
+
+        // 能量门控与前置软件 AGC 完全解耦：优先使用未放大的原始麦克风 RMS
         let gateLevel: Float
         let isDigitalSilence: Bool
         if let raw = rawRMS, raw.isFinite, raw >= 0 {
@@ -963,17 +997,11 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             isDigitalSilence = chunkRMS < 1e-5 && normLevel < 1e-5
         }
 
-        // 全状态自适应底噪追踪（解除原 <= 0.014 硬天花板，忽略启动数字零帧）：
-        // 1) 任意非播报状态出现更低电平即快速向下收敛；
-        // 2) 通过 1.08s 能量分位平坦度 + 0.36s/0.48s 尾部超平坦检测识别稳态环境底噪（空调/风扇/街道），
-        //    即便处于 .blockedOther/.verifiedPass/.pendingVerify 也能零误报收敛并自愈解锁；
-        // 3) 空闲态在起振门槛以下慢速向上适应微幅底噪漂移。
+        // 稳健自适应底噪追踪：
+        // 1) 仅严格满足 1.08s 极平坦分布（p85 <= p15 * 1.28 + 0.0012）才认定为稳态环境底噪，杜绝把柔和人声误当底噪抬高门槛锁死麦克风；
+        // 2) 空闲态向下快速收敛、向上仅微幅追踪，且底噪上限严格钳位至 0.08。
         var isStationaryNoise = false
         var stationaryP25: Float = 0
-        var isTail16Flat = false
-        var tail16P25: Float = 0
-        var isTail12UltraFlat = false
-        var tail12P25: Float = 0
         if !aiSpeaking && !isDigitalSilence {
             noiseCalibrationChunks += 1
             recentEnergyWindow.append(gateLevel)
@@ -982,7 +1010,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             }
 
             if gateLevel < idleNoiseFloorLevel {
-                let downAlpha: Float = noiseCalibrationChunks <= 12 ? 0.25 : 0.15
+                let downAlpha: Float = noiseCalibrationChunks <= 12 ? 0.28 : 0.18
                 idleNoiseFloorLevel = idleNoiseFloorLevel * (1.0 - downAlpha) + gateLevel * downAlpha
             }
 
@@ -991,62 +1019,40 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 let p15 = sorted[max(0, (sorted.count * 15) / 100)]
                 let p25 = sorted[max(0, (sorted.count * 25) / 100)]
                 let p85 = sorted[min(sorted.count - 1, (sorted.count * 85) / 100)]
-                if p85 <= max(p15 * 1.65, p15 + 0.008) && p25 < 0.28 {
+                if p85 <= (p15 * 1.28 + 0.0012) && p25 < 0.08 {
                     isStationaryNoise = true
                     stationaryP25 = p25
                     if p25 > idleNoiseFloorLevel {
-                        idleNoiseFloorLevel = idleNoiseFloorLevel * 0.80 + p25 * 0.20
+                        idleNoiseFloorLevel = idleNoiseFloorLevel * 0.88 + p25 * 0.12
                     }
                 }
             }
 
-            if recentEnergyWindow.count >= 16 {
-                let tail16 = Array(recentEnergyWindow.suffix(16)).sorted()
-                let tp15 = tail16[2]
-                let tp25 = tail16[4]
-                let tp85 = tail16[13]
-                if tp85 <= max(tp15 * 1.32, tp15 + 0.004) && tp25 < 0.28 {
-                    isTail16Flat = true
-                    tail16P25 = tp25
-                }
-            }
-
-            if recentEnergyWindow.count >= 12 {
-                let tail12 = Array(recentEnergyWindow.suffix(12)).sorted()
-                let t12p15 = tail12[1]
-                let t12p25 = tail12[3]
-                let t12p85 = tail12[10]
-                if t12p85 <= max(t12p15 * 1.26, t12p15 + 0.0035) && t12p25 < 0.28 {
-                    isTail12UltraFlat = true
-                    tail12P25 = t12p25
-                }
-            }
-
             if state == .gatedIdle {
-                let provisionalOnset = min(0.45, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.85 + 0.004))
+                let provisionalOnset = min(0.18, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.55 + 0.003))
                 if gateLevel >= idleNoiseFloorLevel && gateLevel < provisionalOnset {
-                    let upAlpha: Float = noiseCalibrationChunks <= 20 ? 0.08 : 0.015
+                    let upAlpha: Float = noiseCalibrationChunks <= 16 ? 0.05 : 0.01
                     idleNoiseFloorLevel = idleNoiseFloorLevel * (1.0 - upAlpha) + gateLevel * upAlpha
                 }
             }
 
-            idleNoiseFloorLevel = max(0.002, min(0.28, idleNoiseFloorLevel))
+            idleNoiseFloorLevel = max(0.002, min(0.08, idleNoiseFloorLevel))
         }
 
-        let adaptiveIdleOnset = min(0.45, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.85 + 0.004))
-        let adaptiveIdleSustain = min(0.36, max(sustainNormThreshold, idleNoiseFloorLevel * 1.35 + 0.002))
+        let adaptiveIdleOnset = min(0.18, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.55 + 0.003))
+        let adaptiveIdleSustain = min(0.14, max(sustainNormThreshold, idleNoiseFloorLevel * 1.20 + 0.0015))
 
-        // AI 播报期间按扬声器实时响度动态抬高起振门槛，过滤残余扬声器回声同时保留清晰机主打断
+        // AI 播报期间按扬声器实时响度适度抬高起振门槛，拦截扬声器回声同时保留清晰机主打断
         let onsetThresh: Float = aiSpeaking
-            ? max(onsetNormThresholdDuringPlayback, playLevel * 0.28)
+            ? max(onsetNormThresholdDuringPlayback, playLevel * 0.22)
             : adaptiveIdleOnset
         let sustainThresh: Float = aiSpeaking
-            ? max(0.028, playLevel * 0.16)
+            ? max(0.020, playLevel * 0.13)
             : adaptiveIdleSustain
         let isOnsetSpeech = gateLevel >= onsetThresh
         let isSustainedSpeech = gateLevel >= sustainThresh
         let withinGrace = !aiSpeaking && (lastVerifiedTime > 0) && ((now - lastVerifiedTime) <= curGrace)
-        let effectiveThreshold = withinGrace ? max(0.26, curThreshold - 0.05) : curThreshold
+        let effectiveThreshold = withinGrace ? max(0.22, curThreshold - 0.07) : curThreshold
 
         switch state {
         case .gatedIdle:
@@ -1061,6 +1067,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             state = .pendingVerify
             pendingStage = 0
             isInferenceInFlight = false
+            inferenceDispatchedAt = 0
+            pendingUtteranceEnded = false
             speechWindow16k.removeAll(keepingCapacity: true)
             pendingChunks.removeAll(keepingCapacity: true)
             readyBurstChunks.removeAll(keepingCapacity: true)
@@ -1080,20 +1088,54 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             if pendingChunks.count < maxPendingChunks {
                 pendingChunks.append(pcm16Chunk)
             }
-            // 仅将有效语音与极短 1 帧(30ms)清辅音间歇纳入声纹窗口，绝不把大段尾静音塞进声纹窗口！
+            // 仅将有效语音与极短 1 帧(30ms)清辅音间歇纳入声纹窗口，绝不把大段尾静音塞进声纹窗口
             if isSustainedSpeech || trailingSilenceChunks < 1 {
                 appendToSpeechWindow(samples16kNow)
             }
 
+            // 推理超时降级保护（> 450ms 未返回）：非播报态立即 Fail-Open 放行，绝不卡死或吞掉机主发言
+            if isInferenceInFlight && inferenceDispatchedAt > 0 && (now - inferenceDispatchedAt) >= inferenceTimeoutSeconds {
+                sessionGeneration &+= 1
+                isInferenceInFlight = false
+                inferenceDispatchedAt = 0
+                if !aiSpeaking {
+                    state = .verifiedPass
+                    chunksSinceLastVerify = 0
+                    pendingUtteranceEnded = false
+                    if !isSustainedSpeech {
+                        // 保留当前已累计的尾静音计数，便于 server_vad 及时收敛
+                        trailingSilenceChunks = min(trailingSilenceChunks, trailingSilencePassLimit - 4)
+                    } else {
+                        trailingSilenceChunks = 0
+                    }
+                    let burst = Self.mergeChunks(pendingChunks)
+                    pendingChunks.removeAll(keepingCapacity: true)
+                    return burst
+                } else {
+                    resetTurnLocked()
+                    return []
+                }
+            }
+
             if isSustainedSpeech {
                 trailingSilenceChunks = 0
+                pendingUtteranceEnded = false
             } else {
                 trailingSilenceChunks += 1
-                // 短句说完（静音达 180ms）：用已积累的干净人声执行最终异步验证；避免远场语速自然停顿过早中断
+                // 短句说完（静音达 180ms）：立即安排终判或宽限期极短词快速放行；绝不在推理在途时误丢整句
                 if trailingSilenceChunks >= 6 {
+                    pendingUtteranceEnded = true
                     if !isInferenceInFlight {
-                        let minShortSamples = withinGrace ? 3600 : 4000
-                        if speechWindow16k.count >= minShortSamples && trailingSilenceChunks <= 9 {
+                        if withinGrace && !aiSpeaking && speechWindow16k.count >= 1800 && speechWindow16k.count < 2800 {
+                            // 宽限期内极短确认词（约 110~175ms，如“对/好/嗯”），直接放行
+                            lastVerifiedTime = now
+                            state = .verifiedPass
+                            chunksSinceLastVerify = 0
+                            pendingUtteranceEnded = false
+                            let burst = Self.mergeChunks(pendingChunks)
+                            pendingChunks.removeAll(keepingCapacity: true)
+                            return burst
+                        } else if speechWindow16k.count >= 2800 {
                             dispatchAsyncVerifyLocked(
                                 samples: speechWindow16k,
                                 profile: prof,
@@ -1105,35 +1147,16 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         } else {
                             resetTurnLocked()
                         }
-                    } else if trailingSilenceChunks >= 12 {
+                    } else if trailingSilenceChunks >= 28 {
+                        // 兜底防异常悬挂（~840ms），正常会先被上方 450ms 超时保护接管
+                        sessionGeneration &+= 1
                         resetTurnLocked()
                     }
                     return []
                 }
             }
 
-            // 全周期稳态/超平坦环境底噪拦截校准（覆盖冷启动与通话中途空调/风扇突然开启）：
-            // 若 375ms~480ms 内能量极度平坦无音节起伏，直接校准底噪并静默归位，杜绝误跑 CAM++ 误报「非机主」
-            if !aiSpeaking && !isInferenceInFlight && pendingStage == 0
-                && speechWindow16k.count >= stage1Samples16k {
-                if isStationaryNoise {
-                    idleNoiseFloorLevel = max(idleNoiseFloorLevel, stationaryP25)
-                    resetTurnLocked()
-                    return []
-                }
-                if (noiseCalibrationChunks <= 20 && isTail12UltraFlat) || (speechWindow16k.count >= 7680 && isTail16Flat) {
-                    let snap = isTail16Flat ? tail16P25 : tail12P25
-                    idleNoiseFloorLevel = max(idleNoiseFloorLevel, snap)
-                    resetTurnLocked()
-                    return []
-                }
-                if isTail12UltraFlat && speechWindow16k.count < 7680 {
-                    // 通话中途疑似空调/风扇阶跃：暂缓最多 ~105ms 确认是否持续平坦，正常人声首句具音节起伏不受延迟
-                    return []
-                }
-            }
-
-            // 三阶段渐进验证：0.38s(T=36) 秒放行 -> 边界样本平滑升至 0.82s(T=80) -> 必要时 1.62s(T=160) 终判
+            // 极速两阶段验证：0.30s(T=36) 秒放行 -> 灰区 0.65s(T=80) 终判
             if !isInferenceInFlight {
                 if pendingStage == 0 && speechWindow16k.count >= stage1Samples16k {
                     pendingStage = 1
@@ -1155,16 +1178,6 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         reason: .stage2Confirm,
                         duringPlayback: aiSpeaking
                     )
-                } else if pendingStage == 2 && speechWindow16k.count >= stage3Samples16k {
-                    pendingStage = 3
-                    dispatchAsyncVerifyLocked(
-                        samples: Array(speechWindow16k.suffix(stage3Samples16k)),
-                        profile: prof,
-                        threshold: effectiveThreshold,
-                        normLevel: normLevel,
-                        reason: .stage3Final,
-                        duringPlayback: aiSpeaking
-                    )
                 }
             }
             return []
@@ -1180,31 +1193,13 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 trailingSilenceChunks = 0
                 appendToSpeechWindow(samples16kNow)
                 chunksSinceLastVerify += 1
-                // 若最近 1.08s 已呈稳态平坦环境底噪（机主说完后空调/风扇抬升），立刻校准底噪并干净退出 .verifiedPass
-                if !aiSpeaking && isStationaryNoise {
-                    idleNoiseFloorLevel = max(idleNoiseFloorLevel, stationaryP25)
-                    resetTurnLocked()
-                    out.append(pcm16Chunk)
-                    return out
-                }
-                // 持续长句每 ~1.5s（50 切片）在后台 verifyQueue 异步复核一次（T=80/160 桶），零阻塞且降低 70% 推理频次
-                if chunksSinceLastVerify >= 50 && !isInferenceInFlight && speechWindow16k.count >= stage2Samples16k {
-                    // 若机主刚刚停顿 0.36~0.48s 且尾段呈超平坦底噪，跳过本轮复核并加速收敛底噪，绝不拿底噪跑 CAM++ 误报「非机主」
-                    if !aiSpeaking && (isTail16Flat || isTail12UltraFlat) {
-                        let snap = isTail16Flat ? tail16P25 : tail12P25
-                        idleNoiseFloorLevel = max(idleNoiseFloorLevel, idleNoiseFloorLevel * 0.50 + snap * 0.50)
-                        chunksSinceLastVerify = 35
-                        out.append(pcm16Chunk)
-                        return out
-                    }
+                // 持续长句每 ~1.8s（60 切片）在后台 verifyQueue 轻量复核一次（T=80 预热桶，不触发 T=160 冷编译）
+                if chunksSinceLastVerify >= 60 && !isInferenceInFlight && speechWindow16k.count >= stage2Samples16k {
                     chunksSinceLastVerify = 0
-                    let recheckSamples = speechWindow16k.count >= stage3Samples16k
-                        ? Array(speechWindow16k.suffix(stage3Samples16k))
-                        : Array(speechWindow16k.suffix(stage2Samples16k))
                     dispatchAsyncVerifyLocked(
-                        samples: recheckSamples,
+                        samples: Array(speechWindow16k.suffix(stage2Samples16k)),
                         profile: prof,
-                        threshold: max(0.24, curThreshold - 0.10),
+                        threshold: max(0.20, curThreshold - 0.12),
                         normLevel: normLevel,
                         reason: .periodicPassRecheck
                     )
@@ -1235,21 +1230,19 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 }
                 return []
             }
-            // 若当前为稳态/尾部平坦底噪而非起伏人声，跳过无意义的 300ms CAM++ 空跑推理并加速底噪收敛，快速退回 .gatedIdle
-            if !aiSpeaking && (isStationaryNoise || isTail16Flat) {
-                let targetP25 = isStationaryNoise ? stationaryP25 : tail16P25
-                if targetP25 > idleNoiseFloorLevel {
-                    idleNoiseFloorLevel = min(0.28, idleNoiseFloorLevel * 0.65 + targetP25 * 0.35)
+            // 若确认为持续 1.08s 极平坦稳态底噪，收敛底噪并静默退回待命态
+            if !aiSpeaking && isStationaryNoise {
+                if stationaryP25 > idleNoiseFloorLevel {
+                    idleNoiseFloorLevel = min(0.08, idleNoiseFloorLevel * 0.70 + stationaryP25 * 0.30)
                 }
-                trailingSilenceChunks = 0
-                chunksSinceLastVerify = 0
+                resetTurnLocked()
                 return []
             }
             trailingSilenceChunks = 0
             appendToSpeechWindow(samples16kNow)
             chunksSinceLastVerify += 1
-            // 拦截态下每 ~300ms（10 切片）优先用最新 0.38s(T=36) 干净尾部窗口复核，避免被前面残留的 AI 回声稀释机主得分
-            if chunksSinceLastVerify >= 10 && !isInferenceInFlight && speechWindow16k.count >= stage1Samples16k {
+            // 拦截态下每 ~240ms（8 切片）用最新干净尾部窗口快速复核，机主开口可迅速切回
+            if chunksSinceLastVerify >= 8 && !isInferenceInFlight && speechWindow16k.count >= stage1Samples16k {
                 chunksSinceLastVerify = 0
                 let winLen = aiSpeaking ? stage1Samples16k : (speechWindow16k.count >= stage2Samples16k ? stage2Samples16k : stage1Samples16k)
                 dispatchAsyncVerifyLocked(
@@ -1274,6 +1267,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         duringPlayback: Bool = false
     ) {
         isInferenceInFlight = true
+        inferenceDispatchedAt = CACurrentMediaTime()
         let gen = sessionGeneration
         let modelRef = self.model
         let wakeupRef = self.onAsyncWakeup
@@ -1281,9 +1275,9 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         verifyQueue.async { [weak self] in
             guard let self else { return }
             let cleanSamples: [Float]
-            if reason == .shortUtteranceEnd {
-                let stripped = KaldiFbankExtractor.stripSilence16k(samples, energyThreshold: 0.0035)
-                cleanSamples = stripped.count >= 3600 ? stripped : samples
+            if reason == .shortUtteranceEnd || reason == .stage2Confirm {
+                let stripped = KaldiFbankExtractor.stripSilence16k(samples, energyThreshold: 0.0025)
+                cleanSamples = stripped.count >= 3200 ? stripped : samples
             } else {
                 cleanSamples = samples
             }
@@ -1298,7 +1292,6 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 switch reason {
                 case .stage1Fast: return "实时S1"
                 case .stage2Confirm: return "实时S2"
-                case .stage3Final: return "实时S3"
                 case .shortUtteranceEnd: return "短句"
                 case .periodicPassRecheck: return "长句复核"
                 case .blockedSwitchCheck: return "拦截恢复"
@@ -1314,18 +1307,33 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 return
             }
             self.isInferenceInFlight = false
+            self.inferenceDispatchedAt = 0
             let now = CACurrentMediaTime()
 
+            // 补偿实时 VPIO + 短窗的轻微相似度衰减（仅非播报态生效，播报态仍执行严格全额阈值防回声）
+            let passThreshold: Float = {
+                if duringPlayback || reason == .periodicPassRecheck {
+                    return threshold
+                }
+                switch reason {
+                case .stage1Fast: return max(0.22, threshold - 0.04)
+                case .stage2Confirm, .shortUtteranceEnd, .blockedSwitchCheck: return max(0.22, threshold - 0.03)
+                case .periodicPassRecheck: return threshold
+                }
+            }()
+
             switch reason {
-            case .stage1Fast, .stage2Confirm, .stage3Final, .shortUtteranceEnd:
+            case .stage1Fast, .stage2Confirm, .shortUtteranceEnd:
                 guard self.state == .pendingVerify else { break }
                 if let d = detail {
                     let s = d.fused
-                    if s >= threshold {
+                    if s >= passThreshold {
                         self.lastVerifiedTime = now
                         self.state = .verifiedPass
                         self.chunksSinceLastVerify = 0
-                        if reason != .shortUtteranceEnd {
+                        let keepSilence = (reason == .shortUtteranceEnd || self.pendingUtteranceEnded)
+                        self.pendingUtteranceEnded = false
+                        if !keepSilence {
                             self.trailingSilenceChunks = 0
                         }
                         self.readyBurstChunks = self.pendingChunks
@@ -1335,16 +1343,34 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         notifyLog = VoiceprintCheckLog(
                             timestamp: Date(), source: reasonLabel, passed: true,
                             fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
-                            threshold: threshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+                            threshold: passThreshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
                         )
-                    } else if reason == .stage1Fast && s >= max(0.14, threshold - 0.18) {
-                        // Stage 1（0.38s）处于边界：保留全部 pendingChunks 等待 Stage 2（0.82s）确认
-                        break
-                    } else if reason == .stage2Confirm && s >= max(0.20, threshold - 0.10) {
-                        // Stage 2（0.82s）仍接近阈值：保留缓存等待 Stage 3（1.62s 满窗）终判
+                    } else if reason == .stage1Fast && s >= max(0.14, passThreshold - 0.14) {
+                        // Stage 1（0.30s）落在灰区：
+                        // 若用户在推理期间已说完停顿（pendingUtteranceEnded），立刻用完整已累积窗口触发短句终判，绝不干等 Stage 2 挂死！
+                        if self.pendingUtteranceEnded {
+                            if self.speechWindow16k.count >= samples.count + 800 {
+                                self.dispatchAsyncVerifyLocked(
+                                    samples: self.speechWindow16k,
+                                    profile: profile,
+                                    threshold: threshold,
+                                    normLevel: normLevel,
+                                    reason: .shortUtteranceEnd,
+                                    duringPlayback: duringPlayback
+                                )
+                            } else {
+                                self.resetTurnLocked()
+                                notifyLog = VoiceprintCheckLog(
+                                    timestamp: Date(), source: reasonLabel, passed: false,
+                                    fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
+                                    threshold: passThreshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+                                )
+                            }
+                        }
+                        // 用户仍在继续说话：保留全部 pendingChunks 等 Stage 2（0.65s）终判
                         break
                     } else {
-                        if reason == .shortUtteranceEnd {
+                        if reason == .shortUtteranceEnd || self.pendingUtteranceEnded {
                             self.resetTurnLocked()
                         } else {
                             self.state = .blockedOther
@@ -1355,11 +1381,12 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         notifyLog = VoiceprintCheckLog(
                             timestamp: Date(), source: reasonLabel, passed: false,
                             fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
-                            threshold: threshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+                            threshold: passThreshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
                         )
                     }
                 } else {
                     self.state = .verifiedPass
+                    self.pendingUtteranceEnded = false
                     self.readyBurstChunks = self.pendingChunks
                     self.readyBurstNormLevel = normLevel
                     self.pendingChunks.removeAll(keepingCapacity: true)
@@ -1368,23 +1395,23 @@ final class SpeakerVerificationGate: @unchecked Sendable {
 
             case .periodicPassRecheck:
                 guard self.state == .verifiedPass, let d = detail else { break }
-                let ok = d.fused >= threshold
+                let ok = d.fused >= passThreshold
                 if ok {
                     self.lastVerifiedTime = now
                 } else {
                     self.state = .blockedOther
                     self.readyBurstChunks.removeAll(keepingCapacity: true)
-                    self.trimSpeechWindow(maxSamples: 8000)
+                    self.trimSpeechWindow(maxSamples: 6400)
                 }
                 notifyLog = VoiceprintCheckLog(
                     timestamp: Date(), source: reasonLabel, passed: ok,
                     fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
-                    threshold: threshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+                    threshold: passThreshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
                 )
 
             case .blockedSwitchCheck:
                 guard self.state == .blockedOther, let d = detail else { break }
-                let ok = d.fused >= threshold
+                let ok = d.fused >= passThreshold
                 if ok {
                     self.lastVerifiedTime = now
                     self.state = .verifiedPass
@@ -1400,7 +1427,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 notifyLog = VoiceprintCheckLog(
                     timestamp: Date(), source: reasonLabel, passed: ok,
                     fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
-                    threshold: threshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+                    threshold: passThreshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
                 )
             }
             self.stateLock.unlock()
@@ -1545,13 +1572,20 @@ final class SpeakerVerificationManager: ObservableObject {
 
         if let data = UserDefaults.standard.data(forKey: Self.configDefaultsKey),
            var decoded = try? JSONDecoder().decode(SpeakerVerificationConfig.self, from: data) {
-            // 自动迁移旧版配置（覆盖 0.60/0.52/0.45 等所有历史偏高阈值）至 CAM++ FP32 实测最优值 0.36
+            // 自动迁移旧版配置：v1/v2 偏高阈值 -> 0.36，v3 偏短宽限期(6s) -> 12s
             var migrated = false
             if (decoded.schemaVersion ?? 1) < 3 {
                 if decoded.threshold > 0.38 {
                     decoded.threshold = 0.36
                 }
                 decoded.schemaVersion = 3
+                migrated = true
+            }
+            if (decoded.schemaVersion ?? 3) < 4 {
+                if decoded.graceWindowSeconds < 10.0 {
+                    decoded.graceWindowSeconds = 12.0
+                }
+                decoded.schemaVersion = 4
                 migrated = true
             }
             self.config = decoded
