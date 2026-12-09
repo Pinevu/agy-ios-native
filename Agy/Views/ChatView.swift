@@ -302,6 +302,7 @@ struct ChatView: View {
     @State private var drawerSubpageOpen = false
     @State private var chatSubpage: FullScreenSubpage? = nil
     @State private var showRunningList = false
+    @State private var confirmStopBannerTask: RunningTask? = nil
     @State private var showBackToBottom = false
     @State private var stickBottom = true
     @State private var lastStreamScroll = Date.distantPast
@@ -558,6 +559,22 @@ struct ChatView: View {
                 }
             }
             Button("取消", role: .cancel) {}
+        }
+        .alert(
+            "停止运行中的任务？",
+            isPresented: Binding(
+                get: { confirmStopBannerTask != nil },
+                set: { if !$0 { confirmStopBannerTask = nil } }
+            ),
+            presenting: confirmStopBannerTask
+        ) { rt in
+            Button("停止任务", role: .destructive) {
+                Task { await state.stop(taskId: rt.taskId) }
+            }
+            Button("继续运行", role: .cancel) {}
+        } message: { rt in
+            let title = rt.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            Text("将立即中断「\(title.isEmpty ? "当前任务" : title)」，确认要停止吗？")
         }
         .sheet(isPresented: $showRunningList) { runningSheet }
         .sheet(isPresented: $showModelPicker) { modelSheet }
@@ -940,31 +957,35 @@ struct ChatView: View {
     private func activeTaskBar(_ rt: RunningTask) -> some View {
         let isHere = state.currentRunningTask?.taskId == rt.taskId
         let extraCount = max(0, rt.subagentCount + max(0, state.runningCount - 1))
-        return HStack(spacing: 8) {
-            ProgressView().scaleEffect(0.68).frame(width: 14, height: 14)
 
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(isHere ? "当前运行中" : (rt.title.isEmpty ? "后台运行中" : rt.title))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary)
+        let infoContent = HStack(spacing: 7) {
+            ProgressView()
+                .scaleEffect(0.68)
+                .frame(width: 14, height: 14)
+
+            HStack(spacing: 5) {
+                Text(isHere ? "当前运行中" : (rt.title.isEmpty ? "后台运行中" : rt.title))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                if let tool = rt.latestTool, !tool.isEmpty {
+                    Text(ToolDescribe.title(tool))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.orange)
                         .lineLimit(1)
-                    if let tool = rt.latestTool, !tool.isEmpty {
-                        Text(ToolDescribe.title(tool))
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.14), in: Capsule())
-                    }
-                    if extraCount > 0 {
-                        Text("+\(extraCount)")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.orange, in: Capsule())
-                    }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                }
+                if extraCount > 0 {
+                    Text("+\(extraCount)")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.orange, in: Capsule())
                 }
             }
 
@@ -974,30 +995,71 @@ struct ChatView: View {
                 .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
+                .fixedSize(horizontal: true, vertical: false)
 
             if !isHere {
-                Button("查看") {
-                    jumpToRunning(rt)
+                HStack(spacing: 2) {
+                    Text("查看")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
                 }
-                .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(appearance.accent)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(appearance.accent.opacity(0.12), in: Capsule())
+            }
+        }
+        .contentShape(Rectangle())
+
+        return HStack(spacing: 8) {
+            if isHere {
+                infoContent
+            } else {
+                Button {
+                    jumpToRunning(rt)
+                } label: {
+                    infoContent
+                }
                 .buttonStyle(.plain)
+                .accessibilityLabel("查看运行中的任务")
             }
 
+            // 视觉与物理分隔线：将“查看/任务区”与破坏性“停止”按钮清晰隔离，杜绝点查看时误杀后台任务
+            Rectangle()
+                .fill(Color(.separator).opacity(0.35))
+                .frame(width: 0.7, height: 18)
+                .padding(.horizontal, 2)
+
             Button {
-                Task { await state.stop(taskId: rt.taskId) }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                confirmStopBannerTask = rt
             } label: {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 22, height: 22)
-                    .background(Color.red, in: Circle())
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.red)
+                    .frame(width: 28, height: 28)
+                    .background(Color.red.opacity(0.12), in: Circle())
+                    .overlay(Circle().stroke(Color.red.opacity(0.24), lineWidth: 0.7))
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("停止运行中的任务")
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(Color(.secondarySystemBackground).opacity(0.9))
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(.secondarySystemBackground).opacity(0.92))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color(.separator).opacity(0.26), lineWidth: 0.6)
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
     }
 
     private var header: some View {
@@ -2612,71 +2674,138 @@ struct ChatView: View {
     }
 
     private var voiceWaveformBar: some View {
-        HStack(spacing: 10) {
+        Group {
             if speech.isTranscribing {
-                ProgressView().scaleEffect(0.72)
-                Text("正在通过 \(speech.activeSTTLabel) 转录语音…")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Button("取消") {
-                    speech.cancelRecording()
-                }
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
-                .buttonStyle(.plain)
-            } else {
-                Button {
-                    if speech.isCustomSTTEnabled {
-                        speech.cancelRecording()
-                        input = draftBeforeVoice
-                        openChatSubpage(.voice)
-                    } else {
-                        speech.toggleLocale()
-                        startVoiceInput()
-                    }
-                } label: {
-                    Text(speech.activeSTTLabel)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                HStack(spacing: 10) {
+                    ProgressView().scaleEffect(0.75)
+                    Text("正在通过 \(speech.activeSTTLabel) 转录语音…")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                    Spacer(minLength: 6)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        speech.cancelRecording()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("取消")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
                         .background(Color(.tertiarySystemFill), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+            } else {
+                // 双层防误触录音卡片：上行展示语言/STT 标签与全宽波形，下行将“取消”与“完成”分置左右两端并加大胶囊热区
+                VStack(spacing: 9) {
+                    HStack(spacing: 10) {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            if speech.isCustomSTTEnabled {
+                                speech.cancelRecording()
+                                input = draftBeforeVoice
+                                openChatSubpage(.voice)
+                            } else {
+                                speech.toggleLocale()
+                                startVoiceInput()
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(Color.red)
+                                    .frame(width: 6.5, height: 6.5)
+                                Text(speech.activeSTTLabel)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("切换语音识别语言或服务")
 
-                HStack(alignment: .center, spacing: 2.5) {
-                    ForEach(Array(speech.levels.enumerated()), id: \.offset) { _, lvl in
-                        Capsule()
-                            .fill(Color.red.opacity(0.85))
-                            .frame(width: 2.5, height: max(4, lvl * 22))
+                        HStack(alignment: .center, spacing: 2.5) {
+                            ForEach(Array(speech.levels.enumerated()), id: \.offset) { _, lvl in
+                                Capsule()
+                                    .fill(Color.red.opacity(0.85))
+                                    .frame(width: 2.5, height: max(4, lvl * 20))
+                            }
+                        }
+                        .frame(height: 22)
+                        .frame(maxWidth: .infinity)
+                        .animation(.easeOut(duration: 0.08), value: speech.levels)
+                    }
+
+                    HStack(spacing: 12) {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            speech.cancelRecording()
+                            input = draftBeforeVoice
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("取消")
+                                    .font(.system(size: 13, weight: .medium))
+                            }
+                            .foregroundStyle(.primary.opacity(0.78))
+                            .padding(.horizontal, 16)
+                            .frame(height: 32)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel("取消语音输入")
+
+                        Spacer(minLength: 16)
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            _ = speech.stopRecording()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                Text(speech.isCustomSTTEnabled ? "转录" : "完成")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .foregroundStyle(appearance.onAccent)
+                            .padding(.horizontal, 18)
+                            .frame(height: 32)
+                            .background(appearance.accent, in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel(speech.isCustomSTTEnabled ? "结束并转录语音" : "完成语音输入")
                     }
                 }
-                .frame(height: 24)
-                .frame(maxWidth: .infinity)
-                .animation(.easeOut(duration: 0.08), value: speech.levels)
-
-                Button("取消") {
-                    speech.cancelRecording()
-                    input = draftBeforeVoice
-                }
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
-                .buttonStyle(.plain)
-
-                Button(speech.isCustomSTTEnabled ? "转录" : "完成") {
-                    _ = speech.stopRecording()
-                }
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(appearance.accent)
-                .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(speech.isTranscribing ? appearance.accent.opacity(0.08) : Color.red.opacity(0.06))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(speech.isTranscribing ? appearance.accent.opacity(0.08) : Color.red.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(
+                    speech.isTranscribing ? appearance.accent.opacity(0.20) : Color.red.opacity(0.18),
+                    lineWidth: 0.7
+                )
+        )
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
     }
 
     private var isIdleEmptyComposer: Bool {
