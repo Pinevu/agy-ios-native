@@ -332,6 +332,7 @@ struct ChatView: View {
     /// 孤立本地输入草稿，避免打字时整张消息列表重算
     @State private var input: String = ""
     @State private var draftBeforeVoice: String = ""
+    @State private var pendingAutoSendAfterVoice = false
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var assistantMenu: ChatItem? = nil
     @State private var capturedImage: UIImage?
@@ -516,7 +517,15 @@ struct ChatView: View {
             consumePendingDeepLink()
         }
         .onChange(of: speech.errorMessage) { err in
-            if let err, !err.isEmpty { state.showToast(err) }
+            if let err, !err.isEmpty {
+                pendingAutoSendAfterVoice = false
+                state.showToast(err)
+            }
+        }
+        .onChange(of: speech.isTranscribing) { transcribing in
+            if !transcribing && !speech.isRecording && pendingAutoSendAfterVoice {
+                pendingAutoSendAfterVoice = false
+            }
         }
         .onChange(of: liveVoice.expandRequestSeq) { _ in
             guard liveVoice.isCallOngoing else { return }
@@ -1837,6 +1846,7 @@ struct ChatView: View {
             return
         }
         dismissKeyboard()
+        pendingAutoSendAfterVoice = false
         draftBeforeVoice = input
         Task {
             await speech.startRecording { partial in
@@ -1844,6 +1854,40 @@ struct ChatView: View {
                     input = partial
                 } else {
                     input = draftBeforeVoice + (draftBeforeVoice.hasSuffix(" ") ? "" : " ") + partial
+                }
+                if pendingAutoSendAfterVoice && !speech.isRecording && !speech.isTranscribing {
+                    pendingAutoSendAfterVoice = false
+                    let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty || !state.attachments.isEmpty {
+                        submitComposerInput()
+                    }
+                }
+            }
+        }
+    }
+
+    private func submitComposerInput() {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let empty = trimmed.isEmpty && state.attachments.isEmpty
+        if empty && !state.isCurrentTaskRunning { return }
+        inputFocused = false
+        Task {
+            if state.isCurrentTaskRunning && empty {
+                await state.stop()
+            } else if let editing = editingItem {
+                editingItem = nil
+                state.draft = ""
+                input = ""
+                let keep = editingPaths
+                editingPaths = []
+                await state.editAndResend(itemId: editing.id, newText: trimmed, keepPaths: keep)
+            } else {
+                let textToSend = input
+                state.draft = textToSend
+                input = ""
+                let sent = await state.send()
+                if !sent && input.isEmpty {
+                    input = textToSend
                 }
             }
         }
@@ -2405,11 +2449,6 @@ struct ChatView: View {
                 .background(Color.orange.opacity(0.08))
             }
 
-            // 录音实时波形条 / 云端转录进度条
-            if speech.isRecording || speech.isTranscribing {
-                voiceWaveformBar
-            }
-
             // 导入 / 上传进度条
             if isImportingFiles || state.isUploadingAttachments {
                 HStack(spacing: 8) {
@@ -2491,175 +2530,283 @@ struct ChatView: View {
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 6) {
-                Menu {
-                    Button {
-                        dismissKeyboard()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                            activeCover = .camera
-                        }
-                    } label: {
-                        Label("拍照", systemImage: "camera")
-                    }
-                    Button {
-                        dismissKeyboard()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                            showPhotoPicker = true
-                        }
-                    } label: {
-                        Label("照片图库", systemImage: "photo.on.rectangle.angled")
-                    }
-                    Button {
-                        dismissKeyboard()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                            presentFilePicker()
-                        }
-                    } label: {
-                        Label("导入文件", systemImage: "doc.badge.plus")
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 19, weight: .medium))
+            let composerFontSize = max(15.0, min(20, appearance.bodySize))
+
+            VStack(spacing: 4) {
+                // 原生语音识别过程中有实时转写文字时，自然平铺在胶囊上方供即时预览，不新增额外按键条
+                if speech.isRecording && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(input)
+                        .font(.system(size: composerFontSize))
                         .foregroundStyle(.primary)
-                        .frame(width: 30, height: 34)
-                        .contentShape(Rectangle())
+                        .lineLimit(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                        .padding(.bottom, 2)
                 }
-                .disabled(state.isUploadingAttachments || isImportingFiles)
-                .accessibilityLabel("添加附件")
 
-                let composerFontSize = max(14.5, min(20, appearance.bodySize))
-                TextField("", text: $input, axis: .vertical)
-                    .font(.system(size: composerFontSize))
-                    .lineLimit(1...5)
-                    .focused($inputFocused)
-                    .padding(.vertical, 9)
-                    .overlay(alignment: .leading) {
-                        if input.isEmpty {
-                            Text("询问 Antigravity")
-                                .font(.system(size: composerFontSize))
-                                .foregroundStyle(Color(.placeholderText))
-                                .allowsHitTesting(false)
+                if speech.isRecording {
+                    // Gemini 风格内联录音态：左 ✕ 取消 / 中极简跳动点阵波形 / 右宽松间距 (□ 停止编辑) + (↑ 立即发送)
+                    HStack(alignment: .center, spacing: 10) {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            pendingAutoSendAfterVoice = false
+                            speech.cancelRecording()
+                            input = draftBeforeVoice
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(.primary.opacity(0.68))
+                                .frame(width: 40, height: 42)
+                                .contentShape(Circle())
                         }
-                    }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("取消语音输入")
 
-                // 转移草稿按钮（有文字且存在历史会话时显示）
-                if !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.sessions.isEmpty && editingItem == nil {
-                    Button {
-                        dismissKeyboard()
-                        showTransferSheet = true
-                    } label: {
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 16))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 34)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("转移草稿到其它会话")
-                }
-
-                // 原生语音输入 / 自定义 STT 录音键
-                Button {
-                    if speech.isTranscribing {
-                        speech.cancelRecording()
-                    } else if speech.isRecording {
-                        _ = speech.stopRecording()
-                    } else {
-                        startVoiceInput()
-                    }
-                } label: {
-                    if speech.isTranscribing {
-                        ProgressView()
-                            .scaleEffect(0.75)
-                            .frame(width: 30, height: 34)
-                    } else {
-                        Image(systemName: speech.isRecording ? "waveform.circle.fill" : "mic")
-                            .font(.system(size: speech.isRecording ? 20 : 17, weight: .medium))
-                            .foregroundStyle(speech.isRecording ? Color.red : Color.secondary)
-                            .frame(width: 30, height: 34)
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("语音输入")
-
-                // 发送 / 排队 / 停止 / Gemini Live 实时语音入口键
-                Button {
-                    if state.isUploadingAttachments { return }
-                    if speech.isRecording {
-                        let isCustom = speech.isCustomSTTEnabled
-                        _ = speech.stopRecording()
-                        if isCustom { return }
-                    }
-                    let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let empty = trimmed.isEmpty && state.attachments.isEmpty
-                    if empty && !state.isCurrentTaskRunning {
-                        if speech.isTranscribing { return }
-                        presentLiveVoice()
-                        return
-                    }
-                    inputFocused = false
-                    Task {
-                        if state.isCurrentTaskRunning && empty {
-                            await state.stop()
-                        } else if let editing = editingItem {
-                            editingItem = nil
-                            state.draft = ""
-                            input = ""
-                            let keep = editingPaths
-                            editingPaths = []
-                            await state.editAndResend(itemId: editing.id, newText: trimmed, keepPaths: keep)
-                        } else {
-                            let textToSend = input
-                            state.draft = textToSend
-                            input = ""
-                            let sent = await state.send()
-                            if !sent && input.isEmpty {
-                                input = textToSend
+                        let dotLevels = Array(speech.levels.suffix(14))
+                        HStack(alignment: .center, spacing: 5.5) {
+                            ForEach(Array(dotLevels.enumerated()), id: \.offset) { _, lvl in
+                                Capsule()
+                                    .fill(Color.primary.opacity(lvl > 0.22 ? 0.82 : 0.42))
+                                    .frame(width: 3, height: max(3.2, lvl * 22))
                             }
                         }
+                        .frame(height: 24)
+                        .frame(maxWidth: .infinity)
+                        .animation(.easeOut(duration: 0.08), value: speech.levels)
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            pendingAutoSendAfterVoice = false
+                            _ = speech.stopRecording()
+                        } label: {
+                            Image(systemName: "square")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 42, height: 42)
+                                .background(Color(.tertiarySystemFill), in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel(speech.isCustomSTTEnabled ? "停止录音并转为文字" : "停止录音并编辑文字")
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            if speech.isCustomSTTEnabled {
+                                pendingAutoSendAfterVoice = true
+                                _ = speech.stopRecording()
+                                if !speech.isTranscribing {
+                                    pendingAutoSendAfterVoice = false
+                                }
+                            } else {
+                                let final = speech.stopRecording()
+                                if !final.isEmpty && input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    input = draftBeforeVoice.isEmpty ? final : (draftBeforeVoice + " " + final)
+                                }
+                                let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty || !state.attachments.isEmpty {
+                                    submitComposerInput()
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 16.5, weight: .bold))
+                                .foregroundStyle(appearance.onAccent)
+                                .frame(width: 42, height: 42)
+                                .background(appearance.accent, in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel("完成语音并立即发送")
                     }
-                } label: {
-                    Group {
-                        if state.isUploadingAttachments {
+                } else if speech.isTranscribing {
+                    // 云端自定义 STT 转录内联态：与录音胶囊等高无跳动
+                    HStack(alignment: .center, spacing: 10) {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            pendingAutoSendAfterVoice = false
+                            speech.cancelRecording()
+                            input = draftBeforeVoice
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(.primary.opacity(0.68))
+                                .frame(width: 40, height: 42)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("取消语音转录")
+
+                        HStack(spacing: 8) {
                             ProgressView()
-                                .tint(appearance.onAccent)
-                                .scaleEffect(0.72)
-                        } else if isIdleEmptyComposer {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 15.5, weight: .bold))
-                                .foregroundStyle((liveVoice.isCallOngoing && liveVoice.isMinimized) ? .white : (liveVoice.isConfigured ? appearance.onAccent : appearance.accent))
-                        } else {
-                            Image(systemName: isQueueMode ? "arrow.up.to.line" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
-                                .font(.system(size: 15, weight: .bold))
-                                .foregroundStyle(sendButtonIconColor)
+                                .scaleEffect(0.78)
+                            Text("正在通过 \(speech.activeSTTLabel) 转录…")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 16.5, weight: .bold))
+                            .foregroundStyle(appearance.onAccent.opacity(0.75))
+                            .frame(width: 42, height: 42)
+                            .background(appearance.accent.opacity(0.38), in: Circle())
                     }
-                    .frame(width: 34, height: 34)
-                    .background(buttonColor)
-                    .clipShape(Circle())
-                    .overlay {
-                        if isIdleEmptyComposer && !liveVoice.isConfigured {
-                            Circle().stroke(appearance.accent.opacity(0.45), lineWidth: 1.2)
+                } else {
+                    // Gemini 风格宽松输入态：大热区 + 宽按钮间距（🎤 与右侧圆形键中心距 > 50pt），杜绝误触
+                    HStack(alignment: .bottom, spacing: 10) {
+                        Menu {
+                            Button {
+                                dismissKeyboard()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                    activeCover = .camera
+                                }
+                            } label: {
+                                Label("拍照", systemImage: "camera")
+                            }
+                            Button {
+                                dismissKeyboard()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                    showPhotoPicker = true
+                                }
+                            } label: {
+                                Label("照片图库", systemImage: "photo.on.rectangle.angled")
+                            }
+                            Button {
+                                dismissKeyboard()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                    presentFilePicker()
+                                }
+                            } label: {
+                                Label("导入文件", systemImage: "doc.badge.plus")
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 21, weight: .regular))
+                                .foregroundStyle(.primary)
+                                .frame(width: 40, height: 42)
+                                .contentShape(Circle())
                         }
+                        .disabled(state.isUploadingAttachments || isImportingFiles)
+                        .accessibilityLabel("添加附件")
+
+                        TextField("", text: $input, axis: .vertical)
+                            .font(.system(size: composerFontSize))
+                            .lineLimit(1...5)
+                            .focused($inputFocused)
+                            .padding(.vertical, 10)
+                            .overlay(alignment: .leading) {
+                                if input.isEmpty {
+                                    Text("询问 Antigravity")
+                                        .font(.system(size: composerFontSize))
+                                        .foregroundStyle(Color(.placeholderText))
+                                        .allowsHitTesting(false)
+                                }
+                            }
+
+                        // 转移草稿按钮（有文字且存在历史会话时显示）
+                        if !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.sessions.isEmpty && editingItem == nil {
+                            Button {
+                                dismissKeyboard()
+                                showTransferSheet = true
+                            } label: {
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.system(size: 17))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 34, height: 42)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("转移草稿到其它会话")
+                        }
+
+                        // 语音输入键（40×42 大热区；长按可快捷切换识别语言或语音设置）
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            startVoiceInput()
+                        } label: {
+                            Image(systemName: "mic")
+                                .font(.system(size: 19, weight: .regular))
+                                .foregroundStyle(.primary.opacity(0.78))
+                                .frame(width: 40, height: 42)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            if !speech.isCustomSTTEnabled {
+                                Button {
+                                    speech.toggleLocale()
+                                    state.showToast("语音识别语言已切换为 \(speech.activeSTTLabel)")
+                                } label: {
+                                    Label("切换语言（当前：\(speech.activeSTTLabel)）", systemImage: "globe")
+                                }
+                            }
+                            Button {
+                                openChatSubpage(.voice)
+                            } label: {
+                                Label("语音服务设置", systemImage: "slider.horizontal.3")
+                            }
+                        }
+                        .accessibilityLabel("语音输入")
+
+                        // 发送 / 排队 / 停止 / 实时语音入口键（42×42 大圆形热区，与左侧麦克风保留宽间距）
+                        Button {
+                            if state.isUploadingAttachments { return }
+                            let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let empty = trimmed.isEmpty && state.attachments.isEmpty
+                            if empty && !state.isCurrentTaskRunning {
+                                presentLiveVoice()
+                                return
+                            }
+                            submitComposerInput()
+                        } label: {
+                            Group {
+                                if state.isUploadingAttachments {
+                                    ProgressView()
+                                        .tint(appearance.onAccent)
+                                        .scaleEffect(0.75)
+                                } else if isIdleEmptyComposer {
+                                    Image(systemName: "waveform")
+                                        .font(.system(size: 17, weight: .semibold))
+                                        .foregroundStyle((liveVoice.isCallOngoing && liveVoice.isMinimized) ? .white : appearance.accent)
+                                } else {
+                                    Image(systemName: isQueueMode ? "arrow.up.to.line" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
+                                        .font(.system(size: 16.5, weight: .bold))
+                                        .foregroundStyle(sendButtonIconColor)
+                                }
+                            }
+                            .frame(width: 42, height: 42)
+                            .background(buttonColor)
+                            .clipShape(Circle())
+                            .overlay {
+                                if isIdleEmptyComposer && !liveVoice.isConfigured {
+                                    Circle().stroke(appearance.accent.opacity(0.38), lineWidth: 1.0)
+                                }
+                            }
+                        }
+                        .disabled(state.isUploadingAttachments)
+                        .buttonStyle(PressableButtonStyle())
+                        .accessibilityLabel(isIdleEmptyComposer ? ((liveVoice.isCallOngoing && liveVoice.isMinimized) ? "展开进行中的实时语音通话" : "开启实时语音对话") : (state.isCurrentTaskRunning ? "停止" : "发送"))
                     }
                 }
-                .disabled(state.isUploadingAttachments)
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel(isIdleEmptyComposer ? ((liveVoice.isCallOngoing && liveVoice.isMinimized) ? "展开进行中的实时语音通话" : "开启实时语音对话") : (state.isCurrentTaskRunning ? "停止" : "发送"))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color(.secondarySystemBackground).opacity(0.84))
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(Color(.secondarySystemBackground).opacity(0.90))
+            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
                     .stroke(inputFocused ? appearance.accent.opacity(0.55)
-                                         : Color(.separator).opacity(0.32),
+                                         : Color(.separator).opacity(0.28),
                             lineWidth: inputFocused ? 1.2 : 0.7)
             )
-            .shadow(color: .black.opacity(inputFocused ? 0.06 : 0.03), radius: 10, y: 2)
-            .padding(.horizontal, 14)
+            .shadow(color: .black.opacity(inputFocused ? 0.07 : 0.04), radius: 12, y: 3)
+            .padding(.horizontal, 16)
             .padding(.top, 6)
-            .padding(.bottom, 8)
+            .padding(.bottom, 10)
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: speech.isRecording)
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: speech.isTranscribing)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24)
                     .onEnded { v in
@@ -2671,141 +2818,6 @@ struct ChatView: View {
         }
         .background(Color(.systemBackground))
         .overlay(alignment: .top) { Divider().opacity(0.18) }
-    }
-
-    private var voiceWaveformBar: some View {
-        Group {
-            if speech.isTranscribing {
-                HStack(spacing: 10) {
-                    ProgressView().scaleEffect(0.75)
-                    Text("正在通过 \(speech.activeSTTLabel) 转录语音…")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 6)
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        speech.cancelRecording()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("取消")
-                                .font(.system(size: 12.5, weight: .medium))
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .background(Color(.tertiarySystemFill), in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            } else {
-                // 双层防误触录音卡片：上行展示语言/STT 标签与全宽波形，下行将“取消”与“完成”分置左右两端并加大胶囊热区
-                VStack(spacing: 9) {
-                    HStack(spacing: 10) {
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            if speech.isCustomSTTEnabled {
-                                speech.cancelRecording()
-                                input = draftBeforeVoice
-                                openChatSubpage(.voice)
-                            } else {
-                                speech.toggleLocale()
-                                startVoiceInput()
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(Color.red)
-                                    .frame(width: 6.5, height: 6.5)
-                                Text(speech.activeSTTLabel)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4.5)
-                            .background(Color(.tertiarySystemFill), in: Capsule())
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("切换语音识别语言或服务")
-
-                        HStack(alignment: .center, spacing: 2.5) {
-                            ForEach(Array(speech.levels.enumerated()), id: \.offset) { _, lvl in
-                                Capsule()
-                                    .fill(Color.red.opacity(0.85))
-                                    .frame(width: 2.5, height: max(4, lvl * 20))
-                            }
-                        }
-                        .frame(height: 22)
-                        .frame(maxWidth: .infinity)
-                        .animation(.easeOut(duration: 0.08), value: speech.levels)
-                    }
-
-                    HStack(spacing: 12) {
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            speech.cancelRecording()
-                            input = draftBeforeVoice
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("取消")
-                                    .font(.system(size: 13, weight: .medium))
-                            }
-                            .foregroundStyle(.primary.opacity(0.78))
-                            .padding(.horizontal, 16)
-                            .frame(height: 32)
-                            .background(Color(.tertiarySystemFill), in: Capsule())
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(PressableButtonStyle())
-                        .accessibilityLabel("取消语音输入")
-
-                        Spacer(minLength: 16)
-
-                        Button {
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                            _ = speech.stopRecording()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 11.5, weight: .bold))
-                                Text(speech.isCustomSTTEnabled ? "转录" : "完成")
-                                    .font(.system(size: 13, weight: .semibold))
-                            }
-                            .foregroundStyle(appearance.onAccent)
-                            .padding(.horizontal, 18)
-                            .frame(height: 32)
-                            .background(appearance.accent, in: Capsule())
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(PressableButtonStyle())
-                        .accessibilityLabel(speech.isCustomSTTEnabled ? "结束并转录语音" : "完成语音输入")
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(speech.isTranscribing ? appearance.accent.opacity(0.08) : Color.red.opacity(0.06))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(
-                    speech.isTranscribing ? appearance.accent.opacity(0.20) : Color.red.opacity(0.18),
-                    lineWidth: 0.7
-                )
-        )
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
     }
 
     private var isIdleEmptyComposer: Bool {
@@ -2829,8 +2841,8 @@ struct ChatView: View {
         if isIdleEmptyComposer && liveVoice.isCallOngoing && liveVoice.isMinimized {
             return Color(red: 0.12, green: 0.72, blue: 0.45)
         }
-        if isIdleEmptyComposer && !liveVoice.isConfigured {
-            return appearance.accent.opacity(0.13)
+        if isIdleEmptyComposer {
+            return appearance.accent.opacity(0.14)
         }
         return appearance.accent
     }
