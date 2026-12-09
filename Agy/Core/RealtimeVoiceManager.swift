@@ -376,6 +376,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
     private var targetSampleRate: Double = 24000
     private var preferSpeaker: Bool = true
+    private var isUsingBuiltInSpeaker: Bool = true
     private var useVoiceProcessing: Bool = true
     private var isRunning = false
     private var isConfiguringEngine = false
@@ -396,15 +397,21 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var micRawFrameCount: Int = 0
     private var chunkByteThreshold: Int = 2880 // ~60ms @ 24kHz PCM16 mono
 
-    // 远场自适应语音增益（仅在 queue 内读写；AI 播报及 250ms 尾音窗口内自动钳回 1.0x 防回声，稳态底噪回落 1.0x 零饱和）
+    // 远场自适应语音增益（仅在 queue 内读写；AI 播报及尾音窗口内自动钳回 1.0x 防回声，稳态底噪回落 1.0x 零饱和）
     private var agcNoiseFloorRMS: Float = 0.002
     private var agcCurrentGain: Float = 1.0
     private var agcRecentRMSWindow: [Float] = []
     private let agcRMSWindowCapacity: Int = 40
     private var agcWarmupFrames: Int = 0
+    // 无声纹门禁时的内置扬声器外放回声抑制门控（防 AI 扬声器声音回流 server_vad 引发自激复读，保留高声打断与耳机全双工）
+    private var echoGatePreRollChunks: [Data] = []
+    private var echoGateBargeInStreak: Int = 0
+    private var echoGateBargeInUnlocked: Bool = false
     private let playbackStateLock = NSLock()
     private var assistantPlaybackActive: Bool = false
     private var assistantPlaybackEndedAt: CFTimeInterval = 0
+    private var assistantPlaybackTailDuration: CFTimeInterval = 0.45
+    private var assistantPlaybackRawRMS: Float = 0
     private var playbackAcceptingInput: Bool = false
 
     // 播放端奇数字节粘包缓存与 80ms 抖动预缓冲
@@ -528,6 +535,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         playbackStateLock.lock()
         assistantPlaybackActive = false
         assistantPlaybackEndedAt = 0
+        assistantPlaybackTailDuration = 0.45
+        assistantPlaybackRawRMS = 0
         playbackAcceptingInput = false
         playbackStateLock.unlock()
     }
@@ -546,26 +555,42 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     }
 
     @discardableResult
-    private func setAssistantPlaybackActive(_ active: Bool) -> Bool {
+    private func setAssistantPlaybackActive(_ active: Bool, tailDuration: CFTimeInterval = 0.45) -> Bool {
         playbackStateLock.lock()
         let wasActive = assistantPlaybackActive
         if active {
             assistantPlaybackActive = true
+            assistantPlaybackTailDuration = 0.45
         } else if assistantPlaybackActive {
             assistantPlaybackActive = false
             assistantPlaybackEndedAt = CACurrentMediaTime()
+            assistantPlaybackTailDuration = tailDuration
+            assistantPlaybackRawRMS = 0
         }
         playbackStateLock.unlock()
         return wasActive
     }
 
-    private func isWithinAssistantPlaybackOrTail() -> Bool {
+    private func updateAssistantPlaybackRawRMS(_ rms: Float) {
+        playbackStateLock.lock()
+        assistantPlaybackRawRMS = max(0, min(1.0, rms))
+        playbackStateLock.unlock()
+    }
+
+    private func playbackEchoState() -> (inWindow: Bool, playbackRMS: Float) {
         playbackStateLock.lock()
         let active = assistantPlaybackActive
         let endedAt = assistantPlaybackEndedAt
+        let tail = assistantPlaybackTailDuration
+        let rms = assistantPlaybackRawRMS
         playbackStateLock.unlock()
-        if active { return true }
-        return endedAt > 0 && (CACurrentMediaTime() - endedAt) < 0.25
+        if active { return (true, rms) }
+        let inTail = endedAt > 0 && (CACurrentMediaTime() - endedAt) < tail
+        return (inTail, inTail ? rms * 0.5 : 0)
+    }
+
+    private func isWithinAssistantPlaybackOrTail() -> Bool {
+        playbackEchoState().inWindow
     }
 
     /// 新回复开始时复位播报流预缓冲状态，并立即关闭上轮声纹放行窗防止 AI 自激回声
@@ -638,8 +663,13 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             }
             let rms = sqrtf(sumSq / Float(max(1, frameCount)))
             let normLevel = min(1.0, max(0.0, rms * 3.8))
+            // 首包一入队即激活回声保护窗（消除 40ms 预缓冲缝隙导致首字回声泄漏）；真正播报期间由 scheduleOneBufferLocked 按实时播音进度刷新 RMS
+            self.setAssistantPlaybackActive(true)
+            if !self.hasStartedTurnPlayback {
+                self.updateAssistantPlaybackRawRMS(rms)
+            }
 
-            // 首包 80ms 抖动预缓冲，消除弱网开声噼啪与状态闪烁
+            // 首包 40ms 抖动预缓冲，消除弱网开声噼啪与状态闪烁
             if !self.hasStartedTurnPlayback {
                 self.prebufferQueue.append((buffer, normLevel))
                 self.prebufferedFrames += frameCount
@@ -654,7 +684,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     }
 
     func interruptPlayback() {
-        setAssistantPlaybackActive(false)
+        // 用户主动打断时采用 150ms 短尾窗，立即释放麦克风供用户继续说话
+        setAssistantPlaybackActive(false, tailDuration: 0.15)
         playbackQueue.async { [weak self] in
             guard let self else { return }
             self.playbackGeneration &+= 1
@@ -774,7 +805,9 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         }
 
         let gen = playbackGeneration
+        let playRawRMS = rms / 3.8
         if scheduledBuffers == 0 {
+            updateAssistantPlaybackRawRMS(playRawRMS)
             emitPlaybackLevelThrottled(rms)
         }
         scheduledBuffers += 1
@@ -797,10 +830,12 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     } else if !self.prebufferQueue.isEmpty {
                         self.flushPrebufferLocked()
                     } else {
+                        self.updateAssistantPlaybackRawRMS(0.02)
                         self.playbackSpeakerGate?.setPlaybackLevel(0.04)
                         self.onPlaybackLevel?(0.06)
                     }
                 } else {
+                    self.updateAssistantPlaybackRawRMS(playRawRMS)
                     self.playbackSpeakerGate?.setPlaybackLevel(rms)
                     self.emitPlaybackLevelThrottled(rms)
                 }
@@ -838,6 +873,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private func applyOutputPortLocked() {
         let session = AVAudioSession.sharedInstance()
         let extName = externalRouteDisplayNameLocked()
+        isUsingBuiltInSpeaker = (extName == nil && preferSpeaker)
         onRouteChanged?(extName)
         if extName == nil {
             try? session.overrideOutputAudioPort(preferSpeaker ? .speaker : .none)
@@ -886,6 +922,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             if actualHasExt || !actualSpeakerHandsFree {
                 try? session.overrideOutputAudioPort(.none)
             }
+            isUsingBuiltInSpeaker = actualSpeakerHandsFree
             onRouteChanged?(actualExtName)
 
             guard let pcmFmt = AVAudioFormat(
@@ -904,13 +941,17 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             }
             pcm16Format = pcmFmt
 
-            // 每次启动新建干净的 AVAudioEngine，彻底避开 engine.reset() 遗留的 VPIO 脏状态
+            // 每次启动新建干净的 AVAudioEngine，同时在 inputNode 与 outputNode 开启 VPIO 并显式串联 mainMixer -> outputNode，
+            // 确保 Apple VoiceProcessingIO 拿到精确的下行扬声器参考流完成硬件回声消除（AEC）
             let eng = AVAudioEngine()
             let player = AVAudioPlayerNode()
             let inputNode = eng.inputNode
+            let outputNode = eng.outputNode
+            let mainMixer = eng.mainMixerNode
             if useVoiceProcessing {
                 do {
                     try inputNode.setVoiceProcessingEnabled(true)
+                    try outputNode.setVoiceProcessingEnabled(true)
                     inputNode.isVoiceProcessingBypassed = false
                     inputNode.isVoiceProcessingAGCEnabled = true
                     if #available(iOS 17.0, *) {
@@ -925,7 +966,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             }
 
             eng.attach(player)
-            eng.connect(player, to: eng.mainMixerNode, format: floatFmt)
+            eng.connect(player, to: mainMixer, format: floatFmt)
+            eng.connect(mainMixer, to: outputNode, format: nil)
 
             let hwFormat = inputNode.outputFormat(forBus: 0)
             guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
@@ -947,6 +989,9 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             agcCurrentGain = 1.0
             agcRecentRMSWindow.removeAll(keepingCapacity: true)
             agcWarmupFrames = 0
+            echoGatePreRollChunks.removeAll(keepingCapacity: true)
+            echoGateBargeInStreak = 0
+            echoGateBargeInUnlocked = false
 
             // 使用 format: nil 承接节点真实运行格式，杜绝 VPIO prepare 后通道数/采样率变化导致静音或丢帧
             let tapFrames: AVAudioFrameCount = max(512, AVAudioFrameCount(hwFormat.sampleRate * 0.02))
@@ -975,7 +1020,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             lastEngineStartTime = CACurrentMediaTime()
             installEngineConfigObserver(for: eng)
 
-            // 自愈看门狗：若开启 VoiceProcessingIO 后 1.6s 内零麦克风回调，自动平滑降级为标准 voiceChat 引擎确保收音
+            // 自愈看门狗：若开启 VoiceProcessingIO 后 2.5s 内零麦克风回调，再平滑降级，避免冷启动略慢误关硬件 AEC
             vpioWatchdogWorkItem?.cancel()
             if useVoiceProcessing {
                 let watchdog = DispatchWorkItem { [weak self] in
@@ -986,7 +1031,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     }
                 }
                 vpioWatchdogWorkItem = watchdog
-                queue.asyncAfter(deadline: .now() + 1.6, execute: watchdog)
+                queue.asyncAfter(deadline: .now() + 2.5, execute: watchdog)
             }
         } catch {
             if useVoiceProcessing {
@@ -1176,6 +1221,56 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     : nil
                 self.micRawSumSq = 0
                 self.micRawFrameCount = 0
+
+                let echoState = self.playbackEchoState()
+                let voiceprintOn = (self.speakerGate?.isEffectivelyEnabled == true)
+                if self.isUsingBuiltInSpeaker && echoState.inWindow {
+                    if !self.useVoiceProcessing {
+                        // 硬件 VPIO 降级不可用时，外放播报 + 450ms 尾窗期间严格静默上行，杜绝无 AEC 自激复读
+                        self.echoGatePreRollChunks.removeAll(keepingCapacity: true)
+                        self.echoGateBargeInStreak = 0
+                        self.echoGateBargeInUnlocked = false
+                        return
+                    }
+                    if !voiceprintOn {
+                        // 关闭声纹门禁时的内置扬声器外放回声门控：
+                        // 播报及 450ms 房间余音期间屏蔽残余扬声器回声，仅当用户明显高声连续打断（>=150ms）才放行上行
+                        let curRaw = rawChunkRMS ?? rms
+                        let bargeInThresh = max(0.095, echoState.playbackRMS * 0.85)
+                        if !self.echoGateBargeInUnlocked {
+                            if curRaw >= bargeInThresh {
+                                self.echoGateBargeInStreak += 1
+                                self.echoGatePreRollChunks.append(chunk)
+                                if self.echoGatePreRollChunks.count > 6 {
+                                    self.echoGatePreRollChunks.removeFirst(self.echoGatePreRollChunks.count - 6)
+                                }
+                                if self.echoGateBargeInStreak >= 5 {
+                                    self.echoGateBargeInUnlocked = true
+                                    let burst = self.echoGatePreRollChunks
+                                    self.echoGatePreRollChunks.removeAll(keepingCapacity: true)
+                                    for outChunk in burst {
+                                        self.onMicChunk?(outChunk, normLevel)
+                                    }
+                                }
+                                return
+                            } else {
+                                self.echoGateBargeInStreak = 0
+                                self.echoGatePreRollChunks.append(chunk)
+                                if self.echoGatePreRollChunks.count > 4 {
+                                    self.echoGatePreRollChunks.removeFirst(self.echoGatePreRollChunks.count - 4)
+                                }
+                                return
+                            }
+                        }
+                    }
+                } else {
+                    if !self.echoGatePreRollChunks.isEmpty {
+                        self.echoGatePreRollChunks.removeAll(keepingCapacity: true)
+                    }
+                    self.echoGateBargeInStreak = 0
+                    self.echoGateBargeInUnlocked = false
+                }
+
                 if let gate = self.speakerGate {
                     // 端侧声纹门禁：能量门控使用未施加软件 AGC 的 rawChunkRMS 彻底解耦，仅放行授权机主声音
                     let passedChunks = gate.processChunk(chunk, sampleRate: self.targetSampleRate, normLevel: normLevel, rawRMS: rawChunkRMS)
@@ -1291,6 +1386,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 self.queue.async {
                     guard self.isRunning, !self.isConfiguringEngine, !self.isInterrupted else { return }
                     let extName = self.externalRouteDisplayNameLocked()
+                    self.isUsingBuiltInSpeaker = (extName == nil && self.preferSpeaker)
                     self.onRouteChanged?(extName)
                     // 仅在真实物理外设插拔时合并重启，绝不监听 .categoryChange（否则 setCategory 会自我触发 150ms 死循环）
                     if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
@@ -1470,6 +1566,9 @@ final class RealtimeVoiceManager: ObservableObject {
     private var pendingVerifyRequest: (pending: PendingAgentDispatch, callId: String, candidatePrompt: String, explicitConfirmedArg: Bool?, epoch: Int)? = nil
     private var cancelResponseFallbackTask: Task<Void, Never>? = nil
     private var activeAssistantCaptionId: UUID? = nil
+    private var recentAssistantSpokenTexts: [(text: String, at: Date)] = []
+    private var suppressEchoResponseUntil: Date? = nil
+    private var lastEchoInterceptNoticeAt: Date = .distantPast
     private var pendingContextSummary: String = ""
     private var sessionUpdateSent = false
     private var protocolFlavor: RealtimeProtocolFlavor = .xaiNested
@@ -2146,6 +2245,9 @@ final class RealtimeVoiceManager: ObservableObject {
         activeAgentStep = nil
         clearPendingAgentDispatchState(closeOrphanedCall: false)
         activeAssistantCaptionId = nil
+        recentAssistantSpokenTexts.removeAll()
+        suppressEchoResponseUntil = nil
+        lastEchoInterceptNoticeAt = .distantPast
         sessionUpdateSent = false
     }
 
@@ -2205,7 +2307,9 @@ final class RealtimeVoiceManager: ObservableObject {
         audioPipeline.interruptPlayback()
         isAudioPlaying = false
         SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
+        archiveActiveAssistantCaptionText()
         activeAssistantCaptionId = nil
+        suppressEchoResponseUntil = nil
         awaitingCancelAck = true
         pendingCancelResponseId = cancelledRid
         sendJSON(["type": "response.cancel"])
@@ -2539,6 +2643,67 @@ final class RealtimeVoiceManager: ObservableObject {
         return minCoverage >= 0.50 && lengthRatio <= 1.85
     }
 
+    /// 识别服务端转写是否与 AI 刚播报过的原话高度重合（兜底拦住外接蓝牙音箱等极端扬声器回声复读循环）
+    private static func isLikelySelfEchoTranscript(
+        _ userText: String,
+        recentAssistant: [(text: String, at: Date)],
+        activeAssistantText: String?,
+        now: Date = Date()
+    ) -> Bool {
+        let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        // 绝不拦截用户的简短确认/取消口令
+        if looksLikeConfirmation(trimmed) || looksLikeCancellation(trimmed) {
+            return false
+        }
+        func normalize(_ s: String) -> String {
+            String(s.lowercased().unicodeScalars.filter {
+                CharacterSet.alphanumerics.contains($0) || ($0.value >= 0x4E00 && $0.value <= 0x9FFF)
+            }.map { Character($0) })
+        }
+        let normUser = normalize(trimmed)
+        guard normUser.count >= 4 else { return false }
+
+        var candidates: [String] = []
+        if let active = activeAssistantText, !active.isEmpty {
+            candidates.append(active)
+        }
+        for item in recentAssistant where now.timeIntervalSince(item.at) <= 14.0 {
+            candidates.append(item.text)
+        }
+        guard !candidates.isEmpty else { return false }
+
+        func bigrams(of norm: String) -> Set<String> {
+            let chars = Array(norm)
+            guard chars.count >= 2 else { return [] }
+            var set = Set<String>()
+            set.reserveCapacity(chars.count - 1)
+            for i in 0..<(chars.count - 1) {
+                set.insert(String([chars[i], chars[i + 1]]))
+            }
+            return set
+        }
+        let userBigrams = bigrams(of: normUser)
+
+        for rawAssist in candidates {
+            let normAssist = normalize(rawAssist)
+            guard normAssist.count >= 4 else { continue }
+            // 1) 完整复读或句首截断复读（如“哎呀，你又...”直接落在 AI 原话内）
+            if normAssist.contains(normUser) {
+                return true
+            }
+            // 2) 长句复读允许轻微 ASR 错字/标点差异：用户 2-gram 被 AI 刚说内容覆盖 >= 72%
+            if normUser.count >= 6 && !userBigrams.isEmpty {
+                let assistBigrams = bigrams(of: normAssist)
+                let common = userBigrams.intersection(assistBigrams).count
+                if Double(common) / Double(userBigrams.count) >= 0.72 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     // MARK: - 控制与字幕事件分发
 
     private func defaultFlavorForCurrentConfig() -> RealtimeProtocolFlavor {
@@ -2600,9 +2765,26 @@ final class RealtimeVoiceManager: ObservableObject {
         case "response.created":
             cancelResponseFallbackTask?.cancel()
             cancelResponseFallbackTask = nil
-            isResponseInProgress = true
             let rid = (obj["response"] as? [String: Any])?["id"] as? String
                 ?? obj["response_id"] as? String
+            // 若刚刚拦截了扬声器自激回声，自动取消由该回声触发的下一轮无意义回复
+            if let until = suppressEchoResponseUntil, Date() < until {
+                suppressEchoResponseUntil = nil
+                if let rid, !rid.isEmpty {
+                    transportGuard.markResponseCancelled(rid)
+                }
+                isResponseInProgress = true
+                activeResponseId = rid
+                awaitingCancelAck = true
+                pendingCancelResponseId = rid
+                sendJSON(["type": "response.cancel"])
+                scheduleCancelResponseFallback(cancelledRid: rid, epoch: epoch, delayNs: 800_000_000)
+                if activeAgentStep == nil && phase.isActiveSession {
+                    phase = .listening
+                }
+                return
+            }
+            isResponseInProgress = true
             if pendingCancelResponseId == nil || rid != pendingCancelResponseId {
                 awaitingCancelAck = false
                 pendingCancelResponseId = nil
@@ -2628,9 +2810,13 @@ final class RealtimeVoiceManager: ObservableObject {
                     postPendingUserItemIds.insert(sid)
                 }
             }
+            if !isAudioPlaying {
+                suppressEchoResponseUntil = nil
+            }
             audioPipeline.interruptPlayback()
             isAudioPlaying = false
             SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
+            archiveActiveAssistantCaptionText()
             activeAssistantCaptionId = nil
             restoreToolsAfterTurn2IfNeeded()
             if activeAgentStep == nil {
@@ -2657,6 +2843,38 @@ final class RealtimeVoiceManager: ObservableObject {
             let itemId = (obj["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !tr.isEmpty {
                 hasEverReceivedInputTranscription = true
+                let activeAssistText: String? = activeAssistantCaptionId.flatMap { id in
+                    captions.first(where: { $0.id == id })?.text
+                }
+                if Self.isLikelySelfEchoTranscript(
+                    tr,
+                    recentAssistant: recentAssistantSpokenTexts,
+                    activeAssistantText: activeAssistText
+                ) {
+                    // 兜底熔断：拦截与 AI 刚播报原话高度重合的自激回声转写（含外接音箱场景），绝不写入用户字幕或触发“复读机”循环
+                    sendJSON(["type": "input_audio_buffer.clear"])
+                    suppressEchoResponseUntil = Date().addingTimeInterval(1.8)
+                    if isResponseInProgress && !isAudioPlaying {
+                        let cancelledRid = activeResponseId
+                        if let rid = cancelledRid {
+                            transportGuard.markResponseCancelled(rid)
+                        }
+                        awaitingCancelAck = true
+                        pendingCancelResponseId = cancelledRid
+                        sendJSON(["type": "response.cancel"])
+                        scheduleCancelResponseFallback(cancelledRid: cancelledRid, epoch: epoch, delayNs: 800_000_000)
+                        suppressEchoResponseUntil = nil
+                    }
+                    if Date().timeIntervalSince(lastEchoInterceptNoticeAt) >= 4.0 {
+                        lastEchoInterceptNoticeAt = Date()
+                        appendCaption(role: .system, text: "已拦截扬声器回声")
+                    }
+                    if activeAgentStep == nil && !isAudioPlaying && phase.isActiveSession {
+                        phase = .listening
+                    }
+                    return
+                }
+                suppressEchoResponseUntil = nil
                 appendCaption(role: .user, text: tr)
                 // 隔离确认卡片弹出之前的上一轮迟到转写（例如 Turn 1 原话“查一下为什么不能登录”晚到），
                 // 绝不误当作本轮确认/取消口令触发误取消或误放行
@@ -3314,6 +3532,24 @@ final class RealtimeVoiceManager: ObservableObject {
         }
     }
 
+    private func archiveActiveAssistantCaptionText() {
+        if let id = activeAssistantCaptionId,
+           let text = captions.first(where: { $0.id == id })?.text {
+            recordAssistantSpokenText(text)
+        }
+    }
+
+    private func recordAssistantSpokenText(_ text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count >= 4 else { return }
+        let now = Date()
+        recentAssistantSpokenTexts.append((text: clean, at: now))
+        recentAssistantSpokenTexts = recentAssistantSpokenTexts.filter { now.timeIntervalSince($0.at) <= 20.0 }
+        if recentAssistantSpokenTexts.count > 4 {
+            recentAssistantSpokenTexts.removeFirst(recentAssistantSpokenTexts.count - 4)
+        }
+    }
+
     private func finalizeAssistantCaption(fullText: String) {
         if let id = activeAssistantCaptionId,
            let idx = captions.firstIndex(where: { $0.id == id }) {
@@ -3321,6 +3557,7 @@ final class RealtimeVoiceManager: ObservableObject {
         } else {
             appendCaption(role: .assistant, text: fullText)
         }
+        recordAssistantSpokenText(fullText)
         activeAssistantCaptionId = nil
     }
 

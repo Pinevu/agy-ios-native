@@ -813,6 +813,13 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         self.model = model
     }
 
+    var isEffectivelyEnabled: Bool {
+        configLock.lock()
+        let active = self.enabled && (self.profile?.isValid == true)
+        configLock.unlock()
+        return active
+    }
+
     func configure(enabled: Bool, threshold: Double, graceWindowSeconds: Double, profile: VoiceprintProfile?) {
         configLock.lock()
         self.enabled = enabled && (profile?.isValid == true)
