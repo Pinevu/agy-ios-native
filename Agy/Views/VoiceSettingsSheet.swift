@@ -230,6 +230,20 @@ struct VoiceSettingsSheet: View {
                 loadFromManager()
                 speakerVerify.loadDraftFromSavedProfile()
             }
+            .onChange(of: tab) { _ in
+                if testingSTTRecording {
+                    speech.cancelRecording()
+                    testingSTTRecording = false
+                }
+                if speakerVerify.isRecordingEnrollment || speakerVerify.isRecordingLiveTest {
+                    speakerVerify.cancelRecording()
+                }
+            }
+            .onChange(of: speech.isRecording) { rec in
+                if !rec && testingSTTRecording {
+                    testingSTTRecording = false
+                }
+            }
             .onDisappear {
                 if testingSTTRecording {
                     speech.cancelRecording()
@@ -255,8 +269,10 @@ struct VoiceSettingsSheet: View {
                 presenting: pendingCallConflict
             ) { action in
                 Button("挂断通话并继续", role: .destructive) {
-                    live.stopSession(force: true)
-                    Task { await executeAfterResolvingCallConflict(action) }
+                    Task {
+                        await live.stopSessionAndAwaitAudioTeardown(force: true)
+                        await executeAfterResolvingCallConflict(action)
+                    }
                 }
                 Button("保持通话", role: .cancel) {}
             } message: { _ in

@@ -165,6 +165,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     private var onFinishCallback: ((String) -> Void)?
     private var systemFinalizeTask: Task<Void, Never>?
     private var isFinalizingSystemSpeech: Bool = false
+    private var recognitionEpoch: Int = 0
 
     // 自定义 STT 录音与转录
     private var audioRecorder: AVAudioRecorder?
@@ -246,6 +247,10 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         onUpdate: @escaping (String) -> Void,
         onFinish: ((String) -> Void)? = nil
     ) async {
+        if RealtimeVoiceManager.shared.isCallOngoing {
+            errorMessage = "实时语音通话进行中，请先挂断后再使用语音输入"
+            return
+        }
         stopSpeaking()
         errorMessage = nil
         sttUploadTask?.cancel()
@@ -266,8 +271,10 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         onUpdate: @escaping (String) -> Void,
         onFinish: ((String) -> Void)?
     ) async {
-        guard await ensureSystemSpeechPermissions() else { return }
+        guard await ensureSystemSpeechPermissions(), !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else { return }
         stopRecordingInternal(discardCustomFile: true)
+        recognitionEpoch &+= 1
+        let myEpoch = recognitionEpoch
 
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)),
               recognizer.isAvailable else {
@@ -308,17 +315,21 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
             recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.recognitionEpoch == myEpoch else { return }
                     if let result {
                         let text = result.bestTranscription.formattedString
-                        self.transcript = text
-                        self.onLiveUpdate?(text)
+                        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        // 规避 iOS 17/18 调用 endAudio() 后极少数情况返回空 isFinal 覆盖已识别局部文本的已知系统问题
+                        if !cleanText.isEmpty || self.transcript.isEmpty {
+                            self.transcript = text
+                            self.onLiveUpdate?(text)
+                        }
                         if result.isFinal {
                             if self.isFinalizingSystemSpeech {
                                 self.completeSystemSpeechFinalization()
                             } else if self.isRecording {
                                 let finishCb = self.onFinishCallback
-                                let finalClean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let finalClean = self.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                                 self.stopRecordingInternal(discardCustomFile: true)
                                 finishCb?(finalClean)
                             }
@@ -351,7 +362,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             errorMessage = "自定义 STT 地址格式无效，请在「语音设置」中检查"
             return
         }
-        guard await ensureMicPermission() else { return }
+        guard await ensureMicPermission(), !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else { return }
         stopRecordingInternal(discardCustomFile: true)
 
         do {
@@ -536,7 +547,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
         stopSpeaking()
         errorMessage = nil
-        guard await ensureMicPermission() else { return false }
+        guard await ensureMicPermission(), !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else { return false }
         stopRecordingInternal(discardCustomFile: true)
         do {
             let session = AVAudioSession.sharedInstance()
@@ -635,6 +646,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     }
 
     private func stopRecordingInternal(discardCustomFile: Bool) {
+        recognitionEpoch &+= 1
         systemFinalizeTask?.cancel()
         systemFinalizeTask = nil
         isFinalizingSystemSpeech = false
@@ -798,6 +810,9 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         let t0 = Date()
         do {
             let data = try await fetchTTSAudio(text: sampleText, config: config, apiKey: apiKey)
+            guard !RealtimeVoiceManager.shared.isCallOngoing else {
+                return (false, Int(Date().timeIntervalSince(t0) * 1000), "实时语音通话已开启，已中止试听")
+            }
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             try Self.activatePlaybackSession()
             let testId = UUID()
@@ -807,6 +822,9 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 try? await self.playAudioData(data, epoch: myEpoch)
                 if self.ttsEpoch == myEpoch {
                     self.speakingItemId = nil
+                    if !self.isRecording && !RealtimeVoiceManager.shared.phase.isActiveSession {
+                        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    }
                 }
             }
             return (true, ms, nil)

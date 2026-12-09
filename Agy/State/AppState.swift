@@ -89,7 +89,7 @@ final class AppState: ObservableObject {
     var streamEpoch: [String: Int] = [:]
     var lastRemoteReconcile: [String: Date] = [:]
     var remoteRecoveryInFlight: Set<String> = []
-    var draftSessionKey = "draft-\(UUID().uuidString)"
+    @Published var draftSessionKey = "draft-\(UUID().uuidString)"
     var assistantIndex: Int?
     var titleMemo: [String: (stamp: Double, text: String)] = [:]
     var liveVoiceHooks: [String: LiveVoiceTaskHook] = [:]

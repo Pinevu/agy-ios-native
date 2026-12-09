@@ -943,22 +943,31 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         let samples16kNow = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
         // 能量门控与前置软件 AGC 完全解耦：优先使用未放大的原始麦克风 RMS，避免软件增益抬高稳态底噪引发门禁死锁
         let gateLevel: Float
+        let isDigitalSilence: Bool
         if let raw = rawRMS, raw.isFinite, raw >= 0 {
             gateLevel = min(1.0, max(0.0, raw * 4.5))
+            isDigitalSilence = raw < 1e-5
         } else {
             var chunkRMS: Float = 0
             if !samples16kNow.isEmpty {
                 vDSP_rmsqv(samples16kNow, 1, &chunkRMS, vDSP_Length(samples16kNow.count))
             }
             gateLevel = max(normLevel, min(1.0, chunkRMS * 4.5))
+            isDigitalSilence = chunkRMS < 1e-5 && normLevel < 1e-5
         }
 
-        // 全状态自适应底噪追踪（解除原 <= 0.014 硬天花板）：
+        // 全状态自适应底噪追踪（解除原 <= 0.014 硬天花板，忽略启动数字零帧）：
         // 1) 任意非播报状态出现更低电平即快速向下收敛；
-        // 2) 通过 1.08s 能量分位平坦度识别稳态环境底噪（空调/风扇/街道），即便处于 .blockedOther/.verifiedPass/.pendingVerify 也能快速收敛并自愈解锁；
+        // 2) 通过 1.08s 能量分位平坦度 + 0.36s/0.48s 尾部超平坦检测识别稳态环境底噪（空调/风扇/街道），
+        //    即便处于 .blockedOther/.verifiedPass/.pendingVerify 也能零误报收敛并自愈解锁；
         // 3) 空闲态在起振门槛以下慢速向上适应微幅底噪漂移。
         var isStationaryNoise = false
-        if !aiSpeaking {
+        var stationaryP25: Float = 0
+        var isTail16Flat = false
+        var tail16P25: Float = 0
+        var isTail12UltraFlat = false
+        var tail12P25: Float = 0
+        if !aiSpeaking && !isDigitalSilence {
             noiseCalibrationChunks += 1
             recentEnergyWindow.append(gateLevel)
             if recentEnergyWindow.count > energyWindowCapacity {
@@ -977,9 +986,32 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 let p85 = sorted[min(sorted.count - 1, (sorted.count * 85) / 100)]
                 if p85 <= max(p15 * 1.65, p15 + 0.008) && p25 < 0.28 {
                     isStationaryNoise = true
+                    stationaryP25 = p25
                     if p25 > idleNoiseFloorLevel {
                         idleNoiseFloorLevel = idleNoiseFloorLevel * 0.80 + p25 * 0.20
                     }
+                }
+            }
+
+            if recentEnergyWindow.count >= 16 {
+                let tail16 = Array(recentEnergyWindow.suffix(16)).sorted()
+                let tp15 = tail16[2]
+                let tp25 = tail16[4]
+                let tp85 = tail16[13]
+                if tp85 <= max(tp15 * 1.32, tp15 + 0.004) && tp25 < 0.28 {
+                    isTail16Flat = true
+                    tail16P25 = tp25
+                }
+            }
+
+            if recentEnergyWindow.count >= 12 {
+                let tail12 = Array(recentEnergyWindow.suffix(12)).sorted()
+                let t12p15 = tail12[1]
+                let t12p25 = tail12[3]
+                let t12p85 = tail12[10]
+                if t12p85 <= max(t12p15 * 1.26, t12p15 + 0.0035) && t12p25 < 0.28 {
+                    isTail12UltraFlat = true
+                    tail12P25 = t12p25
                 }
             }
 
@@ -1073,17 +1105,23 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 }
             }
 
-            // 冷启动前 ~0.6s 稳态底噪快速校准：若首 375ms 信号极度平稳无音节起伏，直接视为室内底噪校准并静默归位，避免开局误报「非机主」
+            // 全周期稳态/超平坦环境底噪拦截校准（覆盖冷启动与通话中途空调/风扇突然开启）：
+            // 若 375ms~480ms 内能量极度平坦无音节起伏，直接校准底噪并静默归位，杜绝误跑 CAM++ 误报「非机主」
             if !aiSpeaking && !isInferenceInFlight && pendingStage == 0
-                && speechWindow16k.count >= stage1Samples16k
-                && noiseCalibrationChunks <= 20 && recentEnergyWindow.count >= 12 {
-                let tail12 = Array(recentEnergyWindow.suffix(12)).sorted()
-                let p15 = tail12[1]
-                let p25 = tail12[3]
-                let p85 = tail12[10]
-                if p85 <= max(p15 * 1.30, p15 + 0.004) && p25 < 0.28 {
-                    idleNoiseFloorLevel = max(idleNoiseFloorLevel, p25)
+                && speechWindow16k.count >= stage1Samples16k {
+                if isStationaryNoise {
+                    idleNoiseFloorLevel = max(idleNoiseFloorLevel, stationaryP25)
                     resetTurnLocked()
+                    return []
+                }
+                if (noiseCalibrationChunks <= 20 && isTail12UltraFlat) || (speechWindow16k.count >= 7680 && isTail16Flat) {
+                    let snap = isTail16Flat ? tail16P25 : tail12P25
+                    idleNoiseFloorLevel = max(idleNoiseFloorLevel, snap)
+                    resetTurnLocked()
+                    return []
+                }
+                if isTail12UltraFlat && speechWindow16k.count < 7680 {
+                    // 通话中途疑似空调/风扇阶跃：暂缓最多 ~105ms 确认是否持续平坦，正常人声首句具音节起伏不受延迟
                     return []
                 }
             }
@@ -1135,15 +1173,24 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 trailingSilenceChunks = 0
                 appendToSpeechWindow(samples16kNow)
                 chunksSinceLastVerify += 1
+                // 若最近 1.08s 已呈稳态平坦环境底噪（机主说完后空调/风扇抬升），立刻校准底噪并干净退出 .verifiedPass
+                if !aiSpeaking && isStationaryNoise {
+                    idleNoiseFloorLevel = max(idleNoiseFloorLevel, stationaryP25)
+                    resetTurnLocked()
+                    out.append(pcm16Chunk)
+                    return out
+                }
                 // 持续长句每 ~1.5s（50 切片）在后台 verifyQueue 异步复核一次（T=80/160 桶），零阻塞且降低 70% 推理频次
                 if chunksSinceLastVerify >= 50 && !isInferenceInFlight && speechWindow16k.count >= stage2Samples16k {
-                    chunksSinceLastVerify = 0
-                    // 若机主停顿期间环境底噪突然抬升且呈稳态平坦分布，安全退回 .gatedIdle，绝不拿底噪跑 CAM++ 误报「非机主」
-                    if !aiSpeaking && isStationaryNoise && gateLevel < idleNoiseFloorLevel * 1.55 {
-                        resetTurnLocked()
+                    // 若机主刚刚停顿 0.36~0.48s 且尾段呈超平坦底噪，跳过本轮复核并加速收敛底噪，绝不拿底噪跑 CAM++ 误报「非机主」
+                    if !aiSpeaking && (isTail16Flat || isTail12UltraFlat) {
+                        let snap = isTail16Flat ? tail16P25 : tail12P25
+                        idleNoiseFloorLevel = max(idleNoiseFloorLevel, idleNoiseFloorLevel * 0.50 + snap * 0.50)
+                        chunksSinceLastVerify = 35
                         out.append(pcm16Chunk)
                         return out
                     }
+                    chunksSinceLastVerify = 0
                     let recheckSamples = speechWindow16k.count >= stage3Samples16k
                         ? Array(speechWindow16k.suffix(stage3Samples16k))
                         : Array(speechWindow16k.suffix(stage2Samples16k))
@@ -1181,8 +1228,12 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 }
                 return []
             }
-            // 若当前为稳态平坦底噪而非起伏人声，跳过无意义的 300ms CAM++ 空跑推理，待自适应底噪收敛后自动退回 .gatedIdle
-            if !aiSpeaking && isStationaryNoise {
+            // 若当前为稳态/尾部平坦底噪而非起伏人声，跳过无意义的 300ms CAM++ 空跑推理并加速底噪收敛，快速退回 .gatedIdle
+            if !aiSpeaking && (isStationaryNoise || isTail16Flat) {
+                let targetP25 = isStationaryNoise ? stationaryP25 : tail16P25
+                if targetP25 > idleNoiseFloorLevel {
+                    idleNoiseFloorLevel = min(0.28, idleNoiseFloorLevel * 0.65 + targetP25 * 0.35)
+                }
                 trailingSilenceChunks = 0
                 chunksSinceLastVerify = 0
                 return []

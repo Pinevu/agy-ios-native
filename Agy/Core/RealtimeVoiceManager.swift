@@ -405,6 +405,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private let playbackStateLock = NSLock()
     private var assistantPlaybackActive: Bool = false
     private var assistantPlaybackEndedAt: CFTimeInterval = 0
+    private var playbackAcceptingInput: Bool = false
 
     // 播放端奇数字节粘包缓存与 80ms 抖动预缓冲
     private var pcmCarryByte: UInt8? = nil
@@ -419,7 +420,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
     private var onMicChunk: ((Data, Float) -> Void)?
     private var onPlaybackLevel: ((Float) -> Void)?
-    private var onPlaybackFinished: (() -> Void)?
+    private var onPlaybackFinished: ((Bool) -> Void)?
     private var onRouteChanged: ((String?) -> Void)?
     private var onAudioError: ((String) -> Void)?
     private var speakerGate: SpeakerVerificationGate?
@@ -434,7 +435,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         speakerGate: SpeakerVerificationGate? = nil,
         onMicChunk: @escaping (Data, Float) -> Void,
         onPlaybackLevel: @escaping (Float) -> Void,
-        onPlaybackFinished: @escaping () -> Void,
+        onPlaybackFinished: @escaping (Bool) -> Void,
         onRouteChanged: @escaping (String?) -> Void,
         onAudioError: @escaping (String) -> Void
     ) {
@@ -527,11 +528,27 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         playbackStateLock.lock()
         assistantPlaybackActive = false
         assistantPlaybackEndedAt = 0
+        playbackAcceptingInput = false
         playbackStateLock.unlock()
     }
 
-    private func setAssistantPlaybackActive(_ active: Bool) {
+    private func setPlaybackAcceptingInput(_ accepting: Bool) {
         playbackStateLock.lock()
+        playbackAcceptingInput = accepting
+        playbackStateLock.unlock()
+    }
+
+    private func isPlaybackAcceptingInput() -> Bool {
+        playbackStateLock.lock()
+        let ok = playbackAcceptingInput
+        playbackStateLock.unlock()
+        return ok
+    }
+
+    @discardableResult
+    private func setAssistantPlaybackActive(_ active: Bool) -> Bool {
+        playbackStateLock.lock()
+        let wasActive = assistantPlaybackActive
         if active {
             assistantPlaybackActive = true
         } else if assistantPlaybackActive {
@@ -539,6 +556,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             assistantPlaybackEndedAt = CACurrentMediaTime()
         }
         playbackStateLock.unlock()
+        return wasActive
     }
 
     private func isWithinAssistantPlaybackOrTail() -> Bool {
@@ -577,13 +595,14 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 self.setAssistantPlaybackActive(false)
                 self.playbackSpeakerGate?.setAssistantSpeaking(false)
                 self.onPlaybackLevel?(0)
-                self.onPlaybackFinished?()
+                self.onPlaybackFinished?(false)
             }
         }
     }
 
-    func enqueuePCM16Output(_ incoming: Data) {
-        guard !incoming.isEmpty else { return }
+    @discardableResult
+    func enqueuePCM16Output(_ incoming: Data) -> Bool {
+        guard !incoming.isEmpty, isPlaybackAcceptingInput() else { return false }
         playbackQueue.async { [weak self] in
             guard let self, self.playbackRunning,
                   let playFmt = self.playbackFloatFormat else { return }
@@ -631,6 +650,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 self.scheduleOneBufferLocked(buffer, rms: normLevel)
             }
         }
+        return true
     }
 
     func interruptPlayback() {
@@ -656,9 +676,13 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         }
     }
 
-    func stop() {
+    func stop(completion: (() -> Void)? = nil) {
+        setPlaybackAcceptingInput(false)
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                completion?()
+                return
+            }
             self.cancelScheduledRestartsLocked()
             self.startGeneration &+= 1
             self.isInterrupted = false
@@ -674,6 +698,15 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 self.playbackSpeakerGate = nil
                 self.onPlaybackLevel = nil
                 self.onPlaybackFinished = nil
+            }
+            completion?()
+        }
+    }
+
+    func waitForIdle() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async {
+                cont.resume()
             }
         }
     }
@@ -707,7 +740,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             setAssistantPlaybackActive(false)
             playbackSpeakerGate?.setAssistantSpeaking(false)
             onPlaybackLevel?(0)
-            onPlaybackFinished?()
+            onPlaybackFinished?(true)
             return
         }
         hasStartedTurnPlayback = true
@@ -722,7 +755,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             setAssistantPlaybackActive(false)
             playbackSpeakerGate?.setAssistantSpeaking(false)
             onPlaybackLevel?(0)
-            onPlaybackFinished?()
+            onPlaybackFinished?(false)
         }
     }
 
@@ -760,7 +793,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                         self.setAssistantPlaybackActive(false)
                         self.playbackSpeakerGate?.setAssistantSpeaking(false)
                         self.onPlaybackLevel?(0)
-                        self.onPlaybackFinished?()
+                        self.onPlaybackFinished?(false)
                     } else if !self.prebufferQueue.isEmpty {
                         self.flushPrebufferLocked()
                     } else {
@@ -836,7 +869,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
             // 激活 AVAudioSession 后按真实路由复检蓝牙/有线外设：
-            // 防止未激活前尚未挂载 HFP 的 AirPods 等蓝牙耳机被误判为内置外放并错报路由名为 nil
+            // 防止未激活前尚未挂载 HFP 的 AirPods 等蓝牙耳机被误判为内置外放并错报路由名为 nil，同时校正听筒模式挂载蓝牙后的采样率
             let actualExtName = externalRouteDisplayNameLocked()
             let actualHasExt = (actualExtName != nil)
             let actualSpeakerHandsFree = preferSpeaker && !actualHasExt
@@ -846,6 +879,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     ? [.allowBluetooth, .defaultToSpeaker]
                     : [.allowBluetooth]
                 try? session.setCategory(.playAndRecord, mode: correctedMode, options: correctedOpts)
+            }
+            if actualSpeakerHandsFree != initialSpeakerHandsFree || actualHasExt != hadExtBeforeActivate {
                 try? session.setPreferredSampleRate(actualHasExt ? targetSampleRate : 48000)
             }
             if actualHasExt || !actualSpeakerHandsFree {
@@ -936,6 +971,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 self.playbackFloatFormat = floatFmt
                 self.playbackRunning = true
             }
+            setPlaybackAcceptingInput(true)
             lastEngineStartTime = CACurrentMediaTime()
             installEngineConfigObserver(for: eng)
 
@@ -1031,6 +1067,9 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 if self.isWithinAssistantPlaybackOrTail() {
                     self.agcRecentRMSWindow.removeAll(keepingCapacity: true)
                     self.agcCurrentGain = self.agcCurrentGain * 0.4 + 1.0 * 0.6
+                } else if self.agcWarmupFrames == 0 && rawRMS < 1e-5 {
+                    // 忽略 VPIO 硬件启振初期的数字全零静音帧，避免底噪估计被钉死在 0.0004 导致开局冲刷放大
+                    self.agcCurrentGain = self.agcCurrentGain * 0.5 + 1.0 * 0.5
                 } else {
                     self.agcWarmupFrames += 1
                     self.agcRecentRMSWindow.append(rawRMS)
@@ -1039,14 +1078,14 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     }
 
                     var isStationaryNoise = false
-                    if self.agcWarmupFrames == 1 {
-                        self.agcNoiseFloorRMS = max(0.0004, min(0.06, rawRMS))
+                    if self.agcWarmupFrames <= 10 {
+                        let sortedWarmup = self.agcRecentRMSWindow.sorted()
+                        let p25 = sortedWarmup[max(0, (sortedWarmup.count * 25) / 100)]
+                        self.agcNoiseFloorRMS = max(0.0004, min(0.06, p25))
                     } else if rawRMS < self.agcNoiseFloorRMS {
-                        let downAlpha: Float = self.agcWarmupFrames <= 12 ? 0.30 : 0.15
-                        self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * (1.0 - downAlpha) + rawRMS * downAlpha
+                        self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * 0.85 + rawRMS * 0.15
                     } else if rawRMS < self.agcNoiseFloorRMS * 1.85 {
-                        let upAlpha: Float = self.agcWarmupFrames <= 12 ? 0.12 : 0.015
-                        self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * (1.0 - upAlpha) + rawRMS * upAlpha
+                        self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * 0.985 + rawRMS * 0.015
                     }
 
                     if self.agcRecentRMSWindow.count >= 32 {
@@ -1152,8 +1191,13 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
     /// 在音频引擎停止/重启或系统来电/Siri中断时统一复位播报态、声纹门禁与音量电平，彻底杜绝 phase 永久卡 .speaking 与门禁锁死在 0.055
     private func resetPlaybackOnStopOrInterruptLocked(clearEngineRefs: Bool, notifyPlaybackFinished: Bool) {
-        setAssistantPlaybackActive(false)
+        setPlaybackAcceptingInput(false)
+        let wasActive = setAssistantPlaybackActive(false)
         playbackQueue.sync {
+            let hadActivePlayback = wasActive
+                || self.hasStartedTurnPlayback
+                || self.scheduledBuffers > 0
+                || !self.prebufferQueue.isEmpty
             self.playbackRunning = false
             self.playbackGeneration &+= 1
             self.scheduledBuffers = 0
@@ -1172,9 +1216,11 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 self.playbackFloatFormat = nil
             }
             self.playbackSpeakerGate?.setAssistantSpeaking(false)
-            self.onPlaybackLevel?(0)
-            if notifyPlaybackFinished {
-                self.onPlaybackFinished?()
+            if hadActivePlayback {
+                self.onPlaybackLevel?(0)
+                if notifyPlaybackFinished {
+                    self.onPlaybackFinished?(true)
+                }
             }
         }
     }
@@ -1416,6 +1462,9 @@ final class RealtimeVoiceManager: ObservableObject {
     private var userSpokeSincePendingDispatch = false
     private var lastUserTranscriptSincePending: String = ""
     private var hasEverReceivedInputTranscription: Bool = false
+    private var recentObservedUserItemIds: [String] = []
+    private var prePendingUserItemIds: Set<String> = []
+    private var postPendingUserItemIds: Set<String> = []
     private var pendingDispatchExpireTask: Task<Void, Never>? = nil
     private var pendingDispatchVerifyTask: Task<Void, Never>? = nil
     private var pendingVerifyRequest: (pending: PendingAgentDispatch, callId: String, candidatePrompt: String, explicitConfirmedArg: Bool?, epoch: Int)? = nil
@@ -1710,6 +1759,7 @@ final class RealtimeVoiceManager: ObservableObject {
         awaitingCancelAck = false
         pendingCancelResponseId = nil
         hasEverReceivedInputTranscription = false
+        recentObservedUserItemIds.removeAll()
         toolsTemporarilyStrippedForTurn2 = false
         connectedServerModel = nil
         reconnectAttempts = 0
@@ -1789,7 +1839,8 @@ final class RealtimeVoiceManager: ObservableObject {
                         continue
                     }
 
-                    // 音频 Delta 快速通道：直接在后台解码 PCM16 并送入音频引擎
+                    // 音频 Delta 快速通道：直接在后台解码 PCM16 并送入音频引擎；
+                    // 仅当音频引擎当前确实接收播放帧时才推进 .speaking 与声纹门禁播报态，杜绝引擎重启/来电中断期间丢包反锁门禁
                     if type == "response.output_audio.delta" || type == "response.audio.delta" {
                         let respId = obj["response_id"] as? String
                         if guardRef.isResponseCancelled(respId) {
@@ -1797,15 +1848,17 @@ final class RealtimeVoiceManager: ObservableObject {
                         }
                         if let b64 = obj["delta"] as? String,
                            let pcm = Data(base64Encoded: b64), !pcm.isEmpty {
-                            pipelineRef.enqueuePCM16Output(pcm)
-                            await MainActor.run { [weak self] in
-                                guard let self, self.connectionEpoch == epoch else { return }
-                                if !self.isAudioPlaying {
-                                    self.isAudioPlaying = true
-                                    SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(true)
-                                }
-                                if self.activeAgentStep == nil && self.phase != .speaking {
-                                    self.phase = .speaking
+                            let accepted = pipelineRef.enqueuePCM16Output(pcm)
+                            if accepted {
+                                await MainActor.run { [weak self] in
+                                    guard let self, self.connectionEpoch == epoch else { return }
+                                    if !self.isAudioPlaying {
+                                        self.isAudioPlaying = true
+                                        SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(true)
+                                    }
+                                    if self.activeAgentStep == nil && self.phase != .speaking {
+                                        self.phase = .speaking
+                                    }
                                 }
                             }
                         }
@@ -1899,12 +1952,16 @@ final class RealtimeVoiceManager: ObservableObject {
                     }
                 }
             },
-            onPlaybackFinished: { [weak self] in
+            onPlaybackFinished: { [weak self] forcedReset in
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionEpoch == epoch else { return }
+                    let wasPlaying = self.isAudioPlaying || self.phase == .speaking
                     self.isAudioPlaying = false
                     SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
-                    if self.activeAgentStep == nil && !self.isResponseInProgress && self.phase == .speaking {
+                    if wasPlaying {
+                        self.audioLevel = 0
+                    }
+                    if self.activeAgentStep == nil && self.phase == .speaking && (forcedReset || !self.isResponseInProgress) {
                         self.phase = .listening
                     }
                 }
@@ -2008,6 +2065,12 @@ final class RealtimeVoiceManager: ObservableObject {
         }
     }
 
+    /// 挂断通话并等待底层音频队列彻底停止引擎与释放 AVAudioSession（供语音设置页挂断后无缝切换录音/试听，杜绝竞态）
+    func stopSessionAndAwaitAudioTeardown(force: Bool = true) async {
+        stopSession(force: force)
+        await audioPipeline.waitForIdle()
+    }
+
     func stopSession(ifMatching token: UUID? = nil, force: Bool = false) {
         // 防止旧弹窗滞后的 onDisappear 误杀刚刚重新打开的新实时语音连接
         if !force, let token, let active = activeOverlayToken, token != active {
@@ -2077,10 +2140,11 @@ final class RealtimeVoiceManager: ObservableObject {
         awaitingCancelAck = false
         pendingCancelResponseId = nil
         hasEverReceivedInputTranscription = false
+        recentObservedUserItemIds.removeAll()
         toolsTemporarilyStrippedForTurn2 = false
         audioLevel = 0
         activeAgentStep = nil
-        clearPendingAgentDispatchState()
+        clearPendingAgentDispatchState(closeOrphanedCall: false)
         activeAssistantCaptionId = nil
         sessionUpdateSent = false
     }
@@ -2188,7 +2252,7 @@ final class RealtimeVoiceManager: ObservableObject {
         let adoptedCallId = (pendingVerifyRequest?.pending.id == pending.id && pendingVerifyRequest?.epoch == pending.epoch)
             ? pendingVerifyRequest?.callId
             : nil
-        clearPendingAgentDispatchState()
+        clearPendingAgentDispatchState(closeOrphanedCall: false)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         if isAudioPlaying || isResponseInProgress {
             interruptNow()
@@ -2202,7 +2266,7 @@ final class RealtimeVoiceManager: ObservableObject {
         let danglingCallId = (pendingVerifyRequest?.pending.id == pending.id && pendingVerifyRequest?.epoch == connectionEpoch)
             ? pendingVerifyRequest?.callId
             : nil
-        clearPendingAgentDispatchState()
+        clearPendingAgentDispatchState(closeOrphanedCall: false)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if isAudioPlaying || isResponseInProgress {
             interruptNow()
@@ -2217,15 +2281,44 @@ final class RealtimeVoiceManager: ObservableObject {
         appendCaption(role: .system, text: "已取消派发任务")
     }
 
-    private func clearPendingAgentDispatchState() {
-        pendingDispatchExpireTask?.cancel()
-        pendingDispatchExpireTask = nil
+    private func closeOrphanedVerifyRequestIfNeeded(excludingCallId: String? = nil) {
+        guard let orphan = pendingVerifyRequest else { return }
         pendingDispatchVerifyTask?.cancel()
         pendingDispatchVerifyTask = nil
         pendingVerifyRequest = nil
+        guard orphan.epoch == connectionEpoch, orphan.callId != excludingCallId else { return }
+        enqueueOrSendToolOutput(
+            callId: orphan.callId,
+            output: "{\"status\":\"superseded\",\"instruction\":\"该确认请求已过期或被更新，无需执行。\"}",
+            stripTools: false
+        )
+    }
+
+    private func clearPendingAgentDispatchState(closeOrphanedCall: Bool = true) {
+        pendingDispatchExpireTask?.cancel()
+        pendingDispatchExpireTask = nil
+        if closeOrphanedCall {
+            closeOrphanedVerifyRequestIfNeeded()
+        } else {
+            pendingDispatchVerifyTask?.cancel()
+            pendingDispatchVerifyTask = nil
+            pendingVerifyRequest = nil
+        }
         pendingAgentDispatch = nil
         userSpokeSincePendingDispatch = false
         lastUserTranscriptSincePending = ""
+        prePendingUserItemIds.removeAll()
+        postPendingUserItemIds.removeAll()
+    }
+
+    private func recordObservedUserItemId(_ itemId: String?) {
+        guard let id = itemId?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return }
+        if !recentObservedUserItemIds.contains(id) {
+            recentObservedUserItemIds.append(id)
+            if recentObservedUserItemIds.count > 24 {
+                recentObservedUserItemIds.removeFirst(recentObservedUserItemIds.count - 24)
+            }
+        }
     }
 
     private static func containsWholeEnglishWord(_ word: String, in text: String) -> Bool {
@@ -2233,26 +2326,36 @@ final class RealtimeVoiceManager: ObservableObject {
         return text.range(of: pattern, options: .regularExpression) != nil
     }
 
-    /// 剥离双重否定（“不要取消 / 别取消”）与跳过询问（“不用问了，直接执行 / no problem”）等非取消短语，保留剩余文本供取消词检测
-    private static func stripNonCancelOverrides(from lower: String) -> String {
-        let overrides = [
+    /// 剥离双重否定（“不要取消 / 别取消 / don't cancel”）与跳过询问（“不用问了 / no need to ask / no problem”）等非取消短语，
+    /// 返回剩余文本与是否命中明确的双重否定保留意图，彻底杜绝“别确认了/不需要确认”反匹配为确认
+    private static func stripNonCancelOverrides(from lower: String) -> (residual: String, hadDoubleNegKeep: Bool) {
+        let doubleNegKeepOverrides = [
             "不需要取消", "不用取消", "不要取消", "不必取消", "别取消",
             "不用撤回", "不要撤回", "别撤回",
-            "不用再确认了", "不用再确认", "不需要确认了", "不需要确认", "不用确认了", "不必确认了", "不必确认", "别确认了",
+            "do not cancel", "don't cancel", "do not abort", "don't abort", "do not stop", "don't stop"
+        ]
+        let skipAskOverrides = [
+            "不用再确认了", "不用再确认", "不需要确认了", "不需要确认", "不用确认了", "不必确认了", "不必确认",
             "不用再问了", "不用再问", "不要再问了", "不要再问", "别再问了", "别再问",
             "不需要问", "不用问了", "不用问", "不要问了", "不要问", "不必问", "别问了", "别问",
             "不好意思",
             "no need to confirm", "no need to ask",
-            "do not cancel", "don't cancel", "do not abort", "don't abort", "do not stop", "don't stop",
             "do not ask", "don't ask", "no problem", "no worries"
         ]
         var s = lower
-        for phrase in overrides {
+        var hadDoubleNegKeep = false
+        for phrase in doubleNegKeepOverrides {
+            if s.contains(phrase) {
+                hadDoubleNegKeep = true
+                s = s.replacingOccurrences(of: phrase, with: " ")
+            }
+        }
+        for phrase in skipAskOverrides {
             if s.contains(phrase) {
                 s = s.replacingOccurrences(of: phrase, with: " ")
             }
         }
-        return s
+        return (s, hadDoubleNegKeep)
     }
 
     private static func looksLikeCancellation(_ text: String) -> Bool {
@@ -2260,38 +2363,43 @@ final class RealtimeVoiceManager: ObservableObject {
         guard !lower.isEmpty else { return false }
 
         // 先仅剥离双重否定/免问短语（而不是整句一刀切跳过），确保如“不要取消，算了”仍能被准确判为取消
-        let residual = stripNonCancelOverrides(from: lower)
+        let (residual, _) = stripNonCancelOverrides(from: lower)
         let stripped = residual.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
         if stripped.isEmpty { return false }
         if stripped == "不" || stripped == "否" {
             return true
         }
 
-        // 优先匹配明确的中文否定/取消/犹豫短语，彻底拦截“不确认/不同意/不是的/不太可以/不太好吧/不查吧/不发吧”等
+        // 优先匹配明确的中文否定/取消/拒绝/犹豫短语，彻底拦截“不确认/不同意/不是的/不太可以/不太好吧/我拒绝确认/无法确认/别直接执行”等
         let cancelZhHits = [
             "取消", "算了", "放弃", "停下", "暂停", "撤回", "作罢", "打住",
             "先等等", "等一下", "等会", "慢着", "暂缓", "别急", "先别", "先不", "不了", "别动",
             "不确认", "不同意", "不是", "不对", "不行", "不可", "不妥", "不中", "不好",
             "不用", "不要", "不想", "不能", "不必", "不需要", "不确定",
+            "不打算", "不准备", "不觉得", "不认为", "不建议", "不合适", "没必要",
             "不派", "不查", "不发", "不执行", "不做", "不弄", "不搞", "不开始", "不继续",
             "别派", "别查", "别执行", "别做", "别弄", "别发", "别搞", "别开始", "别继续", "别同意", "别确认",
-            "没同意", "未同意", "未确认", "没确认", "还没确认"
+            "没同意", "未同意", "未确认", "没确认", "还没确认",
+            "拒绝", "反对", "否认", "驳回", "无法", "无权", "难以", "并非",
+            "切勿", "千万别", "绝对不", "绝不", "暂不", "还没", "尚未"
         ]
         if cancelZhHits.contains(where: { residual.contains($0) }) {
             return true
         }
 
-        // 覆盖带程度副词或空格的中文/中英混说否定（如“不太可以 / 不太好吧 / 不太行吧 / 不怎么行 / 不 ok / 不是很确定”）
-        let zhNegPattern = #"(?:不|别|没|未|勿|莫)\s*(?:太|很|怎么|大|是很|太想|敢)?\s*(?:可以|行|好|对|是|妥|中|确认|确定|同意|派发|派|执行|查|发|做|弄|搞|开始|继续|去|想|要|用|需要|能|ok|okay|sure|yes)"#
+        // 覆盖带程度/时间副词或空格的中文/中英混说否定（如“不太可以 / 不太好吧 / 别直接执行 / 别马上执行 / 不 ok / 不是很确定”）
+        let zhNegPattern = #"(?:不|别|没|未|勿|莫)\s*(?:太|很|怎么|大|是很|太想|敢|直接|马上|立即|立刻|先|再|去|真|真的)?\s*(?:可以|行|好|对|是|妥|中|确认|确定|同意|派发|派|执行|查|发|做|弄|搞|开始|继续|去|想|要|用|需要|能|ok|okay|sure|yes)"#
         if residual.range(of: zhNegPattern, options: .regularExpression) != nil {
             return true
         }
 
-        // 英文否定/取消词（含 not/no/wait/hold on，拦截 not ok / not sure / not confirmed 等）
+        // 英文否定/取消/拒绝词（含 not/no/never/refuse/wait/hold on/hold off/pause）
         let cancelEnWords = [
-            "cancel", "abort", "stop", "nevermind", "never mind",
+            "cancel", "abort", "stop", "nevermind", "never mind", "never",
             "don't", "do not", "doesn't", "didn't", "won't", "wouldn't", "can't", "cannot",
-            "nope", "no", "not", "nah", "wait", "hold on", "reject", "decline", "deny", "negative"
+            "shouldn't", "should not", "mustn't", "must not",
+            "nope", "no", "not", "nah", "wait", "hold on", "hold off", "pause",
+            "reject", "decline", "deny", "refuse", "refused", "disagree", "negative", "unconfirmed", "skip"
         ]
         return cancelEnWords.contains(where: { containsWholeEnglishWord($0, in: residual) })
     }
@@ -2300,44 +2408,86 @@ final class RealtimeVoiceManager: ObservableObject {
         let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty, !looksLikeCancellation(lower) else { return false }
 
-        let stripped = lower.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-        let exactShortConfirms: Set<String> = [
-            "好", "行", "嗯", "对", "中", "妥", "是的", "可以", "确认",
-            "同意", "执行", "派发", "查吧", "继续", "开始", "好的", "好呀", "好吧", "行啊", "行吧",
-            "ok", "okay", "yes", "yeah", "yep", "sure", "confirm", "confirmed", "go", "proceed"
+        // 拦截反问句、犹豫思考、推迟或修改条件（如“你确认吗？”、“嗯，我再想想”、“稍后再执行吧”、“好的，但是先改一下”、“are you sure?”）
+        if lower.hasSuffix("?") || lower.hasSuffix("？") {
+            return false
+        }
+        let zhQuestionOrHedge = [
+            "吗", "么", "呢", "是不是", "对不对", "好不好", "行不行", "可不可以", "能不能", "要不要",
+            "再想想", "想想", "考虑", "稍后", "一会儿", "待会儿", "过会儿", "回头", "之后再", "等会儿",
+            "先确认", "再确认", "确认一下", "改一下", "修改", "换成", "但是", "不过", "可是", "只是"
         ]
-        if exactShortConfirms.contains(stripped) {
+        if zhQuestionOrHedge.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        let enQuestionOrHedge = [
+            "are you", "is it", "is that", "can you", "could you", "would you", "do you", "should i", "should we",
+            "later", "maybe", "think about", "let me", "check first", "change", "instead", "but", "however"
+        ]
+        if enQuestionOrHedge.contains(where: { containsWholeEnglishWord($0, in: lower) }) {
+            return false
+        }
+
+        let (residual, hadDoubleNegKeep) = stripNonCancelOverrides(from: lower)
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        let strippedOrig = lower.trimmingCharacters(in: trimChars)
+        let strippedRes = residual.trimmingCharacters(in: trimChars)
+
+        let exactShortConfirms: Set<String> = [
+            "好", "行", "嗯", "嗯嗯", "对", "中", "妥", "是的", "可以", "确认",
+            "同意", "执行", "派发", "查吧", "继续", "开始", "好的", "好呀", "好吧", "行啊", "行吧",
+            "ok", "okay", "yes", "yeah", "yep", "sure", "confirm", "confirmed", "go", "proceed",
+            "no problem", "no worries"
+        ]
+        if exactShortConfirms.contains(strippedOrig) || exactShortConfirms.contains(strippedRes) {
             return true
         }
 
+        // 纯粹双重否定保留意图（如“不要取消” / “别取消” / “don't cancel”且无取消/改口/疑问后缀）
+        if hadDoubleNegKeep && strippedRes.isEmpty {
+            return true
+        }
+
+        // 其余确认词在剥离免问/双重否定前缀后的 residual 上匹配，防止“不需要确认/no need to confirm”自触发确认，同时放行“不用问了，直接执行”
         let confirmZhSubstrings = [
-            "确认", "可以", "好的", "好呀", "好吧", "行啊", "行吧", "没问题",
+            "确认", "可以", "好的", "好呀", "好吧", "行啊", "行吧", "没问题", "没有问题",
             "同意", "去查吧", "查吧", "派发吧", "执行吧", "开始吧", "继续吧",
             "直接执行", "直接派发", "直接查", "直接做", "直接发", "马上执行", "立即执行", "继续执行",
-            "没错", "是的", "嗯嗯", "嗯，", "嗯,", "搞吧", "发吧"
+            "没错", "是的", "嗯嗯", "搞吧", "发吧"
         ]
-        if confirmZhSubstrings.contains(where: { lower.contains($0) }) {
+        if confirmZhSubstrings.contains(where: { residual.contains($0) }) {
             return true
         }
 
         let confirmEnWords = [
             "ok", "okay", "yes", "yeah", "yep", "sure", "confirm", "confirmed",
-            "go ahead", "proceed", "do it", "just do it", "no problem", "no worries"
+            "go ahead", "proceed", "do it", "just do it"
         ]
-        return confirmEnWords.contains(where: { containsWholeEnglishWord($0, in: lower) })
+        if confirmEnWords.contains(where: { containsWholeEnglishWord($0, in: residual) }) {
+            return true
+        }
+        return ["no problem", "no worries"].contains(where: { containsWholeEnglishWord($0, in: lower) })
     }
 
     /// 识别高危/破坏性操作词，防止模型在二次确认时静默为原任务偷塞删除/清空/重启等破坏性指令
     private static func hasAddedDestructiveIntent(pendingPrompt: String, candidatePrompt: String) -> Bool {
         let pLow = pendingPrompt.lowercased()
         let cLow = candidatePrompt.lowercased()
-        let zhDanger = ["删除", "删掉", "清空", "清除", "抹掉", "格式化", "卸载", "重装", "重启", "关机", "杀掉", "杀死", "覆盖", "销毁", "重置", "强制推送"]
+        let zhDanger = [
+            "删除", "删掉", "删库", "清空", "清除", "抹掉", "格式化", "卸载", "重装",
+            "重启", "关机", "停机", "停掉", "停止服务", "关闭服务", "杀掉", "杀死",
+            "覆盖", "销毁", "重置", "强制推送", "强推", "回滚"
+        ]
         for w in zhDanger {
             if cLow.contains(w) && !pLow.contains(w) {
                 return true
             }
         }
-        let enDanger = ["rm", "delete", "remove", "drop", "truncate", "wipe", "format", "uninstall", "reboot", "shutdown", "kill", "pkill", "reset", "destroy", "overwrite"]
+        let enDanger = [
+            "rm", "delete", "remove", "drop", "truncate", "wipe", "format", "uninstall",
+            "reboot", "shutdown", "poweroff", "halt", "kill", "pkill", "killall",
+            "reset", "destroy", "overwrite", "purge", "prune", "force", "mkfs", "sudo"
+        ]
         for w in enDanger {
             if containsWholeEnglishWord(w, in: cLow) && !containsWholeEnglishWord(w, in: pLow) {
                 return true
@@ -2470,8 +2620,13 @@ final class RealtimeVoiceManager: ObservableObject {
             if isResponseInProgress {
                 scheduleCancelResponseFallback(cancelledRid: cancelledRid, epoch: epoch, delayNs: 900_000_000)
             }
+            let speechItemId = (obj["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            recordObservedUserItemId(speechItemId)
             if pendingAgentDispatch != nil {
                 userSpokeSincePendingDispatch = true
+                if let sid = speechItemId, !sid.isEmpty, !prePendingUserItemIds.contains(sid) {
+                    postPendingUserItemIds.insert(sid)
+                }
             }
             audioPipeline.interruptPlayback()
             isAudioPlaying = false
@@ -2483,38 +2638,56 @@ final class RealtimeVoiceManager: ObservableObject {
             }
 
         case "input_audio_buffer.speech_stopped":
+            recordObservedUserItemId(obj["item_id"] as? String)
             // 服务端已确认用户本轮说完，立刻关闭声纹放行窗，防止紧随其后的 AI 播报声漏回 server_vad
             SpeakerVerificationManager.shared.realtimeGate.closeTurnForAssistantReply()
             if activeAgentStep == nil {
                 phase = .thinking
             }
 
+        case "input_audio_buffer.committed":
+            let committedId = (obj["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            recordObservedUserItemId(committedId)
+            if pendingAgentDispatch != nil, let cid = committedId, !cid.isEmpty, !prePendingUserItemIds.contains(cid) {
+                postPendingUserItemIds.insert(cid)
+            }
+
         case let t where t.hasPrefix("conversation.item.input_audio_transcription") && t.hasSuffix(".completed"):
             let tr = (obj["transcript"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let itemId = (obj["item_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !tr.isEmpty {
                 hasEverReceivedInputTranscription = true
                 appendCaption(role: .user, text: tr)
-                if let verifyReq = pendingVerifyRequest, verifyReq.epoch == epoch {
-                    // 正在等待本轮转写以裁决已到达的 confirmed=true function_call：零延迟立刻裁决并闭环回传 function_call_output
-                    pendingDispatchVerifyTask?.cancel()
-                    pendingDispatchVerifyTask = nil
-                    pendingVerifyRequest = nil
-                    userSpokeSincePendingDispatch = true
-                    lastUserTranscriptSincePending = tr
-                    resolveConfirmedDispatchWithTranscript(
-                        pending: verifyReq.pending,
-                        callId: verifyReq.callId,
-                        candidatePrompt: verifyReq.candidatePrompt,
-                        explicitConfirmedArg: verifyReq.explicitConfirmedArg,
-                        transcript: tr,
-                        epoch: epoch
-                    )
-                } else if pendingAgentDispatch != nil {
-                    userSpokeSincePendingDispatch = true
-                    lastUserTranscriptSincePending = tr
-                    if Self.looksLikeCancellation(tr) {
-                        clearPendingAgentDispatchState()
-                        appendCaption(role: .system, text: "已根据口头指令取消派发任务")
+                // 隔离确认卡片弹出之前的上一轮迟到转写（例如 Turn 1 原话“查一下为什么不能登录”晚到），
+                // 绝不误当作本轮确认/取消口令触发误取消或误放行
+                let isStalePrePending = !itemId.isEmpty && prePendingUserItemIds.contains(itemId)
+                let belongsToPostPending = !isStalePrePending && (
+                    userSpokeSincePendingDispatch
+                    || (!itemId.isEmpty && postPendingUserItemIds.contains(itemId))
+                )
+                if belongsToPostPending {
+                    if let verifyReq = pendingVerifyRequest, verifyReq.epoch == epoch {
+                        // 正在等待本轮转写以裁决已到达的 confirmed=true function_call：零延迟立刻裁决并闭环回传 function_call_output
+                        pendingDispatchVerifyTask?.cancel()
+                        pendingDispatchVerifyTask = nil
+                        pendingVerifyRequest = nil
+                        userSpokeSincePendingDispatch = true
+                        lastUserTranscriptSincePending = tr
+                        resolveConfirmedDispatchWithTranscript(
+                            pending: verifyReq.pending,
+                            callId: verifyReq.callId,
+                            candidatePrompt: verifyReq.candidatePrompt,
+                            explicitConfirmedArg: verifyReq.explicitConfirmedArg,
+                            transcript: tr,
+                            epoch: epoch
+                        )
+                    } else if pendingAgentDispatch != nil {
+                        userSpokeSincePendingDispatch = true
+                        lastUserTranscriptSincePending = tr
+                        if Self.looksLikeCancellation(tr) {
+                            clearPendingAgentDispatchState()
+                            appendCaption(role: .system, text: "已根据口头指令取消派发任务")
+                        }
                     }
                 }
             }
@@ -2870,7 +3043,7 @@ final class RealtimeVoiceManager: ObservableObject {
                 return
             }
 
-            pendingDispatchVerifyTask?.cancel()
+            closeOrphanedVerifyRequestIfNeeded(excludingCallId: callId)
             pendingVerifyRequest = (pending, callId, prompt, explicitConfirmedArg, epoch)
             let pendingId = pending.id
             let maxWaitNs: UInt64 = hasEverReceivedInputTranscription ? 800_000_000 : 450_000_000
@@ -2919,7 +3092,7 @@ final class RealtimeVoiceManager: ObservableObject {
         epoch: Int
     ) {
         if Self.looksLikeCancellation(transcript) {
-            clearPendingAgentDispatchState()
+            clearPendingAgentDispatchState(closeOrphanedCall: false)
             appendCaption(role: .system, text: "已根据口头指令取消派发任务")
             enqueueOrSendToolOutput(
                 callId: callId,
@@ -2937,7 +3110,7 @@ final class RealtimeVoiceManager: ObservableObject {
         // 通过后始终锁定执行用户已确认过的 pending.prompt，彻底杜绝模型篡改指令！
         if userConfirmed && (sharesContext || isGenericPlaceholder) {
             let confirmedPrompt = pending.prompt
-            clearPendingAgentDispatchState()
+            clearPendingAgentDispatchState(closeOrphanedCall: false)
             executeConfirmedAgentTask(callId: callId, prompt: confirmedPrompt, epoch: epoch)
             return
         }
@@ -2946,13 +3119,13 @@ final class RealtimeVoiceManager: ObservableObject {
     }
 
     private func presentPendingConfirmationCard(callId: String, prompt: String, epoch: Int) {
-        pendingDispatchVerifyTask?.cancel()
-        pendingDispatchVerifyTask = nil
-        pendingVerifyRequest = nil
+        closeOrphanedVerifyRequestIfNeeded(excludingCallId: callId)
         let pending = PendingAgentDispatch(id: callId, prompt: prompt, epoch: epoch, createdAt: Date())
         pendingAgentDispatch = pending
         userSpokeSincePendingDispatch = false
         lastUserTranscriptSincePending = ""
+        prePendingUserItemIds = Set(recentObservedUserItemIds)
+        postPendingUserItemIds.removeAll()
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
         appendCaption(role: .system, text: "待确认任务：\(prompt)")
 

@@ -523,6 +523,26 @@ struct ChatView: View {
                 input = saved
             }
         }
+        .onChange(of: state.draftSessionKey) { _ in
+            let hadActiveVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput || pendingAutoSendAfterVoice
+            let hadEditing = (editingItem != nil)
+            if hadActiveVoice {
+                cancelActiveVoiceInput(restoreDraft: false)
+            }
+            if hadEditing {
+                editingItem = nil
+                editingPaths = []
+            }
+            // 覆盖侧栏“发起新对话”或删除当前会话等 currentSession?.id 为 nil -> nil 场景，同时不误擦 DeepLink .newChat 预填的 prompt
+            if hadActiveVoice || hadEditing {
+                input = state.savedDraft(for: state.currentSession?.id)
+            }
+        }
+        .onChange(of: state.currentInstanceId) { _ in
+            cancelActiveVoiceInput(restoreDraft: false)
+            editingItem = nil
+            editingPaths = []
+        }
         .onChange(of: input) { newVal in
             scheduleMentionSearch(for: newVal)
         }
@@ -764,6 +784,9 @@ struct ChatView: View {
     }
 
     private func openChatSubpage(_ page: FullScreenSubpage) {
+        if speech.isRecording || speech.isTranscribing || isStartingVoiceInput {
+            cancelActiveVoiceInput(restoreDraft: true)
+        }
         dismissKeyboard()
         var tx = Transaction()
         tx.disablesAnimations = true
@@ -936,8 +959,11 @@ struct ChatView: View {
             Task { await state.openSessionById(sid) }
         case .newChat(let prompt, let autoSend):
             let wasVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
+            let wasEditing = (editingItem != nil)
             cancelActiveVoiceInput(restoreDraft: wasVoice)
-            state.saveDraft(input, for: state.currentSession?.id)
+            if !wasEditing {
+                state.saveDraft(input, for: state.currentSession?.id)
+            }
             state.newSession()
             editingItem = nil
             editingPaths = []
@@ -996,7 +1022,7 @@ struct ChatView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .layoutPriority(1)
+                    .layoutPriority(isHere ? 1 : 0)
                 if let tool = rt.latestTool, !tool.isEmpty {
                     Text(ToolDescribe.title(tool))
                         .font(.system(size: 10.5, weight: .medium))
@@ -1097,7 +1123,10 @@ struct ChatView: View {
             // 左侧：极简侧栏按钮（顺应左滑抽屉方向）
             Button {
                 dismissKeyboard()
-                state.saveDraft(input, for: state.currentSession?.id)
+                if editingItem == nil {
+                    let isVoiceActive = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
+                    state.saveDraft(isVoiceActive ? draftBeforeVoice : input, for: state.currentSession?.id)
+                }
                 withAnimation(.easeOut(duration: 0.24)) { showDrawer = true }
             } label: {
                 Image(systemName: "sidebar.left")
@@ -1259,8 +1288,11 @@ struct ChatView: View {
                 Button {
                     dismissKeyboard()
                     let wasVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
+                    let wasEditing = (editingItem != nil)
                     cancelActiveVoiceInput(restoreDraft: wasVoice)
-                    state.saveDraft(input, for: state.currentSession?.id)
+                    if !wasEditing {
+                        state.saveDraft(input, for: state.currentSession?.id)
+                    }
                     state.newSession()
                     input = state.savedDraft(for: nil)
                     editingItem = nil
