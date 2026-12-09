@@ -303,6 +303,7 @@ struct ChatView: View {
     @State private var chatSubpage: FullScreenSubpage? = nil
     @State private var showRunningList = false
     @State private var confirmStopBannerTask: RunningTask? = nil
+    @State private var confirmStopSheetTask: RunningTask? = nil
     @State private var showBackToBottom = false
     @State private var stickBottom = true
     @State private var lastStreamScroll = Date.distantPast
@@ -333,6 +334,9 @@ struct ChatView: View {
     @State private var input: String = ""
     @State private var draftBeforeVoice: String = ""
     @State private var pendingAutoSendAfterVoice = false
+    @State private var isStartingVoiceInput = false
+    @State private var voiceStartTask: Task<Void, Never>? = nil
+    @State private var voiceSessionToken = UUID()
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var assistantMenu: ChatItem? = nil
     @State private var capturedImage: UIImage?
@@ -492,19 +496,28 @@ struct ChatView: View {
             input = state.savedDraft(for: state.currentSession?.id)
             consumePendingDeepLink()
         }
+        .onDisappear {
+            if speech.isRecording || speech.isTranscribing || isStartingVoiceInput {
+                cancelActiveVoiceInput(restoreDraft: false)
+            }
+        }
         .onChange(of: state.currentSession?.id) { newSid in
             let prevSid = lastObservedSessionId
             lastObservedSessionId = newSid
+            let hadActiveVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput || pendingAutoSendAfterVoice
+            cancelActiveVoiceInput(restoreDraft: false)
             editingItem = nil
+            editingPaths = []
             showChatSearch = false
             chatSearchQuery = ""
             chatSearchIndex = 0
             mentionHits = []
             isSearchingMentions = false
             activeMentionQuery = nil
-            // P1-8: 新草稿页升格为正式会话（nil -> id）时保留用户尚未发送的草稿，避免静默清空
+            // P1-8: 新草稿页升格为正式会话（nil -> id）时保留用户尚未发送的草稿，避免静默清空；
+            // 若在录音/转录中途切换会话，则放弃半成品录音，绝不带入目标会话
             let saved = state.savedDraft(for: newSid)
-            if prevSid == nil && newSid != nil && saved.isEmpty && !input.isEmpty {
+            if !hadActiveVoice && prevSid == nil && newSid != nil && saved.isEmpty && !input.isEmpty {
                 state.saveDraft(input, for: newSid)
             } else {
                 input = saved
@@ -520,11 +533,6 @@ struct ChatView: View {
             if let err, !err.isEmpty {
                 pendingAutoSendAfterVoice = false
                 state.showToast(err)
-            }
-        }
-        .onChange(of: speech.isTranscribing) { transcribing in
-            if !transcribing && !speech.isRecording && pendingAutoSendAfterVoice {
-                pendingAutoSendAfterVoice = false
             }
         }
         .onChange(of: liveVoice.expandRequestSeq) { _ in
@@ -596,6 +604,7 @@ struct ChatView: View {
         }
         .sheet(isPresented: $showTransferSheet) {
             DraftTransferSheet(draftText: input) { target, replace in
+                cancelActiveVoiceInput(restoreDraft: false)
                 let textToMove = input
                 input = ""
                 Task {
@@ -781,6 +790,11 @@ struct ChatView: View {
         resumeExisting: Bool = false
     ) {
         pendingLiveVoiceTask?.cancel()
+        if speech.isRecording || speech.isTranscribing || isStartingVoiceInput {
+            cancelActiveVoiceInput(restoreDraft: true)
+        } else {
+            cancelActiveVoiceInput(restoreDraft: false)
+        }
         dismissKeyboard()
 
         // 判断本次是“恢复正在进行的最小化通话”还是“开启新会话/切换会话通话”
@@ -918,11 +932,15 @@ struct ChatView: View {
                 Task { await state.resumeActiveRunningSessionIfNeeded() }
             }
         case .session(let sid):
+            cancelActiveVoiceInput(restoreDraft: false)
             Task { await state.openSessionById(sid) }
         case .newChat(let prompt, let autoSend):
+            let wasVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
+            cancelActiveVoiceInput(restoreDraft: wasVoice)
             state.saveDraft(input, for: state.currentSession?.id)
             state.newSession()
             editingItem = nil
+            editingPaths = []
             if let p = prompt, !p.isEmpty {
                 if autoSend {
                     input = ""
@@ -977,15 +995,18 @@ struct ChatView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
                 if let tool = rt.latestTool, !tool.isEmpty {
                     Text(ToolDescribe.title(tool))
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.orange)
                         .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .truncationMode(.tail)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(Color.orange.opacity(0.14), in: Capsule())
+                        .frame(maxWidth: 112, alignment: .leading)
                 }
                 if extraCount > 0 {
                     Text("+\(extraCount)")
@@ -1237,10 +1258,13 @@ struct ChatView: View {
 
                 Button {
                     dismissKeyboard()
+                    let wasVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
+                    cancelActiveVoiceInput(restoreDraft: wasVoice)
                     state.saveDraft(input, for: state.currentSession?.id)
                     state.newSession()
                     input = state.savedDraft(for: nil)
                     editingItem = nil
+                    editingPaths = []
                     inputFocused = false
                 } label: {
                     Image(systemName: "square.and.pencil")
@@ -1263,6 +1287,7 @@ struct ChatView: View {
             state.showToast("请先等当前任务结束或停止")
             return
         }
+        cancelActiveVoiceInput(restoreDraft: false)
         let raw: String
         if case .user(let t, _, _) = item.kind { raw = item.rawText ?? t } else { raw = item.rawText ?? "" }
         if case .user(_, _, let paths) = item.kind { editingPaths = paths } else { editingPaths = [] }
@@ -1272,7 +1297,9 @@ struct ChatView: View {
     }
 
     private func cancelEditing(clearDraft: Bool = true) {
+        cancelActiveVoiceInput(restoreDraft: false)
         editingItem = nil
+        editingPaths = []
         if clearDraft { input = "" }
         inputFocused = false
     }
@@ -1840,28 +1867,87 @@ struct ChatView: View {
 
     // MARK: - 输入栏（支持原生语音波形 + 草稿转移 + 下滑收键盘）
 
+    /// 统一取消/清理进行中的语音录音与云端/端侧收尾转录，杜绝跨会话错发与复活旧编辑草稿
+    private func cancelActiveVoiceInput(restoreDraft: Bool = false) {
+        voiceStartTask?.cancel()
+        voiceStartTask = nil
+        isStartingVoiceInput = false
+        voiceSessionToken = UUID()
+        pendingAutoSendAfterVoice = false
+        if speech.isRecording || speech.isTranscribing {
+            speech.cancelRecording()
+        }
+        if restoreDraft {
+            input = draftBeforeVoice
+        }
+        draftBeforeVoice = ""
+    }
+
     private func startVoiceInput() {
+        guard !isStartingVoiceInput, !speech.isRecording, !speech.isTranscribing else { return }
         if liveVoice.isCallOngoing {
             state.showToast("实时语音通话进行中，请先挂断后再使用语音输入")
             return
         }
         dismissKeyboard()
+        isStartingVoiceInput = true
         pendingAutoSendAfterVoice = false
         draftBeforeVoice = input
-        Task {
-            await speech.startRecording { partial in
-                if draftBeforeVoice.isEmpty {
-                    input = partial
-                } else {
-                    input = draftBeforeVoice + (draftBeforeVoice.hasSuffix(" ") ? "" : " ") + partial
+        let token = UUID()
+        voiceSessionToken = token
+        voiceStartTask?.cancel()
+        voiceStartTask = Task { @MainActor in
+            defer {
+                if voiceSessionToken == token {
+                    isStartingVoiceInput = false
                 }
-                if pendingAutoSendAfterVoice && !speech.isRecording && !speech.isTranscribing {
+            }
+            await speech.startRecording(
+                onUpdate: { partial in
+                    guard voiceSessionToken == token else { return }
+                    if draftBeforeVoice.isEmpty {
+                        input = partial
+                    } else {
+                        input = draftBeforeVoice + (draftBeforeVoice.hasSuffix(" ") ? "" : " ") + partial
+                    }
+                },
+                onFinish: { finalText in
+                    guard voiceSessionToken == token else { return }
+                    let cleanFinal = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let shouldAutoSend = pendingAutoSendAfterVoice
                     pendingAutoSendAfterVoice = false
-                    let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty || !state.attachments.isEmpty {
-                        submitComposerInput()
+                    if !cleanFinal.isEmpty {
+                        if draftBeforeVoice.isEmpty {
+                            input = cleanFinal
+                        } else {
+                            input = draftBeforeVoice + (draftBeforeVoice.hasSuffix(" ") ? "" : " ") + cleanFinal
+                        }
+                        draftBeforeVoice = ""
+                        if shouldAutoSend && !state.isUploadingAttachments {
+                            let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty || !state.attachments.isEmpty {
+                                submitComposerInput()
+                            }
+                        }
+                    } else {
+                        // 空转写安全保护：恢复录音前原草稿，绝不误把旧草稿自动发出去
+                        input = draftBeforeVoice
+                        draftBeforeVoice = ""
+                        if shouldAutoSend && (speech.errorMessage ?? "").isEmpty {
+                            state.showToast("未识别到语音内容，已保留原草稿")
+                        }
                     }
                 }
+            )
+            if voiceSessionToken != token || Task.isCancelled {
+                if speech.isRecording || speech.isTranscribing {
+                    speech.cancelRecording()
+                }
+                return
+            }
+            if !speech.isRecording && !speech.isTranscribing {
+                pendingAutoSendAfterVoice = false
+                draftBeforeVoice = ""
             }
         }
     }
@@ -2085,7 +2171,10 @@ struct ChatView: View {
                 tag: "会话",
                 tagColor: .secondary
             ) {
+                cancelActiveVoiceInput(restoreDraft: false)
                 input = ""
+                editingItem = nil
+                editingPaths = []
                 state.newSession()
             },
             SlashMenuItem(
@@ -2533,26 +2622,51 @@ struct ChatView: View {
             let composerFontSize = max(15.0, min(20, appearance.bodySize))
 
             VStack(spacing: 4) {
-                // 原生语音识别过程中有实时转写文字时，自然平铺在胶囊上方供即时预览，不新增额外按键条
-                if speech.isRecording && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(input)
-                        .font(.system(size: composerFontSize))
-                        .foregroundStyle(.primary)
-                        .lineLimit(4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 6)
-                        .padding(.bottom, 2)
+                // 录音态与转录/收尾态统一保留实时转写或原草稿预览（避免状态切换时胶囊高度跳变），超长自动滚动至底部最新文字
+                if (speech.isRecording || speech.isTranscribing) && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ViewThatFits(in: .vertical) {
+                        Text(input)
+                            .font(.system(size: composerFontSize))
+                            .foregroundStyle(speech.isTranscribing ? Color.primary.opacity(0.78) : Color.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        ScrollViewReader { previewProxy in
+                            ScrollView(.vertical, showsIndicators: true) {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text(input)
+                                        .font(.system(size: composerFontSize))
+                                        .foregroundStyle(speech.isTranscribing ? Color.primary.opacity(0.78) : Color.primary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .id("voice-preview-bottom")
+                                }
+                            }
+                            .frame(height: 96)
+                            .onAppear {
+                                previewProxy.scrollTo("voice-preview-bottom", anchor: .bottom)
+                            }
+                            .onChange(of: input) { _ in
+                                withAnimation(.easeOut(duration: 0.12)) {
+                                    previewProxy.scrollTo("voice-preview-bottom", anchor: .bottom)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 96)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 6)
+                    .padding(.bottom, 2)
                 }
 
                 if speech.isRecording {
-                    // Gemini 风格内联录音态：左 ✕ 取消 / 中极简跳动点阵波形 / 右宽松间距 (□ 停止编辑) + (↑ 立即发送)
+                    // Gemini 风格内联录音态：左 ✕ 取消 / 中极简跳动点阵波形 / 右宽松间距 (□ 停止编辑) + (↑ 立即/排队发送)
                     HStack(alignment: .center, spacing: 10) {
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            pendingAutoSendAfterVoice = false
-                            speech.cancelRecording()
-                            input = draftBeforeVoice
+                            cancelActiveVoiceInput(restoreDraft: true)
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 17, weight: .medium))
@@ -2591,42 +2705,36 @@ struct ChatView: View {
                         .accessibilityLabel(speech.isCustomSTTEnabled ? "停止录音并转为文字" : "停止录音并编辑文字")
 
                         Button {
+                            if state.isUploadingAttachments { return }
                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                            if speech.isCustomSTTEnabled {
-                                pendingAutoSendAfterVoice = true
-                                _ = speech.stopRecording()
-                                if !speech.isTranscribing {
-                                    pendingAutoSendAfterVoice = false
-                                }
-                            } else {
-                                let final = speech.stopRecording()
-                                if !final.isEmpty && input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    input = draftBeforeVoice.isEmpty ? final : (draftBeforeVoice + " " + final)
-                                }
-                                let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !trimmed.isEmpty || !state.attachments.isEmpty {
-                                    submitComposerInput()
+                            pendingAutoSendAfterVoice = true
+                            _ = speech.stopRecording()
+                        } label: {
+                            Group {
+                                if state.isUploadingAttachments {
+                                    ProgressView()
+                                        .tint(appearance.onAccent)
+                                        .scaleEffect(0.75)
+                                } else {
+                                    Image(systemName: state.isCurrentTaskRunning ? "arrow.up.to.line" : "arrow.up")
+                                        .font(.system(size: 16.5, weight: .bold))
+                                        .foregroundStyle(appearance.onAccent)
                                 }
                             }
-                        } label: {
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 16.5, weight: .bold))
-                                .foregroundStyle(appearance.onAccent)
-                                .frame(width: 42, height: 42)
-                                .background(appearance.accent, in: Circle())
-                                .contentShape(Circle())
+                            .frame(width: 42, height: 42)
+                            .background(state.isUploadingAttachments ? appearance.accent.opacity(0.60) : appearance.accent, in: Circle())
+                            .contentShape(Circle())
                         }
+                        .disabled(state.isUploadingAttachments)
                         .buttonStyle(PressableButtonStyle())
-                        .accessibilityLabel("完成语音并立即发送")
+                        .accessibilityLabel(state.isCurrentTaskRunning ? "完成语音并排队发送" : "完成语音并立即发送")
                     }
                 } else if speech.isTranscribing {
-                    // 云端自定义 STT 转录内联态：与录音胶囊等高无跳动
+                    // 云端 STT 转录 / 系统听写尾音收尾内联态：清晰区分 □(仅转文字) 与 ↑(完成后发送/排队) 意图
                     HStack(alignment: .center, spacing: 10) {
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            pendingAutoSendAfterVoice = false
-                            speech.cancelRecording()
-                            input = draftBeforeVoice
+                            cancelActiveVoiceInput(restoreDraft: true)
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 17, weight: .medium))
@@ -2640,22 +2748,33 @@ struct ChatView: View {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .scaleEffect(0.78)
-                            Text("正在通过 \(speech.activeSTTLabel) 转录…")
+                            Text(transcribingStatusText)
                                 .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 16.5, weight: .bold))
-                            .foregroundStyle(appearance.onAccent.opacity(0.75))
-                            .frame(width: 42, height: 42)
-                            .background(appearance.accent.opacity(0.38), in: Circle())
+                        if pendingAutoSendAfterVoice {
+                            Image(systemName: state.isCurrentTaskRunning ? "arrow.up.to.line" : "arrow.up")
+                                .font(.system(size: 16.5, weight: .bold))
+                                .foregroundStyle(appearance.onAccent.opacity(0.85))
+                                .frame(width: 42, height: 42)
+                                .background(appearance.accent.opacity(0.45), in: Circle())
+                                .accessibilityLabel(state.isCurrentTaskRunning ? "转录完成后将排队发送" : "转录完成后将自动发送")
+                        } else {
+                            Image(systemName: "square.and.pencil")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 42, height: 42)
+                                .background(Color(.tertiarySystemFill), in: Circle())
+                                .accessibilityLabel("转录完成后将填入输入框编辑")
+                        }
                     }
                 } else {
-                    // Gemini 风格宽松输入态：大热区 + 宽按钮间距（🎤 与右侧圆形键中心距 > 50pt），杜绝误触
-                    HStack(alignment: .bottom, spacing: 10) {
+                    // Gemini 风格宽松输入态：出现草稿转移键时动态收紧辅助键宽度释放输入空间，同时保持 🎤 与右侧圆形键清晰物理间距防误触
+                    let showTransferButton = !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.sessions.isEmpty && editingItem == nil
+                    HStack(alignment: .bottom, spacing: showTransferButton ? 5 : 8) {
                         Menu {
                             Button {
                                 dismissKeyboard()
@@ -2683,9 +2802,9 @@ struct ChatView: View {
                             }
                         } label: {
                             Image(systemName: "plus")
-                                .font(.system(size: 21, weight: .regular))
+                                .font(.system(size: showTransferButton ? 19.5 : 21, weight: .regular))
                                 .foregroundStyle(.primary)
-                                .frame(width: 40, height: 42)
+                                .frame(width: showTransferButton ? 32 : 38, height: 42)
                                 .contentShape(Circle())
                         }
                         .disabled(state.isUploadingAttachments || isImportingFiles)
@@ -2696,6 +2815,7 @@ struct ChatView: View {
                             .lineLimit(1...5)
                             .focused($inputFocused)
                             .padding(.vertical, 10)
+                            .layoutPriority(1)
                             .overlay(alignment: .leading) {
                                 if input.isEmpty {
                                     Text("询问 Antigravity")
@@ -2705,34 +2825,36 @@ struct ChatView: View {
                                 }
                             }
 
-                        // 转移草稿按钮（有文字且存在历史会话时显示）
-                        if !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.sessions.isEmpty && editingItem == nil {
+                        // 转移草稿按钮（有文字且存在历史会话时显示，紧凑宽度确保输入框充裕视野）
+                        if showTransferButton {
                             Button {
                                 dismissKeyboard()
                                 showTransferSheet = true
                             } label: {
                                 Image(systemName: "arrow.up.right.square")
-                                    .font(.system(size: 17))
+                                    .font(.system(size: 16))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 34, height: 42)
+                                    .frame(width: 30, height: 42)
                                     .contentShape(Circle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("转移草稿到其它会话")
                         }
 
-                        // 语音输入键（40×42 大热区；长按可快捷切换识别语言或语音设置）
+                        // 语音输入键（长按可快捷切换识别语言或语音设置；防快速连点竞态）
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             startVoiceInput()
                         } label: {
                             Image(systemName: "mic")
-                                .font(.system(size: 19, weight: .regular))
-                                .foregroundStyle(.primary.opacity(0.78))
-                                .frame(width: 40, height: 42)
+                                .font(.system(size: showTransferButton ? 18 : 19, weight: .regular))
+                                .foregroundStyle(.primary.opacity(isStartingVoiceInput ? 0.35 : 0.78))
+                                .frame(width: showTransferButton ? 34 : 40, height: 42)
                                 .contentShape(Circle())
                         }
+                        .disabled(isStartingVoiceInput || speech.isRecording || speech.isTranscribing)
                         .buttonStyle(.plain)
+                        .padding(.trailing, showTransferButton ? 3 : 2)
                         .contextMenu {
                             if !speech.isCustomSTTEnabled {
                                 Button {
@@ -2750,7 +2872,7 @@ struct ChatView: View {
                         }
                         .accessibilityLabel("语音输入")
 
-                        // 发送 / 排队 / 停止 / 实时语音入口键（42×42 大圆形热区，与左侧麦克风保留宽间距）
+                        // 发送 / 排队 / 停止 / 实时语音入口键（42×42 大圆形热区，与左侧麦克风保留清晰间距）
                         Button {
                             if state.isUploadingAttachments { return }
                             let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2787,7 +2909,11 @@ struct ChatView: View {
                         }
                         .disabled(state.isUploadingAttachments)
                         .buttonStyle(PressableButtonStyle())
-                        .accessibilityLabel(isIdleEmptyComposer ? ((liveVoice.isCallOngoing && liveVoice.isMinimized) ? "展开进行中的实时语音通话" : "开启实时语音对话") : (state.isCurrentTaskRunning ? "停止" : "发送"))
+                        .accessibilityLabel(
+                            isIdleEmptyComposer
+                                ? ((liveVoice.isCallOngoing && liveVoice.isMinimized) ? "展开进行中的实时语音通话" : "开启实时语音对话")
+                                : (isQueueMode ? "排队发送" : (state.isCurrentTaskRunning ? "停止" : "发送"))
+                        )
                     }
                 }
             }
@@ -2818,6 +2944,19 @@ struct ChatView: View {
         }
         .background(Color(.systemBackground))
         .overlay(alignment: .top) { Divider().opacity(0.18) }
+    }
+
+    private var transcribingStatusText: String {
+        if speech.isCustomSTTEnabled {
+            if pendingAutoSendAfterVoice {
+                return "通过 \(speech.activeSTTLabel) 转录并\(state.isCurrentTaskRunning ? "排队" : "发送")…"
+            }
+            return "通过 \(speech.activeSTTLabel) 转为文字…"
+        }
+        if pendingAutoSendAfterVoice {
+            return "正在收尾并\(state.isCurrentTaskRunning ? "排队" : "发送")…"
+        }
+        return "正在整理识别文本…"
     }
 
     private var isIdleEmptyComposer: Bool {
@@ -2899,6 +3038,22 @@ struct ChatView: View {
                     Button("完成") { showRunningList = false }
                 }
             }
+            .alert(
+                "停止运行中的任务？",
+                isPresented: Binding(
+                    get: { confirmStopSheetTask != nil },
+                    set: { if !$0 { confirmStopSheetTask = nil } }
+                ),
+                presenting: confirmStopSheetTask
+            ) { rt in
+                Button("停止任务", role: .destructive) {
+                    Task { await state.stop(taskId: rt.taskId) }
+                }
+                Button("继续运行", role: .cancel) {}
+            } message: { rt in
+                let title = rt.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                Text("将立即中断「\(title.isEmpty ? "当前任务" : title)」，确认要停止吗？")
+            }
         }
         .presentationDetents([.height(min(120 + CGFloat(max(1, state.runningCount)) * 66, 460))])
         .presentationDragIndicator(.visible)
@@ -2947,15 +3102,19 @@ struct ChatView: View {
             .buttonStyle(PressableButtonStyle())
 
             Button {
-                Task { await state.stop(taskId: rt.taskId) }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                confirmStopSheetTask = rt
             } label: {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 28, height: 28)
-                    .background(Color.red, in: Circle())
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(.red)
+                    .frame(width: 30, height: 30)
+                    .background(Color.red.opacity(0.12), in: Circle())
+                    .overlay(Circle().stroke(Color.red.opacity(0.24), lineWidth: 0.7))
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("停止运行中的任务")
             .padding(.trailing, 18)
         }
         .overlay(alignment: .bottom) {

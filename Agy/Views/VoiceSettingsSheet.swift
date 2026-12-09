@@ -15,6 +15,23 @@ struct VoiceSettingsSheet: View {
     @State private var tab: Int // 0 = 实时语音 Live, 1 = TTS 朗读, 2 = STT 语音转录, 3 = 声纹门禁
     @State private var showClearVoiceprintAlert = false
 
+    private enum CallConflictAction: Identifiable {
+        case sttTest
+        case ttsTest
+        case voiceprintPhrase(Int)
+        case voiceprintLiveTest
+
+        var id: String {
+            switch self {
+            case .sttTest: return "stt"
+            case .ttsTest: return "tts"
+            case .voiceprintPhrase(let idx): return "vp-\(idx)"
+            case .voiceprintLiveTest: return "vp-test"
+            }
+        }
+    }
+    @State private var pendingCallConflict: CallConflictAction? = nil
+
     // 实时语音 Live 草稿状态
     @State private var liveDraft = RealtimeVoiceConfig()
     @State private var liveKey = ""
@@ -229,6 +246,35 @@ struct VoiceSettingsSheet: View {
             } message: {
                 Text("将从本机 Keychain 删除全部已注册的声纹模板与质心向量，并自动关闭声纹门禁。")
             }
+            .alert(
+                "实时语音通话进行中",
+                isPresented: Binding(
+                    get: { pendingCallConflict != nil },
+                    set: { if !$0 { pendingCallConflict = nil } }
+                ),
+                presenting: pendingCallConflict
+            ) { action in
+                Button("挂断通话并继续", role: .destructive) {
+                    live.stopSession(force: true)
+                    Task { await executeAfterResolvingCallConflict(action) }
+                }
+                Button("保持通话", role: .cancel) {}
+            } message: { _ in
+                Text("当前有正在进行的实时语音通话（含悬浮通话），录音或试听会占用音频通道。是否先挂断当前通话并继续？")
+            }
+    }
+
+    private func executeAfterResolvingCallConflict(_ action: CallConflictAction) async {
+        switch action {
+        case .sttTest:
+            await startSTTTestRecording()
+        case .ttsTest:
+            await executeTTSTest()
+        case .voiceprintPhrase(let idx):
+            await speakerVerify.startPhraseRecording(phraseIndex: idx)
+        case .voiceprintLiveTest:
+            await speakerVerify.startLiveTestRecording()
+        }
     }
 
     private func loadFromManager() {
@@ -794,6 +840,17 @@ struct VoiceSettingsSheet: View {
                             .foregroundStyle(Color.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                } else if speakerVerify.isPreFarFieldProfileVersion {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.top, 1)
+                        Text("当前声纹为旧版近场模式（v2）录制，仍可继续使用；若在外放免提或离手机稍远时偶发误拒，建议在下方重新录制 3~5 句以对齐新版远场声学信道（v3）。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 HStack(spacing: 8) {
@@ -899,6 +956,8 @@ struct VoiceSettingsSheet: View {
                             Button {
                                 if isThisRecording {
                                     speakerVerify.stopPhraseRecordingAndExtract()
+                                } else if live.isCallOngoing {
+                                    pendingCallConflict = .voiceprintPhrase(phrase.id)
                                 } else {
                                     Task { await speakerVerify.startPhraseRecording(phraseIndex: phrase.id) }
                                 }
@@ -947,6 +1006,8 @@ struct VoiceSettingsSheet: View {
                     Button {
                         if speakerVerify.isRecordingLiveTest {
                             speakerVerify.stopLiveTestAndVerify()
+                        } else if live.isCallOngoing {
+                            pendingCallConflict = .voiceprintLiveTest
                         } else {
                             Task { await speakerVerify.startLiveTestRecording() }
                         }
@@ -1281,6 +1342,14 @@ struct VoiceSettingsSheet: View {
     }
 
     private func runTTSTest() async {
+        if live.isCallOngoing {
+            pendingCallConflict = .ttsTest
+            return
+        }
+        await executeTTSTest()
+    }
+
+    private func executeTTSTest() async {
         testingTTS = true
         ttsTestStatus = nil
         let res = await speech.testCustomTTS(sampleText: sampleText, config: ttsDraft, apiKey: ttsKey)
@@ -1514,9 +1583,20 @@ struct VoiceSettingsSheet: View {
                 sttTestStatus = (false, res.error ?? "未识别出文本")
             }
         } else {
-            sttTestStatus = nil
-            let started = await speech.startTestAudioCapture()
-            testingSTTRecording = started
+            if live.isCallOngoing {
+                pendingCallConflict = .sttTest
+                return
+            }
+            await startSTTTestRecording()
+        }
+    }
+
+    private func startSTTTestRecording() async {
+        sttTestStatus = nil
+        let started = await speech.startTestAudioCapture()
+        testingSTTRecording = started
+        if !started, let err = speech.errorMessage, !err.isEmpty {
+            sttTestStatus = (false, err)
         }
     }
 }

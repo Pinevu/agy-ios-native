@@ -603,6 +603,7 @@ struct SettingsSheet: View {
                 "voice": rt.voice,
                 "sample_rate": rt.sampleRate,
                 "routing_mode": rt.routingMode.rawValue,
+                "confirm_before_dispatch": rt.confirmBeforeDispatch,
                 "vad_threshold": rt.vadThreshold,
                 "silence_duration_ms": rt.silenceDurationMs,
                 "show_captions": rt.showCaptionsByDefault,
@@ -719,7 +720,8 @@ struct SettingsSheet: View {
                     if let v = rtObj["voice"] as? String, !v.isEmpty { cfg.voice = v; rtChanged = true }
                     if let sr = rtObj["sample_rate"] as? Int, (sr == 16000 || sr == 24000) { cfg.sampleRate = sr; rtChanged = true }
                     if let rm = rtObj["routing_mode"] as? String, let parsed = RealtimeRoutingMode(rawValue: rm) { cfg.routingMode = parsed; rtChanged = true }
-                    if let vt = rtObj["vad_threshold"] as? Double, vt >= 0.3 && vt <= 0.95 { cfg.vadThreshold = vt; rtChanged = true }
+                    if let cbd = rtObj["confirm_before_dispatch"] as? Bool { cfg.confirmBeforeDispatch = cbd; rtChanged = true }
+                    if let vt = rtObj["vad_threshold"] as? Double, vt >= 0.20 && vt <= 0.95 { cfg.vadThreshold = vt; rtChanged = true }
                     if let sd = rtObj["silence_duration_ms"] as? Int, sd >= 200 && sd <= 2000 { cfg.silenceDurationMs = sd; rtChanged = true }
                     if let sc = rtObj["show_captions"] as? Bool { cfg.showCaptionsByDefault = sc; rtChanged = true }
                     if let ps = rtObj["prefer_speaker"] as? Bool { cfg.preferSpeaker = ps; rtChanged = true }

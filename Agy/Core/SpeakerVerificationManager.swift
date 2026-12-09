@@ -39,8 +39,8 @@ struct VoiceprintTemplate: Codable, Identifiable, Equatable {
 }
 
 struct VoiceprintProfile: Codable, Equatable {
-    /// v2: CPU FP32 精确推理 + .voiceChat 多相重采样信道
-    var version: Int = 2
+    /// v3: CPU FP32 精确推理 + .videoChat 远场免提对齐信道；v2 为旧版 .voiceChat 近场信道；v1 为旧版 ANE
+    var version: Int = 3
     var modelId: String = "3dspeaker_campplus_zh_en_16k_cpu_fp32"
     var embeddingDim: Int = 192
     var templates: [VoiceprintTemplate]
@@ -781,6 +781,10 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private var chunksSinceLastVerify: Int = 0
     private var lastVerifiedTime: CFTimeInterval = 0
     private var idleNoiseFloorLevel: Float = 0.004
+    /// 最近 ~1.08s（36 × 30ms）原始能量滑动窗口，用于全状态识别稳态底噪漂移并消除 .blockedOther/.verifiedPass 死锁
+    private var recentEnergyWindow: [Float] = []
+    private let energyWindowCapacity: Int = 36
+    private var noiseCalibrationChunks: Int = 0
 
     /// 30ms 切片本地能量双门槛（滞回防抖：AI 安静时自适应底噪灵敏捕获远场人声，AI 播报时随扬声器电平动态抬高抑制回声）
     private let onsetNormThresholdIdle: Float = 0.012
@@ -828,11 +832,15 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         configLock.unlock()
 
         if speaking && !wasSpeaking {
-            // AI 开始发声：立刻关闭上轮敞开的 .verifiedPass，杜绝 AI 扬声器声音借道回流 server_vad 引发自激复读循环
+            // AI 开始发声：立刻关闭上轮敞开的 .verifiedPass，并清空底噪滑窗防止扬声器残余能量污染底噪估计
+            stateLock.lock()
+            recentEnergyWindow.removeAll(keepingCapacity: true)
+            stateLock.unlock()
             closeTurnForAssistantReply()
         } else if !speaking && wasSpeaking {
-            // AI 播报结束：若因播报回声处于 .blockedOther，立刻复位为 .gatedIdle，机主无需等待即可直接开口
+            // AI 播报结束：清空滑窗；若因播报回声处于 .blockedOther，立刻复位为 .gatedIdle，机主无需等待即可直接开口
             stateLock.lock()
+            recentEnergyWindow.removeAll(keepingCapacity: true)
             if state == .blockedOther {
                 sessionGeneration &+= 1
                 resetTurnLocked()
@@ -871,6 +879,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         sessionGeneration &+= 1
         resetTurnLocked()
         preRollChunks.removeAll(keepingCapacity: true)
+        recentEnergyWindow.removeAll(keepingCapacity: true)
+        noiseCalibrationChunks = 0
         lastVerifiedTime = 0
         idleNoiseFloorLevel = 0.004
         stateLock.unlock()
@@ -909,9 +919,10 @@ final class SpeakerVerificationGate: @unchecked Sendable {
 
     /// 非阻塞处理每个 30ms 麦克风 PCM16 切片（< 0.05ms，绝不在音频采集队列同步跑 Core ML 推理）：
     /// - 门禁关闭或未注册时零拷贝原样透传；
+    /// - `rawRMS` 为未施加前置软件 AGC 增益的原始麦克风 RMS，使声纹门禁能量门控与软件 AGC 彻底解耦；
     /// - 门禁开启时，句首缓冲达 375ms 即异步投递至 verifyQueue（固定桶 T=36），通过后立即合并放行（含 180ms 句首 pre-roll），
     ///   后续切片直通零延迟；旁人声音直接丢弃绝不发送给 server_vad。
-    func processChunk(_ pcm16Chunk: Data, sampleRate: Double, normLevel: Float) -> [Data] {
+    func processChunk(_ pcm16Chunk: Data, sampleRate: Double, normLevel: Float, rawRMS: Float? = nil) -> [Data] {
         configLock.lock()
         let isGateActive = self.enabled
         let curThreshold = self.threshold
@@ -929,24 +940,62 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         defer { stateLock.unlock() }
 
         let now = CACurrentMediaTime()
-        // 直接按当前 30ms 切片实算 RMS 能量，避免受外部多块合并影响
         let samples16kNow = KaldiFbankExtractor.resamplePCM16To16k(pcm16Chunk, sourceSampleRate: sampleRate)
-        var chunkRMS: Float = 0
-        if !samples16kNow.isEmpty {
-            vDSP_rmsqv(samples16kNow, 1, &chunkRMS, vDSP_Length(samples16kNow.count))
-        }
-        let effectiveLevel = max(normLevel, min(1.0, chunkRMS * 4.5))
-
-        // AI 安静时慢速追踪环境底噪，安静环境灵敏捕获远场轻声（最低 0.012），嘈杂环境自动抬升防误触发（最高 0.028）
-        if state == .gatedIdle && !aiSpeaking {
-            if effectiveLevel < idleNoiseFloorLevel {
-                idleNoiseFloorLevel = idleNoiseFloorLevel * 0.85 + effectiveLevel * 0.15
-            } else if effectiveLevel < 0.030 {
-                idleNoiseFloorLevel = idleNoiseFloorLevel * 0.992 + effectiveLevel * 0.008
+        // 能量门控与前置软件 AGC 完全解耦：优先使用未放大的原始麦克风 RMS，避免软件增益抬高稳态底噪引发门禁死锁
+        let gateLevel: Float
+        if let raw = rawRMS, raw.isFinite, raw >= 0 {
+            gateLevel = min(1.0, max(0.0, raw * 4.5))
+        } else {
+            var chunkRMS: Float = 0
+            if !samples16kNow.isEmpty {
+                vDSP_rmsqv(samples16kNow, 1, &chunkRMS, vDSP_Length(samples16kNow.count))
             }
-            idleNoiseFloorLevel = max(0.002, min(0.014, idleNoiseFloorLevel))
+            gateLevel = max(normLevel, min(1.0, chunkRMS * 4.5))
         }
-        let adaptiveIdleOnset = max(onsetNormThresholdIdle, min(0.028, idleNoiseFloorLevel * 2.1))
+
+        // 全状态自适应底噪追踪（解除原 <= 0.014 硬天花板）：
+        // 1) 任意非播报状态出现更低电平即快速向下收敛；
+        // 2) 通过 1.08s 能量分位平坦度识别稳态环境底噪（空调/风扇/街道），即便处于 .blockedOther/.verifiedPass/.pendingVerify 也能快速收敛并自愈解锁；
+        // 3) 空闲态在起振门槛以下慢速向上适应微幅底噪漂移。
+        var isStationaryNoise = false
+        if !aiSpeaking {
+            noiseCalibrationChunks += 1
+            recentEnergyWindow.append(gateLevel)
+            if recentEnergyWindow.count > energyWindowCapacity {
+                recentEnergyWindow.removeFirst(recentEnergyWindow.count - energyWindowCapacity)
+            }
+
+            if gateLevel < idleNoiseFloorLevel {
+                let downAlpha: Float = noiseCalibrationChunks <= 12 ? 0.25 : 0.15
+                idleNoiseFloorLevel = idleNoiseFloorLevel * (1.0 - downAlpha) + gateLevel * downAlpha
+            }
+
+            if recentEnergyWindow.count >= energyWindowCapacity {
+                let sorted = recentEnergyWindow.sorted()
+                let p15 = sorted[max(0, (sorted.count * 15) / 100)]
+                let p25 = sorted[max(0, (sorted.count * 25) / 100)]
+                let p85 = sorted[min(sorted.count - 1, (sorted.count * 85) / 100)]
+                if p85 <= max(p15 * 1.65, p15 + 0.008) && p25 < 0.28 {
+                    isStationaryNoise = true
+                    if p25 > idleNoiseFloorLevel {
+                        idleNoiseFloorLevel = idleNoiseFloorLevel * 0.80 + p25 * 0.20
+                    }
+                }
+            }
+
+            if state == .gatedIdle {
+                let provisionalOnset = min(0.45, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.85 + 0.004))
+                if gateLevel >= idleNoiseFloorLevel && gateLevel < provisionalOnset {
+                    let upAlpha: Float = noiseCalibrationChunks <= 20 ? 0.08 : 0.015
+                    idleNoiseFloorLevel = idleNoiseFloorLevel * (1.0 - upAlpha) + gateLevel * upAlpha
+                }
+            }
+
+            idleNoiseFloorLevel = max(0.002, min(0.28, idleNoiseFloorLevel))
+        }
+
+        let adaptiveIdleOnset = min(0.45, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.85 + 0.004))
+        let adaptiveIdleSustain = min(0.36, max(sustainNormThreshold, idleNoiseFloorLevel * 1.35 + 0.002))
 
         // AI 播报期间按扬声器实时响度动态抬高起振门槛，过滤残余扬声器回声同时保留清晰机主打断
         let onsetThresh: Float = aiSpeaking
@@ -954,9 +1003,9 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             : adaptiveIdleOnset
         let sustainThresh: Float = aiSpeaking
             ? max(0.028, playLevel * 0.16)
-            : max(sustainNormThreshold, adaptiveIdleOnset * 0.62)
-        let isOnsetSpeech = effectiveLevel >= onsetThresh
-        let isSustainedSpeech = effectiveLevel >= sustainThresh
+            : adaptiveIdleSustain
+        let isOnsetSpeech = gateLevel >= onsetThresh
+        let isSustainedSpeech = gateLevel >= sustainThresh
         let withinGrace = !aiSpeaking && (lastVerifiedTime > 0) && ((now - lastVerifiedTime) <= curGrace)
         let effectiveThreshold = withinGrace ? max(0.26, curThreshold - 0.05) : curThreshold
 
@@ -1010,7 +1059,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                                 samples: speechWindow16k,
                                 profile: prof,
                                 threshold: effectiveThreshold,
-                                normLevel: effectiveLevel,
+                                normLevel: normLevel,
                                 reason: .shortUtteranceEnd,
                                 duringPlayback: aiSpeaking
                             )
@@ -1024,6 +1073,21 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 }
             }
 
+            // 冷启动前 ~0.6s 稳态底噪快速校准：若首 375ms 信号极度平稳无音节起伏，直接视为室内底噪校准并静默归位，避免开局误报「非机主」
+            if !aiSpeaking && !isInferenceInFlight && pendingStage == 0
+                && speechWindow16k.count >= stage1Samples16k
+                && noiseCalibrationChunks <= 20 && recentEnergyWindow.count >= 12 {
+                let tail12 = Array(recentEnergyWindow.suffix(12)).sorted()
+                let p15 = tail12[1]
+                let p25 = tail12[3]
+                let p85 = tail12[10]
+                if p85 <= max(p15 * 1.30, p15 + 0.004) && p25 < 0.28 {
+                    idleNoiseFloorLevel = max(idleNoiseFloorLevel, p25)
+                    resetTurnLocked()
+                    return []
+                }
+            }
+
             // 三阶段渐进验证：0.38s(T=36) 秒放行 -> 边界样本平滑升至 0.82s(T=80) -> 必要时 1.62s(T=160) 终判
             if !isInferenceInFlight {
                 if pendingStage == 0 && speechWindow16k.count >= stage1Samples16k {
@@ -1032,7 +1096,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         samples: Array(speechWindow16k.prefix(stage1Samples16k)),
                         profile: prof,
                         threshold: effectiveThreshold,
-                        normLevel: effectiveLevel,
+                        normLevel: normLevel,
                         reason: .stage1Fast,
                         duringPlayback: aiSpeaking
                     )
@@ -1042,7 +1106,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         samples: Array(speechWindow16k.suffix(stage2Samples16k)),
                         profile: prof,
                         threshold: effectiveThreshold,
-                        normLevel: effectiveLevel,
+                        normLevel: normLevel,
                         reason: .stage2Confirm,
                         duringPlayback: aiSpeaking
                     )
@@ -1052,7 +1116,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         samples: Array(speechWindow16k.suffix(stage3Samples16k)),
                         profile: prof,
                         threshold: effectiveThreshold,
-                        normLevel: effectiveLevel,
+                        normLevel: normLevel,
                         reason: .stage3Final,
                         duringPlayback: aiSpeaking
                     )
@@ -1074,6 +1138,12 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 // 持续长句每 ~1.5s（50 切片）在后台 verifyQueue 异步复核一次（T=80/160 桶），零阻塞且降低 70% 推理频次
                 if chunksSinceLastVerify >= 50 && !isInferenceInFlight && speechWindow16k.count >= stage2Samples16k {
                     chunksSinceLastVerify = 0
+                    // 若机主停顿期间环境底噪突然抬升且呈稳态平坦分布，安全退回 .gatedIdle，绝不拿底噪跑 CAM++ 误报「非机主」
+                    if !aiSpeaking && isStationaryNoise && gateLevel < idleNoiseFloorLevel * 1.55 {
+                        resetTurnLocked()
+                        out.append(pcm16Chunk)
+                        return out
+                    }
                     let recheckSamples = speechWindow16k.count >= stage3Samples16k
                         ? Array(speechWindow16k.suffix(stage3Samples16k))
                         : Array(speechWindow16k.suffix(stage2Samples16k))
@@ -1081,7 +1151,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         samples: recheckSamples,
                         profile: prof,
                         threshold: max(0.24, curThreshold - 0.10),
-                        normLevel: effectiveLevel,
+                        normLevel: normLevel,
                         reason: .periodicPassRecheck
                     )
                 }
@@ -1111,6 +1181,12 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 }
                 return []
             }
+            // 若当前为稳态平坦底噪而非起伏人声，跳过无意义的 300ms CAM++ 空跑推理，待自适应底噪收敛后自动退回 .gatedIdle
+            if !aiSpeaking && isStationaryNoise {
+                trailingSilenceChunks = 0
+                chunksSinceLastVerify = 0
+                return []
+            }
             trailingSilenceChunks = 0
             appendToSpeechWindow(samples16kNow)
             chunksSinceLastVerify += 1
@@ -1122,7 +1198,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                     samples: Array(speechWindow16k.suffix(winLen)),
                     profile: prof,
                     threshold: effectiveThreshold,
-                    normLevel: effectiveLevel,
+                    normLevel: normLevel,
                     reason: .blockedSwitchCheck,
                     duringPlayback: aiSpeaking
                 )
@@ -1384,6 +1460,12 @@ final class SpeakerVerificationManager: ObservableObject {
         return p.version < 2
     }
 
+    /// 旧版 v2（.voiceChat 近场听筒频响）模板：仍可正常使用（绝不强制清空），外放免提远场建议有空重录以对齐 .videoChat 信道
+    var isPreFarFieldProfileVersion: Bool {
+        guard let p = profile, p.isValid else { return false }
+        return p.version == 2
+    }
+
     var isEnrolled: Bool {
         profile?.isValid == true
     }
@@ -1563,8 +1645,13 @@ final class SpeakerVerificationManager: ObservableObject {
             return
         }
 
-        // 先停止其他音频占用
-        RealtimeVoiceManager.shared.stopSession(force: true)
+        // 若实时语音通话进行中（含悬浮最小化），绝不静默挂断破坏通话，改为清晰互斥提示
+        guard !RealtimeVoiceManager.shared.isCallOngoing else {
+            enrollmentStatusMessage = "实时语音通话进行中，请先挂断后再录制声纹"
+            return
+        }
+
+        // 先停止普通听写/朗读音频占用
         SpeechManager.shared.stopSpeaking()
         SpeechManager.shared.cancelRecording()
 
@@ -1702,7 +1789,10 @@ final class SpeakerVerificationManager: ObservableObject {
             liveTestResult = (false, 0, "未授予麦克风权限")
             return
         }
-        RealtimeVoiceManager.shared.stopSession(force: true)
+        guard !RealtimeVoiceManager.shared.isCallOngoing else {
+            liveTestResult = (false, 0, "实时语音通话进行中，请先挂断后再测试声纹")
+            return
+        }
         SpeechManager.shared.stopSpeaking()
         SpeechManager.shared.cancelRecording()
 
@@ -1935,7 +2025,9 @@ final class SpeakerVerificationManager: ObservableObject {
                 engine.stop()
             }
             captureEngine = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if !RealtimeVoiceManager.shared.phase.isActiveSession {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
 
         return captureBuffer.drain()
