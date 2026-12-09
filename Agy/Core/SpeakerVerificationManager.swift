@@ -192,8 +192,8 @@ final class KaldiFbankExtractor: @unchecked Sendable {
         return output
     }
 
-    /// 轻量端侧能量 VAD：按 20ms 帧切除静音段（保留前后 120ms 过渡，供声纹注册清洗语音）
-    static func stripSilence16k(_ samples: [Float], energyThreshold: Float = 0.014) -> [Float] {
+    /// 轻量端侧能量 VAD：按 20ms 帧切除静音段（保留前后 120ms 过渡，供声纹注册清洗语音，兼顾远场轻声）
+    static func stripSilence16k(_ samples: [Float], energyThreshold: Float = 0.006) -> [Float] {
         let frameSize = 320 // 20ms @ 16kHz
         let totalFrames = samples.count / frameSize
         guard totalFrames > 0 else { return [] }
@@ -209,7 +209,7 @@ final class KaldiFbankExtractor: @unchecked Sendable {
                 if rms > maxRMS { maxRMS = rms }
             }
         }
-        guard maxRMS > 0.005 else { return [] }
+        guard maxRMS > 0.0018 else { return [] }
 
         // 自适应门槛：兼顾安静与微噪环境
         let adaptiveThresh = max(energyThreshold, maxRMS * 0.14)
@@ -780,11 +780,12 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private var trailingSilenceChunks: Int = 0
     private var chunksSinceLastVerify: Int = 0
     private var lastVerifiedTime: CFTimeInterval = 0
+    private var idleNoiseFloorLevel: Float = 0.004
 
-    /// 30ms 切片本地能量双门槛（滞回防抖：AI 安静时灵敏捕获自然语速，AI 播报时随扬声器电平动态抬高抑制回声）
-    private let onsetNormThresholdIdle: Float = 0.024
+    /// 30ms 切片本地能量双门槛（滞回防抖：AI 安静时自适应底噪灵敏捕获远场人声，AI 播报时随扬声器电平动态抬高抑制回声）
+    private let onsetNormThresholdIdle: Float = 0.012
     private let onsetNormThresholdDuringPlayback: Float = 0.055
-    private let sustainNormThreshold: Float = 0.015
+    private let sustainNormThreshold: Float = 0.008
     /// 渐进式三阶段验证样本数（严格对应预热固定桶 T=36 / T=80 / T=160）
     private let stage1Samples16k: Int = 6000    // 0.375s -> T=36
     private let stage2Samples16k: Int = 13200   // 0.825s -> T=80
@@ -871,6 +872,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         resetTurnLocked()
         preRollChunks.removeAll(keepingCapacity: true)
         lastVerifiedTime = 0
+        idleNoiseFloorLevel = 0.004
         stateLock.unlock()
     }
 
@@ -935,11 +937,24 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         }
         let effectiveLevel = max(normLevel, min(1.0, chunkRMS * 4.5))
 
+        // AI 安静时慢速追踪环境底噪，安静环境灵敏捕获远场轻声（最低 0.012），嘈杂环境自动抬升防误触发（最高 0.028）
+        if state == .gatedIdle && !aiSpeaking {
+            if effectiveLevel < idleNoiseFloorLevel {
+                idleNoiseFloorLevel = idleNoiseFloorLevel * 0.85 + effectiveLevel * 0.15
+            } else if effectiveLevel < 0.030 {
+                idleNoiseFloorLevel = idleNoiseFloorLevel * 0.992 + effectiveLevel * 0.008
+            }
+            idleNoiseFloorLevel = max(0.002, min(0.014, idleNoiseFloorLevel))
+        }
+        let adaptiveIdleOnset = max(onsetNormThresholdIdle, min(0.028, idleNoiseFloorLevel * 2.1))
+
         // AI 播报期间按扬声器实时响度动态抬高起振门槛，过滤残余扬声器回声同时保留清晰机主打断
         let onsetThresh: Float = aiSpeaking
             ? max(onsetNormThresholdDuringPlayback, playLevel * 0.28)
-            : onsetNormThresholdIdle
-        let sustainThresh: Float = aiSpeaking ? max(0.028, playLevel * 0.16) : sustainNormThreshold
+            : adaptiveIdleOnset
+        let sustainThresh: Float = aiSpeaking
+            ? max(0.028, playLevel * 0.16)
+            : max(sustainNormThreshold, adaptiveIdleOnset * 0.62)
         let isOnsetSpeech = effectiveLevel >= onsetThresh
         let isSustainedSpeech = effectiveLevel >= sustainThresh
         let withinGrace = !aiSpeaking && (lastVerifiedTime > 0) && ((now - lastVerifiedTime) <= curGrace)
@@ -986,11 +1001,11 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 trailingSilenceChunks = 0
             } else {
                 trailingSilenceChunks += 1
-                // 短句说完（静音达 120ms）：用已积累的干净人声执行最终异步验证；若静音超时未通过则复位
-                if trailingSilenceChunks >= 4 {
+                // 短句说完（静音达 180ms）：用已积累的干净人声执行最终异步验证；避免远场语速自然停顿过早中断
+                if trailingSilenceChunks >= 6 {
                     if !isInferenceInFlight {
                         let minShortSamples = withinGrace ? 3600 : 4000
-                        if speechWindow16k.count >= minShortSamples && trailingSilenceChunks <= 7 {
+                        if speechWindow16k.count >= minShortSamples && trailingSilenceChunks <= 9 {
                             dispatchAsyncVerifyLocked(
                                 samples: speechWindow16k,
                                 profile: prof,
@@ -1002,7 +1017,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         } else {
                             resetTurnLocked()
                         }
-                    } else if trailingSilenceChunks >= 10 {
+                    } else if trailingSilenceChunks >= 12 {
                         resetTurnLocked()
                     }
                     return []
@@ -1133,7 +1148,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             guard let self else { return }
             let cleanSamples: [Float]
             if reason == .shortUtteranceEnd {
-                let stripped = KaldiFbankExtractor.stripSilence16k(samples, energyThreshold: 0.008)
+                let stripped = KaldiFbankExtractor.stripSilence16k(samples, energyThreshold: 0.0035)
                 cleanSamples = stripped.count >= 3600 ? stripped : samples
             } else {
                 cleanSamples = samples
@@ -1822,9 +1837,9 @@ final class SpeakerVerificationManager: ObservableObject {
 
         do {
             let session = AVAudioSession.sharedInstance()
-            // 使用 .voiceChat 模式对齐通话麦克风频响，同时不开启无输出节点的 VPIO 避免 iOS 18 静默丢帧
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
-            try? session.setPreferredSampleRate(24000)
+            // 使用 .videoChat 模式对齐实时语音外放免提远场麦克风频响，同时不开启无输出节点的 VPIO 避免 iOS 18 静默丢帧
+            try session.setCategory(.playAndRecord, mode: .videoChat, options: [.allowBluetooth, .defaultToSpeaker])
+            try? session.setPreferredSampleRate(48000)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
             let engine = AVAudioEngine()

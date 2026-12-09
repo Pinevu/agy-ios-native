@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Accelerate
 import SwiftUI
 import UIKit
 
@@ -49,7 +50,7 @@ struct RealtimeVoiceConfig: Codable, Equatable {
     /// 派发任务给 Antigravity 前先向用户确认（支持口头或屏幕点击确认，默认开启）
     var confirmBeforeDispatch: Bool = true
     var customInstructions: String = ""
-    var vadThreshold: Double = 0.72
+    var vadThreshold: Double = 0.45
     var silenceDurationMs: Int = 300
     var showCaptionsByDefault: Bool = true
     var preferSpeaker: Bool = true
@@ -66,7 +67,7 @@ struct RealtimeVoiceConfig: Codable, Equatable {
         routingMode = try c.decodeIfPresent(RealtimeRoutingMode.self, forKey: .routingMode) ?? .smartBridge
         confirmBeforeDispatch = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeDispatch) ?? true
         customInstructions = try c.decodeIfPresent(String.self, forKey: .customInstructions) ?? ""
-        vadThreshold = try c.decodeIfPresent(Double.self, forKey: .vadThreshold) ?? 0.72
+        vadThreshold = try c.decodeIfPresent(Double.self, forKey: .vadThreshold) ?? 0.45
         silenceDurationMs = try c.decodeIfPresent(Int.self, forKey: .silenceDurationMs) ?? 300
         showCaptionsByDefault = try c.decodeIfPresent(Bool.self, forKey: .showCaptionsByDefault) ?? true
         preferSpeaker = try c.decodeIfPresent(Bool.self, forKey: .preferSpeaker) ?? true
@@ -393,6 +394,13 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var micBuffer = Data()
     private var chunkByteThreshold: Int = 2880 // ~60ms @ 24kHz PCM16 mono
 
+    // 远场自适应语音增益（仅在 queue 内读写；AI 播报及 250ms 尾音窗口内自动钳回 1.0x 防回声）
+    private var agcNoiseFloorRMS: Float = 0.0018
+    private var agcCurrentGain: Float = 1.4
+    private let playbackStateLock = NSLock()
+    private var assistantPlaybackActive: Bool = false
+    private var assistantPlaybackEndedAt: CFTimeInterval = 0
+
     // 播放端奇数字节粘包缓存与 80ms 抖动预缓冲
     private var pcmCarryByte: UInt8? = nil
     private var prebufferQueue: [(buffer: AVAudioPCMBuffer, rms: Float)] = []
@@ -439,6 +447,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.speakerGate?.onAsyncWakeup = nil
             self.speakerGate = speakerGate
             self.speakerGate?.resetSession()
+            self.resetAssistantPlaybackGuard()
             let currentGen = self.startGeneration
             self.speakerGate?.onAsyncWakeup = { [weak self] in
                 guard let self else { return }
@@ -479,9 +488,42 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     func setPreferSpeaker(_ speaker: Bool) {
         queue.async { [weak self] in
             guard let self else { return }
+            let changed = (self.preferSpeaker != speaker)
             self.preferSpeaker = speaker
-            self.applyOutputPortLocked()
+            if self.isRunning && changed && self.externalRouteDisplayNameLocked() == nil {
+                // 外放(.videoChat 远场免提阵) <-> 听筒(.voiceChat 近场听筒) 切换需同步切 AVAudioSession.Mode
+                self.scheduleCoalescedRestartLocked(after: 0.05)
+            } else {
+                self.applyOutputPortLocked()
+            }
         }
+    }
+
+    private func resetAssistantPlaybackGuard() {
+        playbackStateLock.lock()
+        assistantPlaybackActive = false
+        assistantPlaybackEndedAt = 0
+        playbackStateLock.unlock()
+    }
+
+    private func setAssistantPlaybackActive(_ active: Bool) {
+        playbackStateLock.lock()
+        if active {
+            assistantPlaybackActive = true
+        } else if assistantPlaybackActive {
+            assistantPlaybackActive = false
+            assistantPlaybackEndedAt = CACurrentMediaTime()
+        }
+        playbackStateLock.unlock()
+    }
+
+    private func isWithinAssistantPlaybackOrTail() -> Bool {
+        playbackStateLock.lock()
+        let active = assistantPlaybackActive
+        let endedAt = assistantPlaybackEndedAt
+        playbackStateLock.unlock()
+        if active { return true }
+        return endedAt > 0 && (CACurrentMediaTime() - endedAt) < 0.25
     }
 
     /// 新回复开始时复位播报流预缓冲状态，并立即关闭上轮声纹放行窗防止 AI 自激回声
@@ -508,6 +550,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             if !self.prebufferQueue.isEmpty {
                 self.flushPrebufferLocked()
             } else if self.scheduledBuffers == 0 {
+                self.setAssistantPlaybackActive(false)
                 self.onPlaybackLevel?(0)
                 self.onPlaybackFinished?()
             }
@@ -566,6 +609,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     }
 
     func interruptPlayback() {
+        setAssistantPlaybackActive(false)
         playbackQueue.async { [weak self] in
             guard let self else { return }
             self.playbackGeneration &+= 1
@@ -660,6 +704,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         }
         scheduledBuffers += 1
         // 同步向声纹门禁反馈当前扬声器电平并标记播报中（音频线程直接同步，零 MainActor 延迟）
+        setAssistantPlaybackActive(true)
         playbackSpeakerGate?.setAssistantSpeaking(true)
         playbackSpeakerGate?.setPlaybackLevel(rms)
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
@@ -670,6 +715,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 if self.scheduledBuffers == 0 {
                     if self.turnAudioStreamDone && self.prebufferQueue.isEmpty {
                         self.hasStartedTurnPlayback = false
+                        self.setAssistantPlaybackActive(false)
                         self.playbackSpeakerGate?.setAssistantSpeaking(false)
                         self.onPlaybackLevel?(0)
                         self.onPlaybackFinished?()
@@ -734,14 +780,23 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         do {
             let session = AVAudioSession.sharedInstance()
             let hasExt = externalRouteDisplayNameLocked() != nil
-            let catOpts: AVAudioSession.CategoryOptions = (preferSpeaker && !hasExt)
+            let isSpeakerHandsFree = preferSpeaker && !hasExt
+            // 外放免提启用 .videoChat（Apple 原生远场/前置麦阵列 + 扬声器回声消除），
+            // 彻底避免 .voiceChat 锁定尾部近场听筒麦克风导致稍微远离就收不到声；听筒与耳机沿用 .voiceChat
+            let sessionMode: AVAudioSession.Mode = isSpeakerHandsFree ? .videoChat : .voiceChat
+            let catOpts: AVAudioSession.CategoryOptions = isSpeakerHandsFree
                 ? [.allowBluetooth, .defaultToSpeaker]
                 : [.allowBluetooth]
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: catOpts)
-            try session.setPreferredSampleRate(targetSampleRate)
-            try session.setPreferredIOBufferDuration(0.02)
+            try session.setCategory(.playAndRecord, mode: sessionMode, options: catOpts)
+            // 内置免提请求 48kHz 原生宽带采样，避免硬件被降级为窄带近场通话通路
+            try? session.setPreferredSampleRate(hasExt ? targetSampleRate : 48000)
+            try? session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
-            applyOutputPortLocked()
+            if isSpeakerHandsFree {
+                onRouteChanged?(nil)
+            } else {
+                applyOutputPortLocked()
+            }
 
             guard let pcmFmt = AVAudioFormat(
                 commonFormat: .pcmFormatInt16,
@@ -766,6 +821,14 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             if useVoiceProcessing {
                 do {
                     try inputNode.setVoiceProcessingEnabled(true)
+                    inputNode.isVoiceProcessingBypassed = false
+                    inputNode.isVoiceProcessingAGCEnabled = true
+                    if #available(iOS 17.0, *) {
+                        inputNode.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                            enableAdvancedDucking: false,
+                            duckingLevel: .min
+                        )
+                    }
                 } catch {
                     useVoiceProcessing = false
                 }
@@ -788,6 +851,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             converter = nil
             micBuffer.removeAll(keepingCapacity: true)
             tapCallbacksInCurrentRun = 0
+            agcNoiseFloorRMS = 0.0018
+            agcCurrentGain = 1.4
 
             // 使用 format: nil 承接节点真实运行格式，杜绝 VPIO prepare 后通道数/采样率变化导致静音或丢帧
             let tapFrames: AVAudioFrameCount = max(512, AVAudioFrameCount(hwFormat.sampleRate * 0.02))
@@ -890,6 +955,50 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.tapCallbacksInCurrentRun &+= 1
             guard !self.isMuted, let targetFmt = self.pcm16Format else { return }
 
+            // 远场自适应软件语音增益 + 软限幅：补偿离手机 30~120cm 时的 10~15dB 声压衰减，
+            // 同时在 AI 播报及 250ms 尾音窗口内锁定 1.0x 防回声、静音段回落防底噪呼吸
+            let inFrames = Int(inputBuffer.frameLength)
+            if let inPtr = inputBuffer.floatChannelData?[0], inFrames > 0 {
+                var rawRMS: Float = 0
+                vDSP_rmsqv(inPtr, 1, &rawRMS, vDSP_Length(inFrames))
+
+                if self.isWithinAssistantPlaybackOrTail() {
+                    self.agcCurrentGain = self.agcCurrentGain * 0.4 + 1.0 * 0.6
+                } else {
+                    if rawRMS < self.agcNoiseFloorRMS {
+                        self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * 0.85 + rawRMS * 0.15
+                    } else if rawRMS < 0.015 {
+                        self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * 0.992 + rawRMS * 0.008
+                    }
+                    self.agcNoiseFloorRMS = max(0.0004, min(0.012, self.agcNoiseFloorRMS))
+
+                    let speechTriggerRMS = max(0.0018, self.agcNoiseFloorRMS * 1.85)
+                    let targetGain: Float
+                    if rawRMS >= speechTriggerRMS {
+                        let desired = 0.09 / max(rawRMS, 0.0015)
+                        targetGain = max(1.0, min(5.5, desired))
+                    } else {
+                        targetGain = 1.35
+                    }
+                    let alpha: Float = (targetGain < self.agcCurrentGain) ? 0.45 : 0.28
+                    self.agcCurrentGain += (targetGain - self.agcCurrentGain) * alpha
+                }
+
+                let g = self.agcCurrentGain
+                if g > 1.02 {
+                    for i in 0..<inFrames {
+                        let v = inPtr[i] * g
+                        if v > 0.82 {
+                            inPtr[i] = 0.82 + 0.16 * tanhf((v - 0.82) / 0.16)
+                        } else if v < -0.82 {
+                            inPtr[i] = -0.82 + 0.16 * tanhf((v + 0.82) / 0.16)
+                        } else {
+                            inPtr[i] = v
+                        }
+                    }
+                }
+            }
+
             // 按实时采集帧的真实采样率按需构建/更新转换器，绝不静默丢帧
             if self.converter == nil || abs(self.converter!.inputFormat.sampleRate - inputBuffer.format.sampleRate) > 1.0 {
                 self.converter = AVAudioConverter(from: inputBuffer.format, to: targetFmt)
@@ -944,6 +1053,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
     private func stopEngineLocked(deactivateSession: Bool) {
         isRunning = false
+        setAssistantPlaybackActive(false)
         vpioWatchdogWorkItem?.cancel()
         vpioWatchdogWorkItem = nil
         if let o = configChangeObserver {
@@ -1100,6 +1210,7 @@ final class RealtimeVoiceManager: ObservableObject {
 
     private static let configKey = "agy_realtime_voice_config_v1"
     private static let vadMigratedV6103Key = "agy_rt_vad_migrated_v6103"
+    private static let vadThresholdMigratedV61014Key = "agy_rt_vad_thresh_migrated_v61014"
     private static let apiKeyAccount = "agy_custom_realtime_api_key"
 
     @Published var config: RealtimeVoiceConfig {
@@ -1217,21 +1328,32 @@ final class RealtimeVoiceManager: ObservableObject {
     private init() {
         if let d = UserDefaults.standard.data(forKey: Self.configKey),
            var decoded = try? JSONDecoder().decode(RealtimeVoiceConfig.self, from: d) {
+            var needsPersist = false
             // v6.10.3 一次性低延迟迁移：将旧版默认 550ms VAD 自动优化为 300ms（保留用户自定义其他值）
             if !UserDefaults.standard.bool(forKey: Self.vadMigratedV6103Key) {
                 UserDefaults.standard.set(true, forKey: Self.vadMigratedV6103Key)
                 if decoded.silenceDurationMs == 550 {
                     decoded.silenceDurationMs = 300
-                    if let updated = try? JSONEncoder().encode(decoded) {
-                        UserDefaults.standard.set(updated, forKey: Self.configKey)
-                    }
+                    needsPersist = true
                 }
+            }
+            // v6.10.14 一次性远场灵敏度迁移：将旧版偏严默认 0.72 VAD 阈值下调为 0.45，解决离手机稍远无反应
+            if !UserDefaults.standard.bool(forKey: Self.vadThresholdMigratedV61014Key) {
+                UserDefaults.standard.set(true, forKey: Self.vadThresholdMigratedV61014Key)
+                if decoded.vadThreshold >= 0.68 && decoded.vadThreshold <= 0.75 {
+                    decoded.vadThreshold = 0.45
+                    needsPersist = true
+                }
+            }
+            if needsPersist, let updated = try? JSONEncoder().encode(decoded) {
+                UserDefaults.standard.set(updated, forKey: Self.configKey)
             }
             self.config = decoded
             self.preferSpeaker = decoded.preferSpeaker
             self.showCaptions = decoded.showCaptionsByDefault
         } else {
             UserDefaults.standard.set(true, forKey: Self.vadMigratedV6103Key)
+            UserDefaults.standard.set(true, forKey: Self.vadThresholdMigratedV61014Key)
             self.config = RealtimeVoiceConfig()
         }
     }
