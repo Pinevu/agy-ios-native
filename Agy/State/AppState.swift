@@ -102,12 +102,16 @@ final class AppState: ObservableObject {
     @Published var isLoadingAccounts = false
     @Published var isSwitchingAccount = false
     var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    var uploadBgTaskId: UIBackgroundTaskIdentifier = .invalid
 
     // MARK: - 输入与跨会话草稿
     @Published var draft: String = ""
     @Published var attachments: [Attachment] = []
     @Published var isUploadingAttachments = false
     @Published var uploadingStatusText: String? = nil
+    @Published var uploadingProgress: Double = 0
+    @Published var uploadingDetailText: String? = nil
+    var activeUploadTask: Task<[String]?, Never>? = nil
     @Published var sessionDrafts: [String: String] =
         (UserDefaults.standard.dictionary(forKey: "agy_session_drafts_v1") as? [String: String]) ?? [:] {
         didSet { UserDefaults.standard.set(sessionDrafts, forKey: "agy_session_drafts_v1") }
@@ -164,14 +168,22 @@ final class AppState: ObservableObject {
         let isImage: Bool
         let fileURL: URL?
         let fileSize: Int
+        /// 已成功上传至服务端的路径缓存（多文件部分失败重发时直接复用，绝不重复上传已传完的文件）
+        var uploadedServerPath: String? = nil
 
-        init(name: String, data: Data, isImage: Bool, fileURL: URL? = nil, fileSize: Int? = nil) {
+        init(name: String, data: Data, isImage: Bool, fileURL: URL? = nil, fileSize: Int? = nil, uploadedServerPath: String? = nil) {
             self.name = name
             self.data = data
             self.isImage = isImage
             self.fileURL = fileURL
             self.fileSize = fileSize ?? data.count
+            self.uploadedServerPath = uploadedServerPath
         }
+    }
+
+    func cancelAttachmentUpload() {
+        activeUploadTask?.cancel()
+        activeUploadTask = nil
     }
 
     func removeAttachment(_ att: Attachment) {
@@ -435,8 +447,12 @@ final class AppState: ObservableObject {
         pendingPrompts = [:]
         pendingUndoTransfer = nil
         clearAttachments()
+        activeUploadTask?.cancel()
+        activeUploadTask = nil
         isUploadingAttachments = false
         uploadingStatusText = nil
+        uploadingProgress = 0
+        uploadingDetailText = nil
 
         jobs = []
         skills = []

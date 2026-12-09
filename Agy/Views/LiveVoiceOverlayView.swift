@@ -11,11 +11,19 @@ struct LiveVoiceOverlayView: View {
     var sessionContext: LiveVoiceSessionContext? = nil
     var resumeExistingCall: Bool = false
 
+    private struct LiveConnectionSnapshot: Equatable {
+        let baseURL: String
+        let apiKey: String
+        let model: String
+        let voice: String
+    }
+
     @State private var showSettings = false
     @State private var settingsInitialTab = 0
     @State private var showQuickModelSheet = false
     @State private var didAutoStart = false
     @State private var resumeAfterSettings = false
+    @State private var settingsConnectionSnapshot: LiveConnectionSnapshot? = nil
     @State private var isCaptionsExpanded = false
     @State private var overlayToken = UUID()
 
@@ -185,10 +193,33 @@ struct LiveVoiceOverlayView: View {
             }
         }
         .sheet(isPresented: $showSettings, onDismiss: {
-            // P1-5: 退出设置后若已配置则重新建立音频与 WebSocket 连接（完整生效 API Key / VAD / 音色等全部变更）
-            let shouldResume = resumeAfterSettings
+            // 退出设置时智能保活：未修改连接关键参数（地址/密钥/模型/音色）且通话仍在进行的，零中断继续通话；
+            // 仅当修改了关键连接参数，或在设置页中因录音/声纹测试主动挂断后才自动平滑重连
+            let prev = settingsConnectionSnapshot
+            settingsConnectionSnapshot = nil
+            let wasActive = resumeAfterSettings
             resumeAfterSettings = false
-            if live.isConfigured && (shouldResume || !live.phase.isActiveSession) {
+
+            let cur = LiveConnectionSnapshot(
+                baseURL: live.config.trimmedBaseURL,
+                apiKey: live.apiKey,
+                model: live.config.trimmedModel,
+                voice: live.config.trimmedVoice
+            )
+            let connectionConfigChanged = (prev != nil && prev != cur)
+            guard live.isConfigured else { return }
+
+            if live.phase.isActiveSession {
+                if connectionConfigChanged {
+                    Task {
+                        await live.startSession(
+                            appState: state,
+                            context: sessionContext,
+                            overlayToken: overlayToken
+                        )
+                    }
+                }
+            } else if wasActive || connectionConfigChanged {
                 Task {
                     await live.startSession(
                         appState: state,
@@ -224,13 +255,17 @@ struct LiveVoiceOverlayView: View {
         }
     }
 
-    /// P1-5: 进入语音设置页前主动停止当前 Live 音频引擎，避免在设置页测试 TTS/STT 时与 Live 互相抢占 AVAudioSession
+    /// 进入语音设置页时不主动断开通话，保持 WebSocket 与音频会话在线；
+    /// 若用户在设置页主动触发录音/声纹测试，VoiceSettingsSheet 会弹窗确认并安全等待音频释放，返回时自动续连
     private func openLiveSettingsSafely(initialTab: Int = 0) {
         settingsInitialTab = initialTab
-        resumeAfterSettings = live.isConfigured
-        if live.phase.isActiveSession {
-            live.stopSession(ifMatching: overlayToken)
-        }
+        resumeAfterSettings = live.phase.isActiveSession
+        settingsConnectionSnapshot = LiveConnectionSnapshot(
+            baseURL: live.config.trimmedBaseURL,
+            apiKey: live.apiKey,
+            model: live.config.trimmedModel,
+            voice: live.config.trimmedVoice
+        )
         showSettings = true
     }
 
@@ -405,8 +440,8 @@ struct LiveVoiceOverlayView: View {
                         Circle()
                             .fill(statusDotColor)
                             .frame(width: 7, height: 7)
-                        Text(live.config.shortModelLabel)
-                            .font(.system(size: 13, weight: .semibold))
+                        Text("实时语音")
+                            .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
@@ -418,14 +453,14 @@ struct LiveVoiceOverlayView: View {
                         .foregroundStyle(.white.opacity(0.56))
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 13)
+                .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .background(.white.opacity(0.08), in: Capsule())
                 .overlay(Capsule().stroke(.white.opacity(0.13), lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .layoutPriority(1)
-            .accessibilityLabel("切换实时语音模型，当前 \(live.config.shortModelLabel)")
+            .accessibilityLabel("切换实时语音音色与模式")
 
             Spacer(minLength: 4)
 

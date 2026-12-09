@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import QuartzCore
 
 enum APIError: LocalizedError {
     case unauthorized
@@ -49,9 +50,12 @@ final class APIClient {
         session = URLSession(configuration: cfg)
 
         let ucfg = URLSessionConfiguration.default
-        ucfg.timeoutIntervalForRequest = 120
-        ucfg.timeoutIntervalForResource = 600
-        ucfg.waitsForConnectivity = false
+        ucfg.timeoutIntervalForRequest = 60
+        ucfg.timeoutIntervalForResource = 900
+        ucfg.waitsForConnectivity = true
+        ucfg.allowsCellularAccess = true
+        ucfg.allowsExpensiveNetworkAccess = true
+        ucfg.allowsConstrainedNetworkAccess = true
         uploadSession = URLSession(configuration: ucfg)
 
         let scfg = URLSessionConfiguration.default
@@ -494,15 +498,108 @@ final class APIClient {
         _ = try? await send("api/accounts/oauth/cancel", method: "POST", body: body, as: EmptyResponse.self)
     }
 
-    // MARK: - 上传（原生二进制流式上传，兼容旧版 JSON Base64 服务端）
+    // MARK: - 上传（分片断点续传 + 实时字节进度 + 弱网自动重试 + 兼容单次流式与旧版 JSON 服务端）
 
-    private func makeBinaryUploadRequest(name: String) -> URLRequest {
+    private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastEmit: CFTimeInterval = 0
+        private let onProgress: @Sendable (Int64, Int64) -> Void
+
+        init(onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
+            self.onProgress = onProgress
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didSendBodyData bytesSent: Int64,
+            totalBytesSent: Int64,
+            totalBytesExpectedToSend: Int64
+        ) {
+            let now = CACurrentMediaTime()
+            let done = totalBytesExpectedToSend > 0 && totalBytesSent >= totalBytesExpectedToSend
+            lock.lock()
+            let shouldEmit = done || (now - lastEmit >= 0.065)
+            if shouldEmit {
+                lastEmit = now
+            }
+            lock.unlock()
+            if shouldEmit {
+                onProgress(totalBytesSent, totalBytesExpectedToSend)
+            }
+        }
+    }
+
+    private struct ChunkInitResponse: Decodable {
+        let upload_id: String?
+        let chunk_size: Int?
+        let offset: Int64?
+        let error: String?
+    }
+
+    private struct ChunkWriteResponse: Decodable {
+        let ok: Bool?
+        let offset: Int64?
+        let size: Int64?
+        let error: String?
+    }
+
+    private enum ChunkProtocolError: Error {
+        case unsupportedEndpoint
+        case offsetMismatch(Int64)
+        case sessionExpired
+    }
+
+    private static func isRetryableUploadError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if let apiErr = error as? APIError {
+            switch apiErr {
+            case .unauthorized, .badPassword, .decoding:
+                return false
+            case .server(let msg):
+                if msg.contains("超过") || msg.contains("最大支持") || msg.contains("内容为空") || msg.contains("缺少文件") {
+                    return false
+                }
+                return msg.contains("中断") || msg.contains("超时") || msg.contains("502") || msg.contains("503") || msg.contains("504") || msg.contains("HTTP 5")
+            }
+        }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorCancelled:
+                return false
+            case NSURLErrorTimedOut,
+                 NSURLErrorCannotFindHost,
+                 NSURLErrorCannotConnectToHost,
+                 NSURLErrorNetworkConnectionLost,
+                 NSURLErrorDNSLookupFailed,
+                 NSURLErrorNotConnectedToInternet,
+                 NSURLErrorDataNotAllowed,
+                 NSURLErrorInternationalRoamingOff,
+                 NSURLErrorCallIsActive,
+                 NSURLErrorSecureConnectionFailed:
+                return true
+            default:
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func readFileSlice(url: URL, offset: Int64, length: Int) throws -> Data {
+        let fh = try FileHandle(forReadingFrom: url)
+        defer { try? fh.close() }
+        try fh.seek(toOffset: UInt64(offset))
+        return (try fh.read(upToCount: length)) ?? Data()
+    }
+
+    private func makeBinaryUploadRequest(name: String, timeout: TimeInterval = 180) -> URLRequest {
         var req = makeRequest(
             "api/upload",
             queryItems: [URLQueryItem(name: "name", value: name)],
             method: "POST",
             body: nil,
-            timeout: 120
+            timeout: timeout
         )
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         let encodedName = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "upload.bin"
@@ -535,30 +632,275 @@ final class APIClient {
         return try parseUploadResponse(data: respData, response: resp)
     }
 
-    func upload(name: String, data: Data) async throws -> String {
-        let req = makeBinaryUploadRequest(name: name)
-        do {
-            let (respData, resp) = try await uploadSession.upload(for: req, from: data)
-            return try parseUploadResponse(data: respData, response: resp)
-        } catch APIError.server(let msg) where msg.lowercased().contains("bad json") {
-            return try await uploadLegacyBase64(name: name, data: data)
+    /// 统一上传入口：
+    /// - >2MB 大文件优先走 2MB 分片断点续传（/api/upload/init + chunk + finish），单片断网自动重传最多 4 次零进度丢失；
+    /// - 若服务端暂未启用分片接口（404）或小文件（<=2MB），自动无缝回退单次原生二进制流式上传 + 实时字节进度 + 弱网自动重试 3 次。
+    func uploadWithProgress(
+        name: String,
+        data: Data,
+        fileURL: URL?,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void,
+        onRetryHint: (@Sendable (String?) -> Void)? = nil
+    ) async throws -> String {
+        let totalSize: Int64
+        if let url = fileURL {
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            totalSize = (attrs[.size] as? NSNumber)?.int64Value ?? Int64(data.count)
+        } else {
+            totalSize = Int64(data.count)
+        }
+        guard totalSize > 0 else {
+            throw APIError.server("文件内容为空")
+        }
+
+        let chunkThreshold: Int64 = 2 * 1024 * 1024
+        if totalSize > chunkThreshold {
+            do {
+                return try await uploadChunkedResumable(
+                    name: name,
+                    data: data,
+                    fileURL: fileURL,
+                    totalSize: totalSize,
+                    onProgress: onProgress,
+                    onRetryHint: onRetryHint
+                )
+            } catch ChunkProtocolError.unsupportedEndpoint {
+                // 旧版或尚未重启的后端自动无缝回退到单次流式上传（仍保留实时进度条与自动重试）
+                onRetryHint?(nil)
+            }
+        }
+
+        return try await uploadSingleShotWithRetry(
+            name: name,
+            data: data,
+            fileURL: fileURL,
+            totalSize: totalSize,
+            onProgress: onProgress,
+            onRetryHint: onRetryHint
+        )
+    }
+
+    private func uploadChunkedResumable(
+        name: String,
+        data: Data,
+        fileURL: URL?,
+        totalSize: Int64,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void,
+        onRetryHint: (@Sendable (String?) -> Void)?
+    ) async throws -> String {
+        let defaultChunkSize = 2 * 1024 * 1024
+        var sessionResets = 0
+
+        while true {
+            try Task.checkCancellation()
+            // 1. 初始化分片会话
+            let initBody = try JSONSerialization.data(withJSONObject: [
+                "name": name,
+                "size": totalSize,
+                "chunk_size": defaultChunkSize
+            ])
+            let initReq = makeRequest("api/upload/init", method: "POST", body: initBody, timeout: 30)
+            let (initData, initResp) = try await uploadSession.data(for: initReq)
+            guard let initHttp = initResp as? HTTPURLResponse else {
+                throw APIError.server("初始化上传无响应")
+            }
+            if initHttp.statusCode == 401 { throw APIError.unauthorized }
+            if initHttp.statusCode == 404 || initHttp.statusCode == 405 {
+                throw ChunkProtocolError.unsupportedEndpoint
+            }
+            if initHttp.statusCode == 413 {
+                let msg = (try? decoder.decode(ErrorBody.self, from: initData))?.error
+                throw APIError.server(msg ?? "单文件超过服务器大小限制（最大 100MB）")
+            }
+            if initHttp.statusCode >= 400 {
+                let msg = (try? decoder.decode(ErrorBody.self, from: initData))?.error ?? "HTTP \(initHttp.statusCode)"
+                throw APIError.server(msg)
+            }
+            let initObj = try decoder.decode(ChunkInitResponse.self, from: initData)
+            guard let uploadId = initObj.upload_id, !uploadId.isEmpty else {
+                throw ChunkProtocolError.unsupportedEndpoint
+            }
+            let chunkSize = max(256 * 1024, initObj.chunk_size ?? defaultChunkSize)
+            var offset: Int64 = max(0, initObj.offset ?? 0)
+            onProgress(offset, totalSize)
+
+            // 2. 逐片上传，单片独立重试最多 4 次，断网不丢已完成分片
+            var needResetSession = false
+            while offset < totalSize {
+                try Task.checkCancellation()
+                let sliceLen = Int(min(Int64(chunkSize), totalSize - offset))
+                let sliceData: Data
+                if let url = fileURL {
+                    sliceData = try Self.readFileSlice(url: url, offset: offset, length: sliceLen)
+                } else {
+                    let startIdx = Int(offset)
+                    sliceData = data.subdata(in: startIdx..<(startIdx + sliceLen))
+                }
+                guard !sliceData.isEmpty else {
+                    throw APIError.server("读取本地文件分片失败")
+                }
+
+                let totalChunks = max(1, Int((totalSize + Int64(chunkSize) - 1) / Int64(chunkSize)))
+                let currentChunkIdx = min(totalChunks, Int(offset / Int64(chunkSize)) + 1)
+
+                var attempt = 0
+                let maxChunkAttempts = 5
+                var chunkAdvanced = false
+                while attempt < maxChunkAttempts && !chunkAdvanced {
+                    try Task.checkCancellation()
+                    attempt += 1
+                    var req = makeRequest(
+                        "api/upload/chunk",
+                        queryItems: [
+                            URLQueryItem(name: "upload_id", value: uploadId),
+                            URLQueryItem(name: "offset", value: "\(offset)")
+                        ],
+                        method: "POST",
+                        body: nil,
+                        timeout: 60
+                    )
+                    req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                    let baseOffset = offset
+                    let delegate = UploadProgressDelegate { sent, _ in
+                        let clamped = min(totalSize, baseOffset + sent)
+                        onProgress(clamped, totalSize)
+                    }
+
+                    do {
+                        let (cData, cResp) = try await uploadSession.upload(for: req, from: sliceData, delegate: delegate)
+                        guard let cHttp = cResp as? HTTPURLResponse else {
+                            throw APIError.server("分片上传无响应")
+                        }
+                        if cHttp.statusCode == 401 { throw APIError.unauthorized }
+                        if cHttp.statusCode == 404 {
+                            throw ChunkProtocolError.sessionExpired
+                        }
+                        if cHttp.statusCode == 409 {
+                            let parsed = try? decoder.decode(ChunkWriteResponse.self, from: cData)
+                            if let srvOff = parsed?.offset, srvOff >= 0 && srvOff <= totalSize {
+                                offset = srvOff
+                                onProgress(offset, totalSize)
+                                chunkAdvanced = true
+                                onRetryHint?(nil)
+                                break
+                            }
+                            throw ChunkProtocolError.sessionExpired
+                        }
+                        if cHttp.statusCode >= 400 {
+                            let msg = (try? decoder.decode(ErrorBody.self, from: cData))?.error ?? "HTTP \(cHttp.statusCode)"
+                            throw APIError.server(msg)
+                        }
+                        let parsed = try? decoder.decode(ChunkWriteResponse.self, from: cData)
+                        offset = min(totalSize, max(offset + Int64(sliceData.count), parsed?.offset ?? (offset + Int64(sliceData.count))))
+                        onProgress(offset, totalSize)
+                        onRetryHint?(nil)
+                        chunkAdvanced = true
+                    } catch ChunkProtocolError.sessionExpired {
+                        needResetSession = true
+                        break
+                    } catch {
+                        if attempt < maxChunkAttempts && Self.isRetryableUploadError(error) {
+                            let delays: [UInt64] = [800_000_000, 1_600_000_000, 3_000_000_000, 5_000_000_000]
+                            let ns = delays[min(attempt - 1, delays.count - 1)]
+                            onRetryHint?("网络波动，正在自动续传第 \(currentChunkIdx)/\(totalChunks) 分片（第 \(attempt) 次重试）…")
+                            try await Task.sleep(nanoseconds: ns)
+                            continue
+                        }
+                        throw error
+                    }
+                }
+
+                if needResetSession {
+                    break
+                }
+            }
+
+            if needResetSession {
+                sessionResets += 1
+                if sessionResets <= 1 {
+                    onRetryHint?("上传会话已重建，正在重新传输…")
+                    continue
+                }
+                throw APIError.server("上传会话已过期，请重试")
+            }
+
+            // 3. 合并落盘（最多重试 2 次防网络闪断）
+            onRetryHint?("分片已传完，正在校验合并…")
+            let finBody = try JSONSerialization.data(withJSONObject: ["upload_id": uploadId])
+            var finAttempt = 0
+            while true {
+                try Task.checkCancellation()
+                finAttempt += 1
+                let finReq = makeRequest("api/upload/finish", method: "POST", body: finBody, timeout: 60)
+                do {
+                    let (fData, fResp) = try await uploadSession.data(for: finReq)
+                    onProgress(totalSize, totalSize)
+                    onRetryHint?(nil)
+                    return try parseUploadResponse(data: fData, response: fResp)
+                } catch {
+                    if finAttempt < 3 && Self.isRetryableUploadError(error) {
+                        try await Task.sleep(nanoseconds: 1_000_000_000)
+                        continue
+                    }
+                    throw error
+                }
+            }
         }
     }
 
-    func uploadFile(name: String, fileURL: URL) async throws -> String {
-        let req = makeBinaryUploadRequest(name: name)
-        do {
-            let (respData, resp) = try await uploadSession.upload(for: req, fromFile: fileURL)
-            return try parseUploadResponse(data: respData, response: resp)
-        } catch APIError.server(let msg) where msg.lowercased().contains("bad json") {
-            let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
-            let sz = (attrs?[.size] as? Int) ?? 0
-            if sz > 20 * 1024 * 1024 {
-                throw APIError.server("当前服务端版本较旧，单文件限 20MB，请升级服务端")
+    private func uploadSingleShotWithRetry(
+        name: String,
+        data: Data,
+        fileURL: URL?,
+        totalSize: Int64,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void,
+        onRetryHint: (@Sendable (String?) -> Void)?
+    ) async throws -> String {
+        let maxAttempts = 3
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            attempt += 1
+            let req = makeBinaryUploadRequest(name: name, timeout: 180)
+            let delegate = UploadProgressDelegate { sent, expected in
+                let exp = expected > 0 ? expected : totalSize
+                onProgress(min(exp, sent), exp)
             }
-            let data = try Data(contentsOf: fileURL)
-            return try await uploadLegacyBase64(name: name, data: data)
+            do {
+                let (respData, resp): (Data, URLResponse)
+                if let url = fileURL {
+                    (respData, resp) = try await uploadSession.upload(for: req, fromFile: url, delegate: delegate)
+                } else {
+                    (respData, resp) = try await uploadSession.upload(for: req, from: data, delegate: delegate)
+                }
+                onProgress(totalSize, totalSize)
+                onRetryHint?(nil)
+                return try parseUploadResponse(data: respData, response: resp)
+            } catch APIError.server(let msg) where msg.lowercased().contains("bad json") {
+                if totalSize > 20 * 1024 * 1024 {
+                    throw APIError.server("当前服务端版本较旧，单文件限 20MB，请升级服务端")
+                }
+                let raw = try fileURL.map { try Data(contentsOf: $0) } ?? data
+                return try await uploadLegacyBase64(name: name, data: raw)
+            } catch {
+                if attempt < maxAttempts && Self.isRetryableUploadError(error) {
+                    let ns: UInt64 = attempt == 1 ? 1_000_000_000 : 2_500_000_000
+                    onRetryHint?("网络波动，正在自动重试（第 \(attempt)/\(maxAttempts - 1) 次）…")
+                    onProgress(0, totalSize)
+                    try await Task.sleep(nanoseconds: ns)
+                    continue
+                }
+                throw error
+            }
         }
+    }
+
+    func upload(name: String, data: Data) async throws -> String {
+        try await uploadWithProgress(name: name, data: data, fileURL: nil, onProgress: { _, _ in })
+    }
+
+    func uploadFile(name: String, fileURL: URL) async throws -> String {
+        try await uploadWithProgress(name: name, data: Data(), fileURL: fileURL, onProgress: { _, _ in })
     }
 
     // MARK: - 图片（统一走有界 ImageCache）

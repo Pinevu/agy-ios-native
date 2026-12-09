@@ -186,11 +186,13 @@ private struct LiveVoiceLaunchRequest: Identifiable, Equatable {
 private enum ChatFullScreenCover: Identifiable, Equatable {
     case camera
     case liveVoice(LiveVoiceLaunchRequest)
+    case attachmentPreview(UUID)
 
     var id: String {
         switch self {
         case .camera: return "camera"
         case .liveVoice(let req): return "liveVoice-\(req.id.uuidString)"
+        case .attachmentPreview(let aid): return "attachPreview-\(aid.uuidString)"
         }
     }
 }
@@ -683,6 +685,12 @@ struct ChatView: View {
                             resumeExistingCall: req.resumeExisting
                         )
                             .environmentObject(state)
+                    case .attachmentPreview(let initialId):
+                        AttachmentImagePreviewCover(
+                            initialAttachmentId: initialId,
+                            onDismiss: { activeCover = nil }
+                        )
+                        .environmentObject(state)
                     }
                 }
         }
@@ -2570,35 +2578,84 @@ struct ChatView: View {
                 .background(Color.orange.opacity(0.08))
             }
 
-            // 导入 / 上传进度条
+            // 导入 / 上传实时进度卡片（含百分比、速度、进度条与取消按钮）
             if isImportingFiles || state.isUploadingAttachments {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .scaleEffect(0.74)
-                    Text(state.uploadingStatusText ?? "正在读取所选文件…")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .scaleEffect(0.74)
+                        Text(state.uploadingStatusText ?? "正在读取所选文件…")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 6)
+                        if state.isUploadingAttachments {
+                            Text("\(Int((state.uploadingProgress * 100).rounded()))%")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(appearance.accent)
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                state.cancelAttachmentUpload()
+                            } label: {
+                                Text("取消")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 3.5)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("取消上传附件")
+                        }
+                    }
+
+                    if state.isUploadingAttachments {
+                        ProgressView(value: min(1.0, max(0.0, state.uploadingProgress)))
+                            .progressViewStyle(.linear)
+                            .tint(appearance.accent)
+                            .animation(.easeOut(duration: 0.12), value: state.uploadingProgress)
+
+                        if let detail = state.uploadingDetailText, !detail.isEmpty {
+                            Text(detail)
+                                .font(.system(size: 11, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(appearance.accent.opacity(0.07))
             }
 
-            // 附件预览
+            // 附件预览（待发图片支持点击全屏缩放预览）
             if !state.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(state.attachments) { att in
                             ZStack(alignment: .topTrailing) {
                                 if att.isImage, let img = ImageCache.shared.decoded(att.data) {
-                                    Image(uiImage: img)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(width: 56, height: 56)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    Button {
+                                        dismissKeyboard()
+                                        activeCover = .attachmentPreview(att.id)
+                                    } label: {
+                                        Image(uiImage: img)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 58, height: 58)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+                                            )
+                                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("预览待发送图片 \(att.name)")
                                 } else {
                                     let icon = MessageRow.fileIconInfo(for: att.name)
                                     let sizeText = ByteCountFormatter.string(
@@ -2624,7 +2681,7 @@ struct ChatView: View {
                                         }
                                     }
                                     .padding(.horizontal, 9)
-                                    .frame(height: 56)
+                                    .frame(height: 58)
                                     .frame(maxWidth: 196, alignment: .leading)
                                     .background(Color(.secondarySystemBackground))
                                     .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
@@ -2638,10 +2695,14 @@ struct ChatView: View {
                                         state.removeAttachment(att)
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 15))
-                                            .foregroundStyle(.white, .black.opacity(0.55))
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(.white, .black.opacity(0.62))
+                                            .frame(width: 22, height: 22)
+                                            .contentShape(Circle())
                                     }
-                                    .offset(x: 4, y: -4)
+                                    .buttonStyle(.plain)
+                                    .offset(x: 6, y: -6)
+                                    .accessibilityLabel("移除附件 \(att.name)")
                                 }
                             }
                         }
@@ -3621,5 +3682,212 @@ private struct DraftTransferSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - 待发送图片全屏缩放预览
+
+private struct AttachmentImagePreviewCover: View {
+    @EnvironmentObject var state: AppState
+    let initialAttachmentId: UUID
+    let onDismiss: () -> Void
+
+    @State private var selectedId: UUID
+
+    init(initialAttachmentId: UUID, onDismiss: @escaping () -> Void) {
+        self.initialAttachmentId = initialAttachmentId
+        self.onDismiss = onDismiss
+        _selectedId = State(initialValue: initialAttachmentId)
+    }
+
+    private var imageAttachments: [AppState.Attachment] {
+        state.attachments.filter { $0.isImage && !$0.data.isEmpty }
+    }
+
+    private var currentAttachment: AppState.Attachment? {
+        imageAttachments.first(where: { $0.id == selectedId }) ?? imageAttachments.first
+    }
+
+    private var currentIndex: Int {
+        guard let cur = currentAttachment,
+              let idx = imageAttachments.firstIndex(where: { $0.id == cur.id }) else { return 0 }
+        return idx
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if imageAttachments.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text("没有可预览的图片")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+            } else {
+                TabView(selection: $selectedId) {
+                    ForEach(imageAttachments) { att in
+                        ZoomablePendingImageView(data: att.data)
+                            .tag(att.id)
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: imageAttachments.count > 1 ? .automatic : .never))
+                .ignoresSafeArea()
+            }
+
+            VStack {
+                HStack(spacing: 10) {
+                    Button {
+                        onDismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭图片预览")
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        if let cur = currentAttachment {
+                            Text(cur.name)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(max(0, cur.fileSize)), countStyle: .file)
+                            let idxStr = imageAttachments.count > 1 ? "\(currentIndex + 1) / \(imageAttachments.count) · " : ""
+                            Text("\(idxStr)\(sizeStr)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.66))
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if let cur = currentAttachment, !state.isUploadingAttachments {
+                        Button {
+                            let remaining = imageAttachments.filter { $0.id != cur.id }
+                            state.removeAttachment(cur)
+                            if let next = remaining.first {
+                                selectedId = next.id
+                            } else {
+                                onDismiss()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                Text("移除")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                            .background(Color.red.opacity(0.18), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除当前图片")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .background(
+                    LinearGradient(
+                        colors: [.black.opacity(0.72), .black.opacity(0.0)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea(edges: .top)
+                )
+
+                Spacer()
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onChange(of: imageAttachments.count) { cnt in
+            if cnt == 0 {
+                onDismiss()
+            } else if !imageAttachments.contains(where: { $0.id == selectedId }),
+                      let first = imageAttachments.first {
+                selectedId = first.id
+            }
+        }
+    }
+}
+
+private struct ZoomablePendingImageView: View {
+    let data: Data
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    var body: some View {
+        GeometryReader { geo in
+            if let img = ImageCache.shared.decoded(data) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .scaleEffect(scale)
+                    .offset(offset)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            if scale > 1.05 {
+                                scale = 1.0
+                                lastScale = 1.0
+                                offset = .zero
+                                lastOffset = .zero
+                            } else {
+                                scale = 2.5
+                                lastScale = 2.5
+                            }
+                        }
+                    }
+                    .gesture(
+                        MagnificationGesture()
+                            .onChanged { val in
+                                let next = min(4.0, max(1.0, lastScale * val))
+                                scale = next
+                                if next <= 1.01 {
+                                    offset = .zero
+                                    lastOffset = .zero
+                                }
+                            }
+                            .onEnded { _ in
+                                lastScale = scale
+                                if scale <= 1.01 {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        scale = 1.0
+                                        lastScale = 1.0
+                                        offset = .zero
+                                        lastOffset = .zero
+                                    }
+                                }
+                            }
+                    )
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 8)
+                            .onChanged { v in
+                                guard scale > 1.05 else { return }
+                                offset = CGSize(
+                                    width: lastOffset.width + v.translation.width,
+                                    height: lastOffset.height + v.translation.height
+                                )
+                            }
+                            .onEnded { _ in
+                                guard scale > 1.05 else { return }
+                                lastOffset = offset
+                            }
+                    )
+            }
+        }
     }
 }

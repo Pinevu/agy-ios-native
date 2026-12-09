@@ -1,4 +1,6 @@
 import Foundation
+import UIKit
+import QuartzCore
 
 /// 多任务 SSE 实时流、80ms 文本节流、断流自愈回放、工具事件处理与灵动岛同步
 extension AppState {
@@ -303,37 +305,129 @@ extension AppState {
         var uploadedPaths: [String] = []
         if !pendingAttachments.isEmpty {
             isUploadingAttachments = true
-            defer {
-                isUploadingAttachments = false
-                uploadingStatusText = nil
+            uploadingProgress = 0
+            uploadingDetailText = nil
+
+            if uploadBgTaskId != .invalid {
+                UIApplication.shared.endBackgroundTask(uploadBgTaskId)
+                uploadBgTaskId = .invalid
             }
-            let total = pendingAttachments.count
-            for (idx, att) in pendingAttachments.enumerated() {
-                uploadingStatusText = total > 1
-                    ? "正在上传 \(att.name)（\(idx + 1)/\(total)）…"
-                    : "正在上传 \(att.name)…"
-                do {
-                    let p: String
-                    if let url = att.fileURL {
-                        p = try await api.uploadFile(name: att.name, fileURL: url)
-                    } else {
-                        p = try await api.upload(name: att.name, data: att.data)
+            uploadBgTaskId = UIApplication.shared.beginBackgroundTask(withName: "AgyAttachmentUpload") { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.activeUploadTask?.cancel()
+                    if self.uploadBgTaskId != .invalid {
+                        UIApplication.shared.endBackgroundTask(self.uploadBgTaskId)
+                        self.uploadBgTaskId = .invalid
                     }
-                    uploadedPaths.append(p)
-                } catch let apiErr as APIError {
-                    if case .unauthorized = apiErr {
-                        api.setToken(nil)
-                        isLoggedIn = false
-                        showToast("登录已过期，请重新登录")
-                    } else {
-                        showToast("上传「\(att.name)」失败：\(apiErr.localizedDescription)")
-                    }
-                    return false
-                } catch {
-                    showToast("上传「\(att.name)」失败：\(error.localizedDescription)")
-                    return false
                 }
             }
+            defer {
+                activeUploadTask = nil
+                isUploadingAttachments = false
+                uploadingStatusText = nil
+                uploadingProgress = 0
+                uploadingDetailText = nil
+                if uploadBgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(uploadBgTaskId)
+                    uploadBgTaskId = .invalid
+                }
+            }
+
+            let totalCount = pendingAttachments.count
+            let totalBytesAll: Int64 = max(1, pendingAttachments.reduce(Int64(0)) { $0 + Int64(max(1, $1.fileSize)) })
+            let uploadStartedAt = CACurrentMediaTime()
+
+            let uploadJob = Task<[String]?, Never> { [weak self] in
+                guard let self else { return nil }
+                var paths: [String] = []
+                var completedBytes: Int64 = 0
+
+                for (idx, att) in pendingAttachments.enumerated() {
+                    if Task.isCancelled { return nil }
+                    let attBytes = Int64(max(1, att.fileSize))
+
+                    if let cachedPath = att.uploadedServerPath, !cachedPath.isEmpty {
+                        paths.append(cachedPath)
+                        completedBytes += attBytes
+                        self.uploadingProgress = min(1.0, Double(completedBytes) / Double(totalBytesAll))
+                        continue
+                    }
+
+                    self.uploadingStatusText = totalCount > 1
+                        ? "正在上传 \(att.name)（\(idx + 1)/\(totalCount)）"
+                        : "正在上传 \(att.name)"
+                    self.uploadingDetailText = "\(ByteCountFormatter.string(fromByteCount: completedBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytesAll, countStyle: .file))"
+
+                    let baseDone = completedBytes
+                    let fileStart = CACurrentMediaTime()
+                    do {
+                        let p = try await self.api.uploadWithProgress(
+                            name: att.name,
+                            data: att.data,
+                            fileURL: att.fileURL,
+                            onProgress: { [weak self] sent, expected in
+                                let fileBytes = min(attBytes, max(0, expected > 0 ? Int64(Double(sent) / Double(expected) * Double(attBytes)) : sent))
+                                let overallSent = min(totalBytesAll, baseDone + fileBytes)
+                                let fraction = min(0.99, max(0.0, Double(overallSent) / Double(totalBytesAll)))
+                                let elapsed = max(0.25, CACurrentMediaTime() - uploadStartedAt)
+                                let fileElapsed = max(0.25, CACurrentMediaTime() - fileStart)
+                                let speedBps = Double(max(fileBytes, overallSent)) / (overallSent == fileBytes ? fileElapsed : elapsed)
+                                let sentStr = ByteCountFormatter.string(fromByteCount: max(0, overallSent), countStyle: .file)
+                                let totalStr = ByteCountFormatter.string(fromByteCount: max(0, totalBytesAll), countStyle: .file)
+                                let speedStr = ByteCountFormatter.string(fromByteCount: Int64(max(0, speedBps)), countStyle: .file) + "/s"
+                                let detail = "\(sentStr) / \(totalStr) · \(speedStr)"
+                                Task { @MainActor [weak self] in
+                                    guard let self, self.isUploadingAttachments else { return }
+                                    self.uploadingProgress = fraction
+                                    self.uploadingDetailText = detail
+                                }
+                            },
+                            onRetryHint: { [weak self] hint in
+                                Task { @MainActor [weak self] in
+                                    guard let self, self.isUploadingAttachments else { return }
+                                    if let hint, !hint.isEmpty {
+                                        self.uploadingDetailText = hint
+                                    }
+                                }
+                            }
+                        )
+                        if Task.isCancelled { return nil }
+                        paths.append(p)
+                        if let mIdx = self.attachments.firstIndex(where: { $0.id == att.id }) {
+                            self.attachments[mIdx].uploadedServerPath = p
+                        }
+                        completedBytes += attBytes
+                        self.uploadingProgress = min(1.0, Double(completedBytes) / Double(totalBytesAll))
+                        self.uploadingDetailText = "\(ByteCountFormatter.string(fromByteCount: completedBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: totalBytesAll, countStyle: .file))"
+                    } catch is CancellationError {
+                        self.showToast("已取消上传")
+                        return nil
+                    } catch let urlErr as URLError where urlErr.code == .cancelled {
+                        self.showToast("已取消上传")
+                        return nil
+                    } catch let apiErr as APIError {
+                        if case .unauthorized = apiErr {
+                            self.api.setToken(nil)
+                            self.isLoggedIn = false
+                            self.showToast("登录已过期，请重新登录")
+                        } else {
+                            self.showToast("上传「\(att.name)」失败：\(apiErr.localizedDescription)")
+                        }
+                        return nil
+                    } catch {
+                        self.showToast("上传「\(att.name)」失败：\(error.localizedDescription)")
+                        return nil
+                    }
+                }
+                return paths
+            }
+
+            activeUploadTask = uploadJob
+            guard let resolvedPaths = await uploadJob.value else {
+                return false
+            }
+            uploadedPaths = resolvedPaths
         }
 
         var prompt = text
