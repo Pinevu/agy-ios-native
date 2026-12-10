@@ -942,7 +942,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         onRouteChanged?(extName)
         if extName == nil {
             try? session.overrideOutputAudioPort(preferSpeaker ? .speaker : .none)
+            configureBuiltInMicDataSourceLocked(session: session, isHandsFree: preferSpeaker)
         } else {
+            // 检测到外接蓝牙/有线音频设备，立即解除内置麦绑定并恢复系统默认路由
+            try? session.setPreferredInput(nil)
             try? session.overrideOutputAudioPort(.none)
         }
         if session.isInputGainSettable {
@@ -950,8 +953,13 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         }
     }
 
-    /// 为内置麦克风选择最优拾音阵列与指向性（外放免提优先前置心形拾音抑制背面/底噪，听筒模式优先底部近场麦）
-    private func configureBuiltInMicDataSourceLocked(session: AVAudioSession, isHandsFree: Bool) {
+    /// 为内置麦克风选择最优拾音阵列与指向性（外放免提优先前置心形拾音抑制背面/底噪，听筒模式优先底部近场麦并复位全向指向；
+    /// 若检测到外接音频设备则主动解除 preferredInput 绑定，恢复系统默认外设路由）
+    private func configureBuiltInMicDataSourceLocked(session: AVAudioSession, isHandsFree: Bool, hasExternalDevice: Bool = false) {
+        if hasExternalDevice || externalRouteDisplayNameLocked() != nil {
+            try? session.setPreferredInput(nil)
+            return
+        }
         if session.maximumInputNumberOfChannels >= 1 {
             try? session.setPreferredInputNumberOfChannels(1)
         }
@@ -966,8 +974,12 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             ?? sources.first(where: { $0.orientation == fallbackOrientation })
             ?? sources.first
         if let chosen {
-            if isHandsFree, let patterns = chosen.supportedPolarPatterns, patterns.contains(.cardioid) {
-                try? chosen.setPreferredPolarPattern(.cardioid)
+            if let patterns = chosen.supportedPolarPatterns {
+                if isHandsFree, patterns.contains(.cardioid) {
+                    try? chosen.setPreferredPolarPattern(.cardioid)
+                } else if !isHandsFree, patterns.contains(.omnidirectional) {
+                    try? chosen.setPreferredPolarPattern(.omnidirectional)
+                }
             }
             try? builtInMic.setPreferredDataSource(chosen)
         }
@@ -1010,15 +1022,17 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             if actualSpeakerHandsFree != initialSpeakerHandsFree || actualHasExt != hadExtBeforeActivate {
                 try? session.setPreferredSampleRate(actualHasExt ? targetSampleRate : 48000)
             }
-            if actualSpeakerHandsFree {
-                // 显式强制路由至内置底部扬声器，防止 iOS .playAndRecord / VPIO 默认退回听筒导致外放音量极小与收音被切近场麦
-                configureBuiltInMicDataSourceLocked(session: session, isHandsFree: true)
-                try? session.overrideOutputAudioPort(.speaker)
-            } else {
-                if !actualHasExt {
-                    configureBuiltInMicDataSourceLocked(session: session, isHandsFree: false)
-                }
+            if actualHasExt {
+                // 外接蓝牙/有线耳机已连接：显式解除内置麦 preferredInput 绑定，防止锁死在内置麦
+                configureBuiltInMicDataSourceLocked(session: session, isHandsFree: false, hasExternalDevice: true)
                 try? session.overrideOutputAudioPort(.none)
+            } else if actualSpeakerHandsFree {
+                // 先强制路由至内置扬声器再选前置麦数据源，避免 overrideOutputAudioPort(.speaker) 覆盖刚选好的 .front 麦源
+                try? session.overrideOutputAudioPort(.speaker)
+                configureBuiltInMicDataSourceLocked(session: session, isHandsFree: true, hasExternalDevice: false)
+            } else {
+                try? session.overrideOutputAudioPort(.none)
+                configureBuiltInMicDataSourceLocked(session: session, isHandsFree: false, hasExternalDevice: false)
             }
             // 将硬件麦克风前置增益拉满至 1.0，防止音频模式切换后遗留低硬件输入增益
             if session.isInputGainSettable {
@@ -1127,6 +1141,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 let currentOut = session.currentRoute.outputs.first?.portType
                 if currentOut != .builtInSpeaker {
                     try? session.overrideOutputAudioPort(.speaker)
+                    configureBuiltInMicDataSourceLocked(session: session, isHandsFree: true, hasExternalDevice: false)
                 }
             }
             if session.isInputGainSettable {
@@ -1140,6 +1155,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     let s = AVAudioSession.sharedInstance()
                     if s.currentRoute.outputs.first?.portType != .builtInSpeaker {
                         try? s.overrideOutputAudioPort(.speaker)
+                        self.configureBuiltInMicDataSourceLocked(session: s, isHandsFree: true, hasExternalDevice: false)
                     }
                     if s.isInputGainSettable {
                         try? s.setInputGain(1.0)
@@ -1577,8 +1593,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         engine = nil
 
         if deactivateSession {
-            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            let session = AVAudioSession.sharedInstance()
+            try? session.setPreferredInput(nil)
+            try? session.overrideOutputAudioPort(.none)
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
 
@@ -1623,13 +1641,16 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                         self?.playbackIsBuiltInSpeaker = speakerHandsFree
                     }
                     self.onRouteChanged?(extName)
-                    // 若未接外设且偏好外放但系统路由滑落回听筒，温和重申外放路由（带 0.6s 冷却防循环）
+                    // 若外接蓝牙/有线耳机刚接入，立刻解除内置麦绑定；若偏好外放且路由滑回听筒，温和重申外放路由（0.6s 冷却）
                     let session = AVAudioSession.sharedInstance()
-                    if speakerHandsFree && session.currentRoute.outputs.first?.portType != .builtInSpeaker {
+                    if extName != nil {
+                        try? session.setPreferredInput(nil)
+                    } else if speakerHandsFree && session.currentRoute.outputs.first?.portType != .builtInSpeaker {
                         let now = CACurrentMediaTime()
                         if now - self.lastSpeakerOverrideEnforceAt >= 0.6 {
                             self.lastSpeakerOverrideEnforceAt = now
                             try? session.overrideOutputAudioPort(.speaker)
+                            self.configureBuiltInMicDataSourceLocked(session: session, isHandsFree: true, hasExternalDevice: false)
                         }
                     }
                     if session.isInputGainSettable {

@@ -1879,8 +1879,10 @@ final class SpeakerVerificationManager: ObservableObject {
 
     func stopGateVerifyAndEvaluate() {
         guard isRecordingGateVerify else { return }
+        let expectedRequestId = sensitiveGateRequest?.id
         let raw16k = stopCaptureEngine()
         isRecordingGateVerify = false
+        guard let expectedRequestId, sensitiveGateRequest?.id == expectedRequestId else { return }
         guard let prof = profile, prof.isValid else {
             gateVerifyResult = (false, 0, "未找到有效机主声纹，请使用备用验证")
             return
@@ -1897,6 +1899,7 @@ final class SpeakerVerificationManager: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isProcessingEmbedding = false
+                    guard self.sensitiveGateRequest?.id == expectedRequestId else { return }
                     self.gateFailureCount += 1
                     self.gateVerifyResult = (false, 0, "未捕获到足够清晰人声，请靠近麦克风重试或使用备用验证")
                     UINotificationFeedbackGenerator().notificationOccurred(.warning)
@@ -1917,6 +1920,7 @@ final class SpeakerVerificationManager: ObservableObject {
                 self.isProcessingEmbedding = false
                 self.inferenceMetrics = metrics
                 self.appendCheckLog(checkLog)
+                guard self.sensitiveGateRequest?.id == expectedRequestId else { return }
                 if passed {
                     self.lastSensitiveVerifiedAt = Date()
                     self.gateVerifyResult = (
@@ -1927,7 +1931,8 @@ final class SpeakerVerificationManager: ObservableObject {
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     Task { @MainActor [weak self] in
                         try? await Task.sleep(nanoseconds: 260_000_000)
-                        self?.completeSensitiveGateAuthorization()
+                        guard let self, self.sensitiveGateRequest?.id == expectedRequestId else { return }
+                        self.completeSensitiveGateAuthorization(expectedRequestId: expectedRequestId)
                     }
                 } else {
                     self.gateFailureCount += 1
@@ -1944,6 +1949,7 @@ final class SpeakerVerificationManager: ObservableObject {
 
     func verifySensitiveGateWithFallback() async -> Bool {
         guard let req = sensitiveGateRequest else { return false }
+        let expectedRequestId = req.id
         if isRecordingGateVerify {
             cancelRecording()
         }
@@ -1951,11 +1957,12 @@ final class SpeakerVerificationManager: ObservableObject {
             ? "验证机主身份以唤醒 Antigravity"
             : "验证机主身份以访问「\(req.target.displayName)」"
         let res = await AppLockManager.shared.authenticateFallback(reason: reason)
+        guard sensitiveGateRequest?.id == expectedRequestId else { return false }
         if res.ok {
             lastSensitiveVerifiedAt = Date()
             gateVerifyResult = (true, 1.0, "备用验证已通过")
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            completeSensitiveGateAuthorization()
+            completeSensitiveGateAuthorization(expectedRequestId: expectedRequestId)
             return true
         } else {
             gateFailureCount += 1
@@ -1965,11 +1972,18 @@ final class SpeakerVerificationManager: ObservableObject {
         }
     }
 
-    private func completeSensitiveGateAuthorization() {
+    private func completeSensitiveGateAuthorization(expectedRequestId: UUID? = nil) {
         guard let req = sensitiveGateRequest else { return }
+        if let expectedRequestId, req.id != expectedRequestId { return }
         sensitiveGateRequest = nil
         gateVerifyResult = nil
         gateFailureCount = 0
+        // 先同步关闭顶层门禁窗口归还主窗口焦点，再执行目标页跳转，避免底层 .sheet 与顶层窗口抢焦点
+        GlobalOverlayWindowManager.shared.updateVoiceprintGate(
+            speakerVerify: self,
+            appLock: AppLockManager.shared,
+            visible: false
+        )
         req.onAuthorized()
     }
 
@@ -2145,6 +2159,8 @@ final class SpeakerVerificationManager: ObservableObject {
         if enableAfterSave {
             self.config.enabled = true
         }
+        // 刚完成机主本人多句注册并保存时同步授予当次信任窗，避免退出设置立刻被二次拦截
+        self.lastSensitiveVerifiedAt = Date()
         syncGateConfiguration()
         enrollmentStatusMessage = "已安全保存 \(sortedTemplates.count) 条机主声纹模板（累计 \(String(format: "%.1f", totalSec)) 秒）至 Keychain"
         UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -2310,6 +2326,8 @@ final class SpeakerVerificationManager: ObservableObject {
             try session.setCategory(.playAndRecord, mode: .videoChat, options: [.allowBluetooth, .defaultToSpeaker])
             try? session.setPreferredSampleRate(48000)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            // 清理可能残留的内置麦强制绑定，确保注册/门禁验证顺畅适配蓝牙耳机与系统默认路由
+            try? session.setPreferredInput(nil)
             if session.isInputGainSettable {
                 try? session.setInputGain(1.0)
             }
@@ -2318,9 +2336,17 @@ final class SpeakerVerificationManager: ObservableObject {
             let inputNode = engine.inputNode
             let hwFormat = inputNode.outputFormat(forBus: 0)
             guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+                let wasGateVerify = isRecordingGateVerify
                 enrollmentStatusMessage = "麦克风输入暂不可用，请重试"
                 isRecordingEnrollment = false
                 isRecordingLiveTest = false
+                isRecordingGateVerify = false
+                activePhraseIndex = nil
+                if wasGateVerify {
+                    gateFailureCount += 1
+                    gateVerifyResult = (false, 0, "麦克风输入暂不可用，请重试或使用下方备用验证")
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                }
                 return
             }
 
@@ -2389,11 +2415,17 @@ final class SpeakerVerificationManager: ObservableObject {
                 }
             }
         } catch {
+            let wasGateVerify = isRecordingGateVerify
             enrollmentStatusMessage = "启动录音失败：\(error.localizedDescription)"
             isRecordingEnrollment = false
             isRecordingLiveTest = false
             isRecordingGateVerify = false
             activePhraseIndex = nil
+            if wasGateVerify {
+                gateFailureCount += 1
+                gateVerifyResult = (false, 0, "启动声纹录音失败（\(error.localizedDescription)），请重试或使用下方备用验证")
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            }
         }
     }
 
