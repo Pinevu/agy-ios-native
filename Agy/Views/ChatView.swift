@@ -791,15 +791,32 @@ struct ChatView: View {
         }
     }
 
-    private func openChatSubpage(_ page: FullScreenSubpage) {
-        if speech.isRecording || speech.isTranscribing || isStartingVoiceInput {
-            cancelActiveVoiceInput(restoreDraft: true)
+    private func sensitiveTarget(for page: FullScreenSubpage) -> SensitiveAccessTarget? {
+        switch page {
+        case .settings: return .settings
+        case .env: return .envVars
+        case .memory: return .agentMemory
+        case .voice: return .voiceSettings
+        default: return nil
         }
-        dismissKeyboard()
-        var tx = Transaction()
-        tx.disablesAnimations = true
-        withTransaction(tx) {
-            chatSubpage = page
+    }
+
+    private func openChatSubpage(_ page: FullScreenSubpage) {
+        let performOpen: @MainActor () -> Void = {
+            if speech.isRecording || speech.isTranscribing || isStartingVoiceInput {
+                cancelActiveVoiceInput(restoreDraft: true)
+            }
+            dismissKeyboard()
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                chatSubpage = page
+            }
+        }
+        if let target = sensitiveTarget(for: page) {
+            SpeakerVerificationManager.shared.requestSensitiveAccess(target: target, onAuthorized: performOpen)
+        } else {
+            performOpen()
         }
     }
 
@@ -1248,8 +1265,10 @@ struct ChatView: View {
 
                     Button {
                         dismissKeyboard()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                            chatToolSheet = .terminal
+                        SpeakerVerificationManager.shared.requestSensitiveAccess(target: .terminal) {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                                chatToolSheet = .terminal
+                            }
                         }
                     } label: {
                         Label("VPS 远程终端", systemImage: "terminal")
@@ -2081,8 +2100,10 @@ struct ChatView: View {
             ) {
                 input = ""
                 dismissKeyboard()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                    chatToolSheet = .terminal
+                SpeakerVerificationManager.shared.requestSensitiveAccess(target: .terminal) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                        chatToolSheet = .terminal
+                    }
                 }
             },
             SlashMenuItem(
@@ -2126,7 +2147,9 @@ struct ChatView: View {
             ) {
                 input = ""
                 dismissKeyboard()
-                showAccountsManager = true
+                SpeakerVerificationManager.shared.requestSensitiveAccess(target: .accounts) {
+                    showAccountsManager = true
+                }
             },
             SlashMenuItem(
                 id: "cmd-plan",
@@ -3590,8 +3613,10 @@ struct ChatView: View {
 
                     Button {
                         showResumeAccountPicker = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            showAccountsManager = true
+                        SpeakerVerificationManager.shared.requestSensitiveAccess(target: .accounts) {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                showAccountsManager = true
+                            }
                         }
                     } label: {
                         HStack(spacing: 6) {

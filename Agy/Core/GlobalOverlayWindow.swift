@@ -62,6 +62,8 @@ final class GlobalOverlayWindowManager {
 
     private var floatingVoiceWindow: FloatingCallPassThroughWindow?
     private var floatingVoiceHost: UIHostingController<FloatingVoiceCallView>?
+    private var voiceprintGateWindow: UIWindow?
+    private var voiceprintGateHost: UIHostingController<AnyView>?
     private var lockWindow: UIWindow?
     private var lockHost: UIHostingController<AnyView>?
     private var toastWindow: PassThroughOverlayWindow?
@@ -87,6 +89,7 @@ final class GlobalOverlayWindowManager {
         }
         currentStyle = style
         floatingVoiceWindow?.overrideUserInterfaceStyle = style
+        voiceprintGateWindow?.overrideUserInterfaceStyle = style
         lockWindow?.overrideUserInterfaceStyle = style
         toastWindow?.overrideUserInterfaceStyle = style
     }
@@ -126,6 +129,42 @@ final class GlobalOverlayWindowManager {
 
         self.floatingVoiceWindow = win
         self.floatingVoiceHost = host
+    }
+
+    /// 同步敏感功能与唤醒声纹门禁顶层窗口（alert+8，覆盖所有 .sheet / 全屏通话，支持备用验证且不冲突）
+    func updateVoiceprintGate(speakerVerify: SpeakerVerificationManager, appLock: AppLockManager, visible: Bool) {
+        guard visible else {
+            voiceprintGateWindow?.isHidden = true
+            voiceprintGateWindow = nil
+            voiceprintGateHost = nil
+            return
+        }
+
+        let root = AnyView(
+            VoiceprintGateOverlayView(speakerVerify: speakerVerify, appLock: appLock)
+        )
+
+        if let host = voiceprintGateHost, let win = voiceprintGateWindow {
+            host.rootView = root
+            win.overrideUserInterfaceStyle = currentStyle
+            if win.isHidden {
+                win.isHidden = false
+                win.makeKeyAndVisible()
+            }
+            return
+        }
+
+        guard let scene = activeWindowScene else { return }
+        let win = UIWindow(windowScene: scene)
+        win.windowLevel = .alert + 8
+        win.overrideUserInterfaceStyle = currentStyle
+        win.backgroundColor = .clear
+        let host = UIHostingController(rootView: root)
+        host.view.backgroundColor = .clear
+        win.rootViewController = host
+        win.makeKeyAndVisible()
+        self.voiceprintGateWindow = win
+        self.voiceprintGateHost = host
     }
 
     /// 同步应用锁或 .inactive 隐私遮罩窗口

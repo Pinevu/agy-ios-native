@@ -808,6 +808,53 @@ struct VoiceSettingsSheet: View {
                 }
                 .disabled(!speakerVerify.isEnrolled && !speakerVerify.config.enabled)
 
+                Toggle(isOn: Binding(
+                    get: { speakerVerify.config.protectSensitiveAccess },
+                    set: { wantOn in
+                        speakerVerify.setProtectSensitiveAccess(wantOn)
+                        state.showToast(wantOn ? "已开启敏感功能声纹门禁" : "已关闭敏感功能声纹门禁")
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("保护敏感功能访问")
+                            .font(.system(size: 14.5, weight: .medium))
+                        Text("访问设置、账户、环境变量、远程终端前需声纹验证（支持 \(AppLockManager.shared.biometryTitle) 备用验证）")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!speakerVerify.isEffectivelyActive)
+
+                Toggle(isOn: Binding(
+                    get: { speakerVerify.config.requireVerificationOnWake },
+                    set: { wantOn in
+                        speakerVerify.setRequireVerificationOnWake(wantOn)
+                        state.showToast(wantOn ? "已开启唤醒声纹门禁" : "已关闭唤醒声纹门禁")
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("唤醒时要求声纹验证")
+                            .font(.system(size: 14.5, weight: .medium))
+                        Text("切后台重新进入 App 时触发机主声纹验证，失败可用 \(AppLockManager.shared.biometryTitle) 备用解锁")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!speakerVerify.isEffectivelyActive)
+
+                if !speakerVerify.isEnrolled {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 13))
+                            .foregroundStyle(appearance.accent)
+                            .padding(.top, 1)
+                        Text("首次使用请先在下方录制 3~5 句机主声纹并保存，开启后即可同时保护实时语音通话与设置、账户等敏感功能。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("声纹匹配相似度阈值")

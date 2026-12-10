@@ -258,15 +258,17 @@ struct LiveVoiceOverlayView: View {
     /// 进入语音设置页时不主动断开通话，保持 WebSocket 与音频会话在线；
     /// 若用户在设置页主动触发录音/声纹测试，VoiceSettingsSheet 会弹窗确认并安全等待音频释放，返回时自动续连
     private func openLiveSettingsSafely(initialTab: Int = 0) {
-        settingsInitialTab = initialTab
-        resumeAfterSettings = live.phase.isActiveSession
-        settingsConnectionSnapshot = LiveConnectionSnapshot(
-            baseURL: live.config.trimmedBaseURL,
-            apiKey: live.apiKey,
-            model: live.config.trimmedModel,
-            voice: live.config.trimmedVoice
-        )
-        showSettings = true
+        SpeakerVerificationManager.shared.requestSensitiveAccess(target: .voiceSettings) {
+            settingsInitialTab = initialTab
+            resumeAfterSettings = live.phase.isActiveSession
+            settingsConnectionSnapshot = LiveConnectionSnapshot(
+                baseURL: live.config.trimmedBaseURL,
+                apiKey: live.apiKey,
+                model: live.config.trimmedModel,
+                voice: live.config.trimmedVoice
+            )
+            showSettings = true
+        }
     }
 
     /// 顶部精简单行副状态条：将「会话上下文」与「瞬态声纹拦截提醒」合二为一，彻底消除三层堆叠感

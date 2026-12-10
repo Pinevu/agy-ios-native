@@ -120,4 +120,22 @@ final class AppLockManager: ObservableObject {
         }
         return false
     }
+
+    /// 供声纹门禁验证失败或通话中场景调用的系统级备用验证（Face ID / Touch ID / 设备锁屏密码）
+    func authenticateFallback(reason: String) async -> (ok: Bool, error: String?) {
+        let ctx = LAContext()
+        ctx.localizedFallbackTitle = "输入设备密码"
+        var err: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+            return (false, "当前设备未设置生物识别或锁屏密码，请重试声纹验证")
+        }
+        do {
+            let ok = try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+            return ok ? (true, nil) : (false, "备用验证未通过")
+        } catch let laErr as LAError where laErr.code == .userCancel || laErr.code == .systemCancel || laErr.code == .appCancel {
+            return (false, "已取消备用验证")
+        } catch {
+            return (false, "备用验证未通过，请重试")
+        }
+    }
 }

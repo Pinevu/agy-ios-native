@@ -8,12 +8,77 @@ import UIKit
 // MARK: - 声纹门禁配置与注册模板模型（安全存入 Keychain）
 
 struct SpeakerVerificationConfig: Codable, Equatable {
-    var schemaVersion: Int? = 4
+    var schemaVersion: Int? = 5
     var enabled: Bool = false
     /// 余弦相似度通过阈值（3D-Speaker CAM++ 官方通用参考 0.33，实时短句推荐 0.30~0.44，默认 0.36）
     var threshold: Double = 0.36
     /// 机主刚验证通过后的短词续话宽限期（秒），AI 播报期间自动暂停扣减，避免“对/好的/继续”等短回复被误拒
     var graceWindowSeconds: Double = 12.0
+    /// 声纹门禁开启时保护敏感功能入口（设置、账户信息、环境变量、远程终端、记忆与设定）
+    var protectSensitiveAccess: Bool = true
+    /// 切后台重新唤醒 App 时要求声纹验证（支持 Face ID / Touch ID / 设备密码备用验证）
+    var requireVerificationOnWake: Bool = false
+    /// 敏感功能通过一次声纹/备用验证后的免重复校验时长（秒，切后台立即失效）
+    var sensitiveAccessTrustSeconds: Double = 300.0
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        threshold = try c.decodeIfPresent(Double.self, forKey: .threshold) ?? 0.36
+        graceWindowSeconds = try c.decodeIfPresent(Double.self, forKey: .graceWindowSeconds) ?? 12.0
+        protectSensitiveAccess = try c.decodeIfPresent(Bool.self, forKey: .protectSensitiveAccess) ?? true
+        requireVerificationOnWake = try c.decodeIfPresent(Bool.self, forKey: .requireVerificationOnWake) ?? false
+        sensitiveAccessTrustSeconds = try c.decodeIfPresent(Double.self, forKey: .sensitiveAccessTrustSeconds) ?? 300.0
+    }
+}
+
+enum SensitiveAccessTarget: String, Identifiable {
+    case settings
+    case accounts
+    case envVars
+    case terminal
+    case agentMemory
+    case voiceSettings
+    case appWake
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .settings: return "系统设置"
+        case .accounts: return "账户信息"
+        case .envVars: return "环境变量"
+        case .terminal: return "VPS 远程终端"
+        case .agentMemory: return "记忆与设定"
+        case .voiceSettings: return "语音与声纹设置"
+        case .appWake: return "唤醒解锁"
+        }
+    }
+
+    var isBlockingWake: Bool {
+        self == .appWake
+    }
+
+    var promptPhrase: String {
+        switch self {
+        case .settings: return "你好 Antigravity，我是机主，请打开系统设置。"
+        case .accounts: return "你好 Antigravity，我是机主，确认查看账户信息。"
+        case .envVars: return "你好 Antigravity，我是机主，请打开环境变量管理。"
+        case .terminal: return "你好 Antigravity，我是机主，确认打开远程终端。"
+        case .agentMemory: return "你好 Antigravity，我是机主，确认查看记忆与设定。"
+        case .voiceSettings: return "你好 Antigravity，我是机主，请打开语音设置。"
+        case .appWake: return "你好 Antigravity，我是机主，请解锁应用。"
+        }
+    }
+}
+
+struct SensitiveAccessGateRequest: Identifiable {
+    let id = UUID()
+    let target: SensitiveAccessTarget
+    let onAuthorized: @MainActor () -> Void
 }
 
 struct VoiceprintCheckLog: Identifiable, Equatable {
@@ -815,6 +880,15 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         return active
     }
 
+    /// 供敏感功能门禁查询：机主是否刚刚在实时语音通话中通过了端侧声纹验证
+    func hasRecentOwnerVerification(within seconds: CFTimeInterval) -> Bool {
+        stateLock.lock()
+        let last = self.lastVerifiedTime
+        stateLock.unlock()
+        guard last > 0 else { return false }
+        return (CACurrentMediaTime() - last) <= seconds
+    }
+
     func configure(enabled: Bool, threshold: Double, graceWindowSeconds: Double, profile: VoiceprintProfile?) {
         configLock.lock()
         self.enabled = enabled && (profile?.isValid == true)
@@ -1491,16 +1565,25 @@ final class SpeakerVerificationManager: ObservableObject {
     @Published private(set) var recentCheckLogs: [VoiceprintCheckLog] = []
     private var filteredAlertClearTask: Task<Void, Never>?
 
-    // 声纹注册 / 现场测试录音声态
+    // 声纹注册 / 现场测试 / 敏感功能门禁录音声态
     @Published private(set) var isRecordingEnrollment: Bool = false
     @Published private(set) var activePhraseIndex: Int? = nil
     @Published private(set) var isRecordingLiveTest: Bool = false
+    @Published private(set) var isRecordingGateVerify: Bool = false
     @Published private(set) var isProcessingEmbedding: Bool = false
     @Published private(set) var recordingLevel: CGFloat = 0
     @Published private(set) var recordingElapsedSeconds: Double = 0
     @Published private(set) var draftTemplates: [Int: VoiceprintTemplate] = [:]
     @Published private(set) var enrollmentStatusMessage: String? = nil
     @Published private(set) var liveTestResult: (passed: Bool, score: Float, message: String)? = nil
+
+    // 敏感功能与唤醒声纹门禁状态
+    @Published private(set) var sensitiveGateRequest: SensitiveAccessGateRequest? = nil
+    @Published private(set) var lastSensitiveVerifiedAt: Date? = nil
+    @Published private(set) var gateVerifyResult: (passed: Bool, score: Float, message: String)? = nil
+    @Published private(set) var gateFailureCount: Int = 0
+    private var wakeVerificationArmed: Bool = false
+    private var activeRecordingAutoStopSeconds: Double = 8.0
 
     private final class SampleBufferBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -1586,6 +1669,10 @@ final class SpeakerVerificationManager: ObservableObject {
                     decoded.graceWindowSeconds = 12.0
                 }
                 decoded.schemaVersion = 4
+                migrated = true
+            }
+            if (decoded.schemaVersion ?? 4) < 5 {
+                decoded.schemaVersion = 5
                 migrated = true
             }
             self.config = decoded
@@ -1696,6 +1783,204 @@ final class SpeakerVerificationManager: ObservableObject {
 
     func setThreshold(_ value: Double) {
         config.threshold = min(0.75, max(0.20, value))
+    }
+
+    func setProtectSensitiveAccess(_ on: Bool) {
+        config.protectSensitiveAccess = on
+    }
+
+    func setRequireVerificationOnWake(_ on: Bool) {
+        config.requireVerificationOnWake = on
+    }
+
+    /// 敏感功能当前是否处于已授权信任窗口内（主动验证通过 5 分钟内，或刚在实时通话中通过声纹认证）
+    var isSensitiveAccessTrusted: Bool {
+        if let verifiedAt = lastSensitiveVerifiedAt,
+           Date().timeIntervalSince(verifiedAt) <= max(30, config.sensitiveAccessTrustSeconds) {
+            return true
+        }
+        if RealtimeVoiceManager.shared.isCallOngoing && realtimeGate.hasRecentOwnerVerification(within: 30.0) {
+            return true
+        }
+        return false
+    }
+
+    /// 切入后台时立即清空敏感访问信任窗；若开启了唤醒声纹验证，则布防待下次回到前台触发
+    func handleAppEnteredBackground() {
+        lastSensitiveVerifiedAt = nil
+        if isRecordingGateVerify {
+            cancelRecording()
+        }
+        if isEffectivelyActive && config.requireVerificationOnWake {
+            wakeVerificationArmed = true
+        }
+    }
+
+    /// App 回到前台唤醒时：若已布防唤醒声纹验证且未被生物识别应用锁覆盖，则弹出全屏声纹门禁
+    func triggerWakeVerificationIfNeeded(isAppLockActive: Bool) {
+        guard wakeVerificationArmed else { return }
+        wakeVerificationArmed = false
+        guard isEffectivelyActive, config.requireVerificationOnWake, !isAppLockActive else { return }
+        guard sensitiveGateRequest == nil else { return }
+        gateVerifyResult = nil
+        gateFailureCount = 0
+        preloadModelInBackground(priority: .userInitiated)
+        sensitiveGateRequest = SensitiveAccessGateRequest(target: .appWake) {}
+    }
+
+    /// 敏感功能统一声纹门禁入口：
+    /// - 未启用声纹门禁或未开启敏感功能保护时直接放行；
+    /// - 处于信任窗口内（或实时通话刚验明机主）直接放行；
+    /// - 否则弹出机主声纹验证层（验证失败可重试或使用 Face ID / Touch ID / 设备密码备用验证）。
+    func requestSensitiveAccess(
+        target: SensitiveAccessTarget,
+        onAuthorized: @escaping @MainActor () -> Void
+    ) {
+        guard isEffectivelyActive, config.protectSensitiveAccess else {
+            onAuthorized()
+            return
+        }
+        if isSensitiveAccessTrusted {
+            onAuthorized()
+            return
+        }
+        gateVerifyResult = nil
+        gateFailureCount = 0
+        preloadModelInBackground(priority: .userInitiated)
+        sensitiveGateRequest = SensitiveAccessGateRequest(target: target, onAuthorized: onAuthorized)
+    }
+
+    func startGateVerifyRecording() async {
+        guard isEnrolled else {
+            gateVerifyResult = (false, 0, "未找到已保存的机主声纹，请使用备用验证")
+            return
+        }
+        cancelRecording()
+        gateVerifyResult = nil
+
+        let granted = await requestMicPermission()
+        guard granted else {
+            gateVerifyResult = (false, 0, "未授予麦克风权限，请使用下方备用验证")
+            return
+        }
+        if RealtimeVoiceManager.shared.isCallOngoing {
+            gateVerifyResult = (false, 0, "实时语音通话进行中，请直接点击下方备用验证（不中断通话）")
+            return
+        }
+        SpeechManager.shared.stopSpeaking()
+        SpeechManager.shared.cancelRecording()
+
+        isRecordingGateVerify = true
+        isRecordingLiveTest = false
+        isRecordingEnrollment = false
+        activePhraseIndex = nil
+        startCaptureEngine(autoStopSeconds: 3.5)
+    }
+
+    func stopGateVerifyAndEvaluate() {
+        guard isRecordingGateVerify else { return }
+        let raw16k = stopCaptureEngine()
+        isRecordingGateVerify = false
+        guard let prof = profile, prof.isValid else {
+            gateVerifyResult = (false, 0, "未找到有效机主声纹，请使用备用验证")
+            return
+        }
+        let thresh = Float(config.threshold)
+        isProcessingEmbedding = true
+        let engine = self.inferenceEngine
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let voiced = KaldiFbankExtractor.stripSilence16k(raw16k, energyThreshold: 0.0025)
+            let targetSamples = voiced.count >= 4800 ? voiced : raw16k
+            guard targetSamples.count >= 4000,
+                  let emb = engine.extractEmbedding(samples16k: targetSamples) else {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isProcessingEmbedding = false
+                    self.gateFailureCount += 1
+                    self.gateVerifyResult = (false, 0, "未捕获到足够清晰人声，请靠近麦克风重试或使用备用验证")
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                }
+                return
+            }
+            let detail = SpeakerCAMPPModel.scoreEmbeddingDetail(emb, against: prof)
+            let score = detail.fused
+            let passed = score >= thresh
+            let metrics = engine.latestMetrics
+            let checkLog = VoiceprintCheckLog(
+                timestamp: Date(), source: "敏感门禁", passed: passed,
+                fusedScore: detail.fused, centroidScore: detail.centroid, maxTemplateScore: detail.maxTemplate,
+                threshold: thresh, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isProcessingEmbedding = false
+                self.inferenceMetrics = metrics
+                self.appendCheckLog(checkLog)
+                if passed {
+                    self.lastSensitiveVerifiedAt = Date()
+                    self.gateVerifyResult = (
+                        true,
+                        score,
+                        String(format: "声纹验证通过（相似度 %.2f ≥ %.2f）", score, thresh)
+                    )
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 260_000_000)
+                        self?.completeSensitiveGateAuthorization()
+                    }
+                } else {
+                    self.gateFailureCount += 1
+                    self.gateVerifyResult = (
+                        false,
+                        score,
+                        String(format: "声纹不匹配（相似度 %.2f < %.2f），已拒绝访问，可重试或使用备用验证", score, thresh)
+                    )
+                    UINotificationFeedbackGenerator().notificationOccurred(.error)
+                }
+            }
+        }
+    }
+
+    func verifySensitiveGateWithFallback() async -> Bool {
+        guard let req = sensitiveGateRequest else { return false }
+        if isRecordingGateVerify {
+            cancelRecording()
+        }
+        let reason = req.target.isBlockingWake
+            ? "验证机主身份以唤醒 Antigravity"
+            : "验证机主身份以访问「\(req.target.displayName)」"
+        let res = await AppLockManager.shared.authenticateFallback(reason: reason)
+        if res.ok {
+            lastSensitiveVerifiedAt = Date()
+            gateVerifyResult = (true, 1.0, "备用验证已通过")
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            completeSensitiveGateAuthorization()
+            return true
+        } else {
+            gateFailureCount += 1
+            gateVerifyResult = (false, 0, res.error ?? "备用验证未通过，已拒绝访问")
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            return false
+        }
+    }
+
+    private func completeSensitiveGateAuthorization() {
+        guard let req = sensitiveGateRequest else { return }
+        sensitiveGateRequest = nil
+        gateVerifyResult = nil
+        gateFailureCount = 0
+        req.onAuthorized()
+    }
+
+    func cancelSensitiveGate() {
+        guard let req = sensitiveGateRequest, !req.target.isBlockingWake else { return }
+        if isRecordingGateVerify {
+            cancelRecording()
+        }
+        sensitiveGateRequest = nil
+        gateVerifyResult = nil
+        gateFailureCount = 0
     }
 
     /// 进入注册向导时载入已有模板便于补充/重录
@@ -1948,6 +2233,7 @@ final class SpeakerVerificationManager: ObservableObject {
         _ = stopCaptureEngine()
         isRecordingEnrollment = false
         isRecordingLiveTest = false
+        isRecordingGateVerify = false
         activePhraseIndex = nil
     }
 
@@ -2011,11 +2297,12 @@ final class SpeakerVerificationManager: ObservableObject {
 
     // MARK: - 底层注册采集引擎（.voiceChat + AVAudioConverter 多相抗混叠降采样，避免无输出节点 VPIO 异常）
 
-    private func startCaptureEngine() {
+    private func startCaptureEngine(autoStopSeconds: Double = 8.0) {
         captureBuffer.reset()
         recordingElapsedSeconds = 0
         recordingLevel = 0
         recordingStartedAt = Date()
+        activeRecordingAutoStopSeconds = autoStopSeconds
 
         do {
             let session = AVAudioSession.sharedInstance()
@@ -2089,12 +2376,14 @@ final class SpeakerVerificationManager: ObservableObject {
                     guard let self, let start = self.recordingStartedAt else { return }
                     let elapsed = Date().timeIntervalSince(start)
                     self.recordingElapsedSeconds = elapsed
-                    // 单句上限 8 秒自动结束，避免忘记点停止
-                    if elapsed >= 8.0 {
+                    // 达到单次录音上限自动结束并立刻提取验证
+                    if elapsed >= self.activeRecordingAutoStopSeconds {
                         if self.isRecordingEnrollment {
                             self.stopPhraseRecordingAndExtract()
                         } else if self.isRecordingLiveTest {
                             self.stopLiveTestAndVerify()
+                        } else if self.isRecordingGateVerify {
+                            self.stopGateVerifyAndEvaluate()
                         }
                     }
                 }
@@ -2103,6 +2392,7 @@ final class SpeakerVerificationManager: ObservableObject {
             enrollmentStatusMessage = "启动录音失败：\(error.localizedDescription)"
             isRecordingEnrollment = false
             isRecordingLiveTest = false
+            isRecordingGateVerify = false
             activePhraseIndex = nil
         }
     }

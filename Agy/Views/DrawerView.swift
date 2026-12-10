@@ -612,13 +612,30 @@ struct DrawerView: View {
         }
     }
 
+    private func sensitiveTarget(for page: FullScreenSubpage) -> SensitiveAccessTarget? {
+        switch page {
+        case .settings: return .settings
+        case .env: return .envVars
+        case .memory: return .agentMemory
+        case .voice: return .voiceSettings
+        default: return nil
+        }
+    }
+
     private func openSubpage(_ page: FullScreenSubpage) {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        var tx = Transaction()
-        tx.disablesAnimations = true
-        withTransaction(tx) {
-            subpageOpen = true
-            activeSubpage = page
+        let performOpen: @MainActor () -> Void = {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                subpageOpen = true
+                activeSubpage = page
+            }
+        }
+        if let target = sensitiveTarget(for: page) {
+            SpeakerVerificationManager.shared.requestSensitiveAccess(target: target, onAuthorized: performOpen)
+        } else {
+            performOpen()
         }
     }
 
@@ -894,7 +911,9 @@ struct DrawerView: View {
             Divider().opacity(0.22)
             HStack(spacing: 12) {
                 Button {
-                    showAccounts = true
+                    SpeakerVerificationManager.shared.requestSensitiveAccess(target: .accounts) {
+                        showAccounts = true
+                    }
                 } label: {
                     HStack(spacing: 11) {
                         ZStack(alignment: .bottomTrailing) {
@@ -942,7 +961,9 @@ struct DrawerView: View {
                         ForEach(state.accounts) { acct in
                             Button {
                                 guard !acct.active else { return }
-                                Task { _ = await state.switchAccount(to: acct) }
+                                SpeakerVerificationManager.shared.requestSensitiveAccess(target: .accounts) {
+                                    Task { _ = await state.switchAccount(to: acct) }
+                                }
                             } label: {
                                 Label(
                                     acct.email.isEmpty ? acct.displayLabel : "\(acct.displayLabel) · \(acct.email)",
@@ -953,7 +974,9 @@ struct DrawerView: View {
                         Divider()
                     }
                     Button {
-                        showAccounts = true
+                        SpeakerVerificationManager.shared.requestSensitiveAccess(target: .accounts) {
+                            showAccounts = true
+                        }
                     } label: {
                         Label("管理与添加账号…", systemImage: "person.badge.plus")
                     }

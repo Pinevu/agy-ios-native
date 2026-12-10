@@ -47,6 +47,7 @@ struct RootView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appLock: AppLockManager
     @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
+    @ObservedObject private var speakerVerify = SpeakerVerificationManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var loaded = false
 
@@ -90,6 +91,9 @@ struct RootView: View {
         .onChange(of: liveVoice.shouldShowFloatingButton) { _ in
             syncGlobalOverlays()
         }
+        .onChange(of: speakerVerify.sensitiveGateRequest?.id) { _ in
+            syncGlobalOverlays()
+        }
         .task {
             guard !loaded else { return }
             loaded = true
@@ -104,15 +108,18 @@ struct RootView: View {
                 syncGlobalOverlays()
             case .background:
                 RealtimeVoiceManager.shared.handleAppEnteredBackground(isAppLockEnabled: appLock.isEnabled)
+                SpeakerVerificationManager.shared.handleAppEnteredBackground()
                 appLock.lockIfNeeded()
                 syncGlobalOverlays()
                 state.appEnteredBackground()
             case .active:
                 appLock.clearPrivacyShield()
-                syncGlobalOverlays()
                 if appLock.isLocked && !appLock.isAuthenticating {
                     Task { await appLock.unlock() }
+                } else if state.isLoggedIn {
+                    SpeakerVerificationManager.shared.triggerWakeVerificationIfNeeded(isAppLockActive: appLock.isLocked)
                 }
+                syncGlobalOverlays()
                 guard loaded, state.isLoggedIn else { return }
                 Task { await state.appBecameActive() }
             @unknown default:
@@ -130,6 +137,15 @@ struct RootView: View {
         GlobalOverlayWindowManager.shared.updateFloatingVoiceCall(visible: showFloatingCall) {
             RealtimeVoiceManager.shared.requestExpandOverlay()
         }
+        let showVoiceprintGate = state.isLoggedIn
+            && !appLock.isLocked
+            && !appLock.isPrivacyShieldActive
+            && (speakerVerify.sensitiveGateRequest != nil)
+        GlobalOverlayWindowManager.shared.updateVoiceprintGate(
+            speakerVerify: speakerVerify,
+            appLock: appLock,
+            visible: showVoiceprintGate
+        )
         GlobalOverlayWindowManager.shared.updateLockOverlay(
             appLock: appLock,
             showLocked: appLock.isLocked,

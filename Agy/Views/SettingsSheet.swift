@@ -12,6 +12,7 @@ private enum SettingsRoute: Hashable {
     case memory
     case jobs
     case voice
+    case voiceprint
 }
 
 /// 统一设置中心（收纳所有 AI Agent 扩展功能、用量配额、语音服务、外观与隐私安全设置）
@@ -20,6 +21,7 @@ struct SettingsSheet: View {
     @EnvironmentObject var appLock: AppLockManager
     @ObservedObject private var speech = SpeechManager.shared
     @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
+    @ObservedObject private var speakerVerify = SpeakerVerificationManager.shared
     @ObservedObject private var localNotify = LocalNotificationManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
     @Environment(\.dismiss) private var dismiss
@@ -331,6 +333,17 @@ struct SettingsSheet: View {
                             tint: .green
                         )
                     }
+
+                    NavigationLink(value: SettingsRoute.voiceprint) {
+                        settingsRow(
+                            title: "机主声纹门禁",
+                            icon: speakerVerify.isEffectivelyActive ? "checkmark.shield.fill" : "person.wave.2.fill",
+                            tint: speakerVerify.isEffectivelyActive ? .teal : .indigo,
+                            badge: speakerVerify.isEffectivelyActive
+                                ? "已开启"
+                                : (speakerVerify.isEnrolled ? "已录制" : "首次录制")
+                        )
+                    }
                 } header: {
                     Text("灵动岛与隐私安全")
                 } footer: {
@@ -507,6 +520,8 @@ struct SettingsSheet: View {
                     })
                 case .voice:
                     VoiceSettingsSheet(embedded: true)
+                case .voiceprint:
+                    VoiceSettingsSheet(embedded: true, initialTab: 3)
                 }
             }
             .toolbar {

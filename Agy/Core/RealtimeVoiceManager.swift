@@ -391,6 +391,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var tapCallbacksInCurrentRun: Int = 0
     private var pendingRestartWorkItem: DispatchWorkItem?
     private var vpioWatchdogWorkItem: DispatchWorkItem?
+    private var speakerRouteVerifyWorkItem: DispatchWorkItem?
 
     private var pcm16Format: AVAudioFormat?
     private var playbackFloatFormat: AVAudioFormat?
@@ -403,12 +404,15 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var micRawFrameCount: Int = 0
     private var chunkByteThreshold: Int = 2880 // ~60ms @ 24kHz PCM16 mono
 
-    // 远场自适应语音增益（仅在 queue 内读写；AI 播报及尾音窗口内自动钳回 1.0x 防回声，稳态底噪回落 1.0x 零饱和）
+    // 远场自适应语音增益 + 65Hz 高通去直流/低频降噪 + 语音保持窗（仅在 queue 内读写）
     private var agcNoiseFloorRMS: Float = 0.002
     private var agcCurrentGain: Float = 1.0
     private var agcRecentRMSWindow: [Float] = []
     private let agcRMSWindowCapacity: Int = 40
     private var agcWarmupFrames: Int = 0
+    private var agcSpeechHangoverFrames: Int = 0
+    private var hpPrevX: Float = 0
+    private var hpPrevY: Float = 0
     // 无声纹门禁时的内置扬声器外放回声抑制门控（防 AI 扬声器声音回流 server_vad 引发自激复读，保留高声打断与耳机全双工）
     private var echoGatePreRollChunks: [Data] = []
     private var echoGateBargeInStreak: Int = 0
@@ -505,6 +509,9 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 self?.micRaw16kSamples.removeAll(keepingCapacity: true)
                 self?.micRawSumSq = 0
                 self?.micRawFrameCount = 0
+                self?.agcSpeechHangoverFrames = 0
+                self?.hpPrevX = 0
+                self?.hpPrevY = 0
                 self?.speakerGate?.reset()
             }
         }
@@ -799,6 +806,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         pendingRestartWorkItem = nil
         vpioWatchdogWorkItem?.cancel()
         vpioWatchdogWorkItem = nil
+        speakerRouteVerifyWorkItem?.cancel()
+        speakerRouteVerifyWorkItem = nil
     }
 
     private func scheduleCoalescedRestartLocked(after delay: TimeInterval) {
@@ -941,6 +950,29 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         }
     }
 
+    /// 为内置麦克风选择最优拾音阵列与指向性（外放免提优先前置心形拾音抑制背面/底噪，听筒模式优先底部近场麦）
+    private func configureBuiltInMicDataSourceLocked(session: AVAudioSession, isHandsFree: Bool) {
+        if session.maximumInputNumberOfChannels >= 1 {
+            try? session.setPreferredInputNumberOfChannels(1)
+        }
+        guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
+            return
+        }
+        try? session.setPreferredInput(builtInMic)
+        guard let sources = builtInMic.dataSources, !sources.isEmpty else { return }
+        let preferredOrientation: AVAudioSession.Orientation = isHandsFree ? .front : .bottom
+        let fallbackOrientation: AVAudioSession.Orientation = isHandsFree ? .bottom : .front
+        let chosen = sources.first(where: { $0.orientation == preferredOrientation })
+            ?? sources.first(where: { $0.orientation == fallbackOrientation })
+            ?? sources.first
+        if let chosen {
+            if isHandsFree, let patterns = chosen.supportedPolarPatterns, patterns.contains(.cardioid) {
+                try? chosen.setPreferredPolarPattern(.cardioid)
+            }
+            try? builtInMic.setPreferredDataSource(chosen)
+        }
+    }
+
     private func startEngineLocked(gen: Int) {
         guard gen == startGeneration, !isInterrupted else { return }
         isConfiguringEngine = true
@@ -979,9 +1011,13 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 try? session.setPreferredSampleRate(actualHasExt ? targetSampleRate : 48000)
             }
             if actualSpeakerHandsFree {
-                // 显式强制路由至内置底部扬声器，防止 iOS .playAndRecord / VPIO 默认退回听筒导致外放音量极小
+                // 显式强制路由至内置底部扬声器，防止 iOS .playAndRecord / VPIO 默认退回听筒导致外放音量极小与收音被切近场麦
+                configureBuiltInMicDataSourceLocked(session: session, isHandsFree: true)
                 try? session.overrideOutputAudioPort(.speaker)
             } else {
+                if !actualHasExt {
+                    configureBuiltInMicDataSourceLocked(session: session, isHandsFree: false)
+                }
                 try? session.overrideOutputAudioPort(.none)
             }
             // 将硬件麦克风前置增益拉满至 1.0，防止音频模式切换后遗留低硬件输入增益
@@ -1065,6 +1101,9 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             agcCurrentGain = 1.0
             agcRecentRMSWindow.removeAll(keepingCapacity: true)
             agcWarmupFrames = 0
+            agcSpeechHangoverFrames = 0
+            hpPrevX = 0
+            hpPrevY = 0
             echoGatePreRollChunks.removeAll(keepingCapacity: true)
             echoGateBargeInStreak = 0
             echoGateBargeInUnlocked = false
@@ -1082,8 +1121,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 onAudioError?("音频引擎未能进入运行态")
                 return
             }
-            // 关键修复：iOS 17/18 上开启双节点 VPIO 并 start() 后，系统可能将输出偷偷切回听筒，
-            // 启动后立即复检并强制重申 .speaker 外放端口与满额硬件输入增益
+            // 关键修复：iOS 17/18 上开启双节点 VPIO 并 start() 后，系统可能同步或延迟 100~350ms 将输出偷偷切回听筒，
+            // 启动后立即复检并安排 +0.35s 延迟防劫持复检，确保外放路由与满额硬件输入增益稳定不掉回听筒
             if actualSpeakerHandsFree {
                 let currentOut = session.currentRoute.outputs.first?.portType
                 if currentOut != .builtInSpeaker {
@@ -1092,6 +1131,22 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             }
             if session.isInputGainSettable {
                 try? session.setInputGain(1.0)
+            }
+            speakerRouteVerifyWorkItem?.cancel()
+            if actualSpeakerHandsFree {
+                let routeCheck = DispatchWorkItem { [weak self] in
+                    guard let self, self.startGeneration == gen, self.isRunning, !self.isInterrupted,
+                          self.isUsingBuiltInSpeaker, self.externalRouteDisplayNameLocked() == nil else { return }
+                    let s = AVAudioSession.sharedInstance()
+                    if s.currentRoute.outputs.first?.portType != .builtInSpeaker {
+                        try? s.overrideOutputAudioPort(.speaker)
+                    }
+                    if s.isInputGainSettable {
+                        try? s.setInputGain(1.0)
+                    }
+                }
+                speakerRouteVerifyWorkItem = routeCheck
+                queue.asyncAfter(deadline: .now() + 0.35, execute: routeCheck)
             }
             player.play()
             engine = eng
@@ -1219,18 +1274,31 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.tapCallbacksInCurrentRun &+= 1
             guard !self.isMuted, let targetFmt = self.pcm16Format else { return }
 
+            let inFrames = Int(inputBuffer.frameLength)
+            if let inPtr = inputBuffer.floatChannelData?[0], inFrames > 0 {
+                // 0) 65Hz 一阶高通/去直流滤波：滤除直流偏置、50/60Hz 电流嗡声、手持低频隆隆声与喷麦风噪，保留完整人声基频
+                let sr = Float(max(8000.0, inputBuffer.format.sampleRate))
+                let hpCoeff = expf(-2.0 * Float.pi * 65.0 / sr)
+                var prevX = self.hpPrevX
+                var prevY = self.hpPrevY
+                for i in 0..<inFrames {
+                    let x = inPtr[i].isFinite ? inPtr[i] : 0
+                    let y = x - prevX + hpCoeff * prevY
+                    prevX = x
+                    prevY = y
+                    inPtr[i] = y
+                }
+                self.hpPrevX = prevX
+                self.hpPrevY = prevY
+            }
+
             let voiceprintActiveForFrame = (self.speakerGate?.isEffectivelyEnabled == true)
             if voiceprintActiveForFrame {
-                // 在软件 AGC / tanhf 软限幅篡改波形之前提取干净抗混叠 16kHz 音频，彻底对齐声纹注册信道
+                // 在高通去低频噪声之后、软件 AGC / tanhf 软限幅之前提取干净抗混叠 16kHz 音频，彻底对齐声纹注册信道
                 self.appendCleanVoiceprint16kLocked(inputBuffer)
             }
 
-            // 远场自适应软件语音增益 + 逐采样斜坡平滑 + 软限幅：
-            // 1) 在施加增益前记录原始 rawRMS 供声纹门禁能量门控完全解耦；
-            // 2) 开局 10 帧（~200ms）快速贴近环境底噪且保持 1.0x，杜绝开局底噪冲刷；
-            // 3) 解除 rawRMS < 0.015 封顶，识别稳态环境底噪并回落至 1.0x，杜绝中高底噪永久饱和 5.5x；
-            // 4) 帧内逐采样线性斜坡平滑，彻底消除 20ms 块间增益阶跃引发的咔哒声（zipper noise）。
-            let inFrames = Int(inputBuffer.frameLength)
+            // 远场自适应软件语音增益 + 轻度底噪扩展降噪 + 语音保持窗 + 逐采样斜坡平滑 + 软限幅：
             if let inPtr = inputBuffer.floatChannelData?[0], inFrames > 0 {
                 var rawRMS: Float = 0
                 vDSP_rmsqv(inPtr, 1, &rawRMS, vDSP_Length(inFrames))
@@ -1241,9 +1309,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 let prevGain = self.agcCurrentGain
                 if self.isWithinAssistantPlaybackOrTail() {
                     self.agcRecentRMSWindow.removeAll(keepingCapacity: true)
+                    self.agcSpeechHangoverFrames = 0
                     self.agcCurrentGain = self.agcCurrentGain * 0.4 + 1.0 * 0.6
                 } else if self.agcWarmupFrames == 0 && rawRMS < 1e-5 {
-                    // 忽略 VPIO 硬件启振初期的数字全零静音帧，避免底噪估计被钉死在 0.0004 导致开局冲刷放大
+                    // 忽略 VPIO 硬件启振初期的数字全零静音帧，避免底噪估计被钉死在 0.0003 导致开局冲刷放大
                     self.agcCurrentGain = self.agcCurrentGain * 0.5 + 1.0 * 0.5
                 } else {
                     self.agcWarmupFrames += 1
@@ -1280,21 +1349,31 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
                     let speechTriggerRMS = max(0.0010, self.agcNoiseFloorRMS * 1.40 + 0.0003)
                     let targetGain: Float
-                    if self.agcWarmupFrames <= 4 || isStationaryNoise || rawRMS < speechTriggerRMS {
+                    if self.agcWarmupFrames <= 4 {
                         targetGain = 1.0
-                    } else {
-                        // 提高正常/轻声远场拾音灵敏度：目标 RMS 提升至 0.16（约 -16 dBFS），最大增益放宽至 8.0x (+18 dB)
+                    } else if !isStationaryNoise && rawRMS >= speechTriggerRMS {
+                        // 命中有效人声：刷新 180ms 保持窗，将正常/远场人声稳定拉升至目标 RMS 0.16（-16 dBFS），最大 8.0x (+18 dB)
+                        self.agcSpeechHangoverFrames = 9
                         let maxAllowedGain = max(2.0, min(8.0, 0.10 / max(self.agcNoiseFloorRMS, 0.0015)))
                         let desired = 0.16 / max(rawRMS, 0.0012)
                         targetGain = max(1.0, min(maxAllowedGain, desired))
+                    } else if self.agcSpeechHangoverFrames > 0 {
+                        // 词间短停顿保持窗：平滑保持增益，避免吞掉辅音尾音与频繁起伏
+                        self.agcSpeechHangoverFrames -= 1
+                        targetGain = max(1.0, self.agcCurrentGain * 0.92)
+                    } else if rawRMS < self.agcNoiseFloorRMS * 1.25 || isStationaryNoise {
+                        // 纯静默环境底噪段：温和扩展降噪至 0.40x（-8 dB），提升人声信噪比并减少误唤醒
+                        targetGain = 0.40
+                    } else {
+                        targetGain = 1.0
                     }
-                    // 快攻慢放（Attack 0.65 / Release 0.12）：开口首音节 20~40ms 内即拉升至目标响度，字间短停顿不骤降
-                    let alpha: Float = (targetGain > self.agcCurrentGain) ? 0.65 : 0.12
+                    // 快攻慢放（Attack 0.70 / Release 0.14）：开口首音节 20~35ms 内即拉升至目标响度
+                    let alpha: Float = (targetGain > self.agcCurrentGain) ? 0.70 : 0.14
                     self.agcCurrentGain += (targetGain - self.agcCurrentGain) * alpha
                 }
 
                 let nextGain = self.agcCurrentGain
-                if prevGain > 1.005 || nextGain > 1.005 {
+                if abs(prevGain - 1.0) > 0.005 || abs(nextGain - 1.0) > 0.005 {
                     let step = (nextGain - prevGain) / Float(max(1, inFrames))
                     for i in 0..<inFrames {
                         let g = prevGain + step * Float(i)
@@ -1468,18 +1547,25 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         isRunning = false
         vpioWatchdogWorkItem?.cancel()
         vpioWatchdogWorkItem = nil
+        speakerRouteVerifyWorkItem?.cancel()
+        speakerRouteVerifyWorkItem = nil
         if let o = configChangeObserver {
             NotificationCenter.default.removeObserver(o)
             configChangeObserver = nil
         }
         resetPlaybackOnStopOrInterruptLocked(clearEngineRefs: true, notifyPlaybackFinished: !deactivateSession)
         micBuffer.removeAll(keepingCapacity: false)
+        micRaw16kSamples.removeAll(keepingCapacity: false)
         micRawSumSq = 0
         micRawFrameCount = 0
         agcRecentRMSWindow.removeAll(keepingCapacity: false)
         agcWarmupFrames = 0
+        agcSpeechHangoverFrames = 0
         agcCurrentGain = 1.0
+        hpPrevX = 0
+        hpPrevY = 0
         converter = nil
+        voiceprintConverter = nil
 
         if let eng = engine {
             eng.inputNode.removeTap(onBus: 0)
