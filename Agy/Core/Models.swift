@@ -35,13 +35,15 @@ struct Session: Decodable, Identifiable, Hashable {
             return ct
         }
         var raw = title ?? prompt ?? "（无标题会话）"
-        // 首轮注入的行为约定不进标题
-        if let r = raw.range(of: "【行为约定】"), raw.distance(from: raw.startIndex, to: r.lowerBound) < 5 {
-            let after = raw[r.lowerBound...]
-            if let end = after.range(of: "\n\n") {
-                raw = String(after[end.upperBound...])
-            } else if let nl = after.range(of: "\n") {
-                raw = String(after[nl.upperBound...])
+        // 系统注入前缀（行为约定 / 系统续接提示 / 中途插话纠偏）不进标题
+        for marker in ["【行为约定】", "【系统续接提示】", "【中途插话纠偏】"] {
+            if let r = raw.range(of: marker), raw.distance(from: raw.startIndex, to: r.lowerBound) < 8 {
+                let after = raw[r.lowerBound...]
+                if let end = after.range(of: "\n\n") {
+                    raw = String(after[end.upperBound...])
+                } else if let nl = after.range(of: "\n") {
+                    raw = String(after[nl.upperBound...])
+                }
             }
         }
         raw = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -632,6 +634,27 @@ struct RunResponse: Decodable {
     enum CodingKeys: String, CodingKey {
         case id, error
         case conversationId = "conversation_id"
+    }
+}
+
+struct SteerResponse: Decodable {
+    let ok: Bool?
+    let id: String?
+    let conversationId: String?
+    let steered: Bool?
+    let steeredTaskId: String?
+    let stopBoundary: String?
+    let interruptedTool: String?
+    let stopElapsedMs: Int?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, id, steered, error
+        case conversationId = "conversation_id"
+        case steeredTaskId = "steered_task_id"
+        case stopBoundary = "stop_boundary"
+        case interruptedTool = "interrupted_tool"
+        case stopElapsedMs = "stop_elapsed_ms"
     }
 }
 

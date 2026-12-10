@@ -1985,7 +1985,7 @@ struct ChatView: View {
                         if shouldAutoSend && !state.isUploadingAttachments {
                             let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !trimmed.isEmpty || !state.attachments.isEmpty {
-                                submitComposerInput()
+                                submitComposerInput(preferSteer: state.isCurrentTaskRunning, steerSource: "ios_voice")
                             }
                         }
                     } else {
@@ -2011,7 +2011,7 @@ struct ChatView: View {
         }
     }
 
-    private func submitComposerInput() {
+    private func submitComposerInput(preferSteer: Bool = false, steerSource: String = "ios_chat") {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let empty = trimmed.isEmpty && state.attachments.isEmpty
         if empty && !state.isCurrentTaskRunning { return }
@@ -2030,7 +2030,7 @@ struct ChatView: View {
                 let textToSend = input
                 state.draft = textToSend
                 input = ""
-                let sent = await state.send()
+                let sent = await state.send(steer: preferSteer, steerSource: steerSource)
                 if !sent && input.isEmpty {
                     input = textToSend
                 }
@@ -2832,18 +2832,23 @@ struct ChatView: View {
                                         .tint(appearance.onAccent)
                                         .scaleEffect(0.75)
                                 } else {
-                                    Image(systemName: state.isCurrentTaskRunning ? "arrow.up.to.line" : "arrow.up")
+                                    Image(systemName: state.isCurrentTaskRunning ? "bolt.fill" : "arrow.up")
                                         .font(.system(size: 16.5, weight: .bold))
-                                        .foregroundStyle(appearance.onAccent)
+                                        .foregroundStyle(state.isCurrentTaskRunning ? Color.white : appearance.onAccent)
                                 }
                             }
                             .frame(width: 42, height: 42)
-                            .background(state.isUploadingAttachments ? appearance.accent.opacity(0.60) : appearance.accent, in: Circle())
+                            .background(
+                                state.isUploadingAttachments
+                                    ? appearance.accent.opacity(0.60)
+                                    : (state.isCurrentTaskRunning ? Color.orange : appearance.accent),
+                                in: Circle()
+                            )
                             .contentShape(Circle())
                         }
                         .disabled(state.isUploadingAttachments)
                         .buttonStyle(PressableButtonStyle())
-                        .accessibilityLabel(state.isCurrentTaskRunning ? "完成语音并排队发送" : "完成语音并立即发送")
+                        .accessibilityLabel(state.isCurrentTaskRunning ? "完成语音并中途插话继续" : "完成语音并立即发送")
                     }
                 } else if speech.isTranscribing {
                     // 云端 STT 转录 / 系统听写尾音收尾内联态：清晰区分 □(仅转文字) 与 ↑(完成后发送/排队) 意图
@@ -2872,12 +2877,12 @@ struct ChatView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                         if pendingAutoSendAfterVoice {
-                            Image(systemName: state.isCurrentTaskRunning ? "arrow.up.to.line" : "arrow.up")
+                            Image(systemName: state.isCurrentTaskRunning ? "bolt.fill" : "arrow.up")
                                 .font(.system(size: 16.5, weight: .bold))
-                                .foregroundStyle(appearance.onAccent.opacity(0.85))
+                                .foregroundStyle((state.isCurrentTaskRunning ? Color.white : appearance.onAccent).opacity(0.90))
                                 .frame(width: 42, height: 42)
-                                .background(appearance.accent.opacity(0.45), in: Circle())
-                                .accessibilityLabel(state.isCurrentTaskRunning ? "转录完成后将排队发送" : "转录完成后将自动发送")
+                                .background((state.isCurrentTaskRunning ? Color.orange : appearance.accent).opacity(0.55), in: Circle())
+                                .accessibilityLabel(state.isCurrentTaskRunning ? "转录完成后将中途插话继续" : "转录完成后将自动发送")
                         } else {
                             Image(systemName: "square.and.pencil")
                                 .font(.system(size: 15, weight: .semibold))
@@ -2997,7 +3002,7 @@ struct ChatView: View {
                                 presentLiveVoice()
                                 return
                             }
-                            submitComposerInput()
+                            submitComposerInput(preferSteer: isQueueMode, steerSource: "ios_chat")
                         } label: {
                             Group {
                                 if state.isUploadingAttachments {
@@ -3009,7 +3014,7 @@ struct ChatView: View {
                                         .font(.system(size: 17, weight: .semibold))
                                         .foregroundStyle((liveVoice.isCallOngoing && liveVoice.isMinimized) ? .white : appearance.accent)
                                 } else {
-                                    Image(systemName: isQueueMode ? "arrow.up.to.line" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
+                                    Image(systemName: isQueueMode ? "bolt.fill" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
                                         .font(.system(size: 16.5, weight: .bold))
                                         .foregroundStyle(sendButtonIconColor)
                                 }
@@ -3025,10 +3030,24 @@ struct ChatView: View {
                         }
                         .disabled(state.isUploadingAttachments)
                         .buttonStyle(PressableButtonStyle())
+                        .contextMenu {
+                            if isQueueMode {
+                                Button {
+                                    submitComposerInput(preferSteer: true, steerSource: "ios_chat")
+                                } label: {
+                                    Label("中途插话（安全中止并继续）", systemImage: "bolt.fill")
+                                }
+                                Button {
+                                    submitComposerInput(preferSteer: false, steerSource: "ios_chat")
+                                } label: {
+                                    Label("排队发送（等本轮结束后发）", systemImage: "arrow.up.to.line")
+                                }
+                            }
+                        }
                         .accessibilityLabel(
                             isIdleEmptyComposer
                                 ? ((liveVoice.isCallOngoing && liveVoice.isMinimized) ? "展开进行中的实时语音通话" : "开启实时语音对话")
-                                : (isQueueMode ? "排队发送" : (state.isCurrentTaskRunning ? "停止" : "发送"))
+                                : (isQueueMode ? "中途插话继续" : (state.isCurrentTaskRunning ? "停止" : "发送"))
                         )
                     }
                 }
@@ -3065,12 +3084,12 @@ struct ChatView: View {
     private var transcribingStatusText: String {
         if speech.isCustomSTTEnabled {
             if pendingAutoSendAfterVoice {
-                return "通过 \(speech.activeSTTLabel) 转录并\(state.isCurrentTaskRunning ? "排队" : "发送")…"
+                return "通过 \(speech.activeSTTLabel) 转录并\(state.isCurrentTaskRunning ? "中途插话" : "发送")…"
             }
             return "通过 \(speech.activeSTTLabel) 转为文字…"
         }
         if pendingAutoSendAfterVoice {
-            return "正在收尾并\(state.isCurrentTaskRunning ? "排队" : "发送")…"
+            return "正在收尾并\(state.isCurrentTaskRunning ? "中途插话" : "发送")…"
         }
         return "正在整理识别文本…"
     }
@@ -3091,7 +3110,7 @@ struct ChatView: View {
 
     private var buttonColor: Color {
         if state.isUploadingAttachments { return appearance.accent.opacity(0.78) }
-        if isQueueMode { return appearance.accent }
+        if isQueueMode { return .orange }
         if state.isCurrentTaskRunning { return .red }
         if isIdleEmptyComposer && liveVoice.isCallOngoing && liveVoice.isMinimized {
             return Color(red: 0.12, green: 0.72, blue: 0.45)
@@ -3103,7 +3122,7 @@ struct ChatView: View {
     }
 
     private var sendButtonIconColor: Color {
-        if state.isCurrentTaskRunning && !isQueueMode { return .white }
+        if state.isCurrentTaskRunning { return .white }
         return appearance.onAccent
     }
 

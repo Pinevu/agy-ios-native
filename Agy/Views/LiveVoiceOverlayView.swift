@@ -837,19 +837,25 @@ struct LiveVoiceOverlayView: View {
     // MARK: - Antigravity 工具执行状态胶囊
 
     private func agentActivityPill(step: String) -> some View {
-        HStack(spacing: 7) {
-            ProgressView()
-                .tint(Color(red: 1.0, green: 0.72, blue: 0.28))
-                .scaleEffect(0.72)
-            Text(step)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.95))
-                .lineLimit(1)
+        VStack(spacing: 4) {
+            HStack(spacing: 7) {
+                ProgressView()
+                    .tint(Color(red: 1.0, green: 0.72, blue: 0.28))
+                    .scaleEffect(0.72)
+                Text(step)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 6)
+            .background(Color.orange.opacity(0.20), in: Capsule())
+            .overlay(Capsule().stroke(Color.orange.opacity(0.48), lineWidth: 0.8))
+
+            Text("随时开口插话可立即中止并调整")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.56))
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 6)
-        .background(Color.orange.opacity(0.20), in: Capsule())
-        .overlay(Capsule().stroke(Color.orange.opacity(0.48), lineWidth: 0.8))
     }
 
     // MARK: - 错误提示与快速重试

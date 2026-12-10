@@ -237,6 +237,38 @@ final class APIClient {
         return (id, r.conversationId)
     }
 
+    func steer(
+        prompt: String,
+        taskId: String? = nil,
+        model: String,
+        conversationId: String?,
+        sessionId: String?,
+        effort: String? = nil,
+        mode: String? = nil,
+        accountId: String? = nil,
+        source: String = "ios_voice",
+        waitToolBoundaryMs: Int = 3000
+    ) async throws -> SteerResponse {
+        var payload: [String: Any] = [
+            "prompt": prompt,
+            "model": model,
+            "source": source,
+            "wait_tool_boundary_ms": waitToolBoundaryMs
+        ]
+        if let tid = taskId, !tid.isEmpty { payload["task_id"] = tid }
+        if let c = conversationId, !c.isEmpty { payload["conversation_id"] = c }
+        if let s = sessionId, !s.isEmpty { payload["session_id"] = s }
+        if let e = effort, !e.isEmpty { payload["effort"] = e }
+        if let md = mode, !md.isEmpty, md != "auto" { payload["mode"] = md }
+        if let aid = accountId, !aid.isEmpty { payload["account_id"] = aid }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let r = try await send("api/steer", method: "POST", body: body, as: SteerResponse.self)
+        guard let id = r.id, !id.isEmpty else {
+            throw APIError.server(r.error ?? "中途插话失败")
+        }
+        return r
+    }
+
     func stop(_ taskId: String) async {
         _ = try? await send("api/tasks/\(taskId)/stop", method: "POST", body: Data("{}".utf8), as: EmptyResponse.self)
     }

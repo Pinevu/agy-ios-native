@@ -296,7 +296,7 @@ extension AppState {
     }
 
     @discardableResult
-    func send(resume: Bool = false) async -> Bool {
+    func send(resume: Bool = false, steer: Bool = false, steerSource: String = "ios_voice") async -> Bool {
         if isUploadingAttachments { return false }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty && attachments.isEmpty { return false }
@@ -436,16 +436,33 @@ extension AppState {
             prompt = prompt.isEmpty ? attachText : prompt + "\n\n" + attachText
         }
 
+        var steerTargetTaskId: String? = nil
+        var steerTargetConvId: String? = nil
+        var steerTargetSessionId: String? = nil
         if let cur = currentRunningTask {
-            let sid = cur.sessionId
-            let existing = pendingPrompts[sid] ?? ""
-            let merged = existing.isEmpty ? prompt : existing + "\n" + prompt
-            pendingPrompts[sid] = merged
-            draft = ""
-            saveDraft("", for: currentSession?.id)
-            clearAttachments()
-            showToast(uploadedPaths.isEmpty ? "已排队，当前任务结束后自动发送" : "附件已上传并排队，当前任务结束后自动发送")
-            return true
+            if !steer {
+                let sid = cur.sessionId
+                let existing = pendingPrompts[sid] ?? ""
+                let merged = existing.isEmpty ? prompt : existing + "\n" + prompt
+                pendingPrompts[sid] = merged
+                draft = ""
+                saveDraft("", for: currentSession?.id)
+                clearAttachments()
+                showToast(uploadedPaths.isEmpty ? "已排队，当前任务结束后自动发送" : "附件已上传并排队，当前任务结束后自动发送")
+                return true
+            }
+            steerTargetTaskId = cur.taskId
+            steerTargetConvId = cur.conversationId
+            steerTargetSessionId = cur.sessionId
+            detachRunningTaskForSteer(
+                taskId: cur.taskId,
+                notice: "⚡ 已响应中途插话，安全中止本轮并切入新指令"
+            )
+        } else if steer, let sr = serverRunning[activeSessionKey] {
+            steerTargetTaskId = sr.taskId
+            steerTargetConvId = sr.conversationId
+            steerTargetSessionId = sr.sessionId
+            serverRunning = serverRunning.filter { $0.value.taskId != sr.taskId }
         }
 
         let localAttachments: [Data] = pendingAttachments
@@ -467,20 +484,42 @@ extension AppState {
         assistantIndex = nil
 
         do {
-            let r = try await api.run(
-                prompt: prompt,
-                model: model,
-                conversationId: conversationId,
-                sessionId: currentSession?.id,
-                effort: reasoningEffort.isEmpty ? nil : reasoningEffort,
-                mode: agentMode == "auto" ? nil : agentMode,
-                resume: resume
-            )
-            if let c = r.conversationId { conversationId = c }
-            rememberModel(model, forSessionId: currentSession?.id ?? r.conversationId ?? r.id, conversationId: r.conversationId ?? conversationId)
-            lastActiveTaskId = r.id
+            let newTaskId: String
+            let returnedConvId: String?
+            var didSteer = false
+            if steer {
+                let sr = try await api.steer(
+                    prompt: prompt,
+                    taskId: steerTargetTaskId,
+                    model: model,
+                    conversationId: conversationId ?? steerTargetConvId,
+                    sessionId: currentSession?.id ?? steerTargetSessionId,
+                    effort: reasoningEffort.isEmpty ? nil : reasoningEffort,
+                    mode: agentMode == "auto" ? nil : agentMode,
+                    source: steerSource
+                )
+                guard let id = sr.id else { throw APIError.server(sr.error ?? "中途插话失败") }
+                newTaskId = id
+                returnedConvId = sr.conversationId
+                didSteer = sr.steered == true
+            } else {
+                let r = try await api.run(
+                    prompt: prompt,
+                    model: model,
+                    conversationId: conversationId,
+                    sessionId: currentSession?.id,
+                    effort: reasoningEffort.isEmpty ? nil : reasoningEffort,
+                    mode: agentMode == "auto" ? nil : agentMode,
+                    resume: resume
+                )
+                newTaskId = r.id
+                returnedConvId = r.conversationId
+            }
+            if let c = returnedConvId, !c.isEmpty { conversationId = c }
+            rememberModel(model, forSessionId: currentSession?.id ?? returnedConvId ?? newTaskId, conversationId: returnedConvId ?? conversationId)
+            lastActiveTaskId = newTaskId
             if let idx = items.firstIndex(where: { $0.id == bubbleId }) {
-                items[idx].taskId = r.id
+                items[idx].taskId = newTaskId
             }
             let sid = activeSessionKey
             let now = Date()
@@ -488,22 +527,25 @@ extension AppState {
                 LiveActivityManager.shared.start(
                     title: displayTitleForCurrent(fallback: fallbackTitle),
                     sessionKey: sid,
-                    step: "正在思考…",
+                    step: didSteer ? "中途插话执行中…" : "正在思考…",
                     startedAt: now,
                     subagentCount: max(0, running.count)
                 )
             }
-            running[r.id] = RunningTask(
-                taskId: r.id,
+            running[newTaskId] = RunningTask(
+                taskId: newTaskId,
                 sessionId: sid,
                 conversationId: conversationId,
                 title: fallbackTitle.isEmpty ? "新任务" : String(fallbackTitle.prefix(18)),
                 startedAt: now,
                 accountEmail: activeAccount?.email
             )
-            taskBuffers[r.id] = items
-            listen(taskId: r.id)
+            taskBuffers[newTaskId] = items
+            listen(taskId: newTaskId)
             syncWidgetSnapshot()
+            if didSteer {
+                showToast("⚡ 已安全中止上一轮并插话继续")
+            }
         } catch let apiErr as APIError {
             if case .unauthorized = apiErr {
                 api.setToken(nil)
@@ -518,12 +560,136 @@ extension AppState {
         return true
     }
 
-    // MARK: - 实时语音 Live 桥接执行（同步写入当前会话并回传最终结论给语音层）
+    // MARK: - 中途插话辅助（定位目标会话运行任务 & 平滑脱离旧 SSE 流）
+
+    func activeRunningTaskForBoundSession(
+        expectedSessionId: String? = nil,
+        expectedConversationId: String? = nil
+    ) -> (taskId: String, sessionKey: String, conversationId: String?)? {
+        let boundTargetSid: String? = (expectedSessionId?.isEmpty == false) ? expectedSessionId : nil
+        let boundTargetCid: String? = (expectedConversationId?.isEmpty == false) ? expectedConversationId : nil
+        let isViewingBoundSession = (boundTargetSid == nil) || (boundTargetSid == currentSession?.id)
+
+        if isViewingBoundSession {
+            if let cur = currentRunningTask {
+                return (cur.taskId, cur.sessionId, cur.conversationId)
+            }
+            if let sr = serverRunning[activeSessionKey] {
+                return (sr.taskId, activeSessionKey, sr.conversationId)
+            }
+        }
+        if let sid = boundTargetSid {
+            if let rt = running.values.first(where: { $0.sessionId == sid || $0.taskId == sid || (boundTargetCid != nil && $0.conversationId == boundTargetCid) }) {
+                return (rt.taskId, rt.sessionId, rt.conversationId)
+            }
+            if let sr = serverRunning[sid] {
+                return (sr.taskId, sid, sr.conversationId)
+            }
+        }
+        if let cid = boundTargetCid {
+            if let rt = running.values.first(where: { $0.conversationId == cid }) {
+                return (rt.taskId, rt.sessionId, rt.conversationId)
+            }
+            if let sr = serverRunning.values.first(where: { $0.conversationId == cid }) {
+                return (sr.taskId, sr.sessionId ?? cid, sr.conversationId)
+            }
+        }
+        return nil
+    }
+
+    func isBoundSessionRunning(
+        expectedSessionId: String? = nil,
+        expectedConversationId: String? = nil
+    ) -> Bool {
+        activeRunningTaskForBoundSession(
+            expectedSessionId: expectedSessionId,
+            expectedConversationId: expectedConversationId
+        ) != nil
+    }
+
+    func stopBoundSessionTask(
+        expectedSessionId: String? = nil,
+        expectedConversationId: String? = nil
+    ) async -> Bool {
+        guard let target = activeRunningTaskForBoundSession(
+            expectedSessionId: expectedSessionId,
+            expectedConversationId: expectedConversationId
+        ) else {
+            return false
+        }
+        detachRunningTaskForSteer(
+            taskId: target.taskId,
+            notice: "已根据语音指令安全停止本轮任务"
+        )
+        await api.stop(target.taskId)
+        return true
+    }
+
+    /// 中途插话前平滑脱离旧任务流：保留已完成文本与工具记录，写入非报错提示并清理旧 Hook 避免重复播报
+    func detachRunningTaskForSteer(taskId: String, notice: String) {
+        if let rt = running[taskId] {
+            let sid = rt.sessionId
+            let convId = rt.conversationId
+            rt.stream?.cancel()
+
+            if !(pendingText[taskId] ?? "").isEmpty {
+                let chunk = pendingText[taskId] ?? ""
+                pendingText[taskId] = ""
+                var b = taskBuffers[taskId] ?? (activeSessionKey == sid ? items : (sessionItems[sid] ?? []))
+                if let last = b.indices.last, case .assistant(let old) = b[last].kind {
+                    b[last].kind = .assistant(text: old + chunk)
+                } else {
+                    b.append(ChatItem(kind: .assistant(text: chunk)))
+                }
+                taskBuffers[taskId] = b
+            }
+
+            var buf = taskBuffers[taskId] ?? (activeSessionKey == sid ? items : (sessionItems[sid] ?? []))
+            finalizeRunningTools(in: &buf)
+            let alreadyHasNotice: Bool = {
+                if let last = buf.last, case .note(let t) = last.kind, t.contains("中途插话") || t.contains("安全停止") {
+                    return true
+                }
+                return false
+            }()
+            if !alreadyHasNotice && !notice.isEmpty {
+                buf.append(ChatItem(kind: .note(text: notice)))
+            }
+
+            sessionItems[sid] = buf
+            if let convId, !convId.isEmpty { sessionItems[convId] = buf }
+            if activeSessionKey == sid {
+                items = buf
+                assistantIndex = nil
+                streamTick &+= 1
+            }
+
+            cancelLiveVoiceHook(taskId: taskId)
+            taskBuffers.removeValue(forKey: taskId)
+            pendingText.removeValue(forKey: taskId)
+            flushScheduled.remove(taskId)
+            reconnects.removeValue(forKey: taskId)
+            received.removeValue(forKey: taskId)
+            lastStreamActivity.removeValue(forKey: taskId)
+            streamEpoch.removeValue(forKey: taskId)
+            running.removeValue(forKey: taskId)
+            pendingPrompts.removeValue(forKey: sid)
+            lastRemoteReconcile.removeValue(forKey: sid)
+            if let convId, !convId.isEmpty { lastRemoteReconcile.removeValue(forKey: convId) }
+        } else {
+            cancelLiveVoiceHook(taskId: taskId)
+        }
+        serverRunning = serverRunning.filter { $0.value.taskId != taskId }
+        syncWidgetSnapshot()
+    }
+
+    // MARK: - 实时语音 Live 桥接执行（同步写入当前会话并支持中途插话安全中止续接）
 
     func executeLiveVoiceTask(
         prompt rawPrompt: String,
         expectedSessionId: String? = nil,
         expectedConversationId: String? = nil,
+        forceSteer: Bool = false,
         onStep: @escaping (String) -> Void
     ) async -> String {
         let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -541,10 +707,13 @@ extension AppState {
         let effectiveSessionId: String?
         let effectiveConversationId: String?
 
+        let activeTarget = activeRunningTaskForBoundSession(
+            expectedSessionId: expectedSessionId,
+            expectedConversationId: expectedConversationId
+        )
+        let shouldSteer = forceSteer || (activeTarget != nil)
+
         if isViewingBoundSession {
-            guard currentRunningTask == nil else {
-                return "当前会话已有另一个 Antigravity 任务正在执行，请告知用户稍等片刻或先在聊天页停止当前任务。"
-            }
             if currentSession == nil, let expectedSid = boundTargetSid,
                let matched = sessions.first(where: { $0.id == expectedSid || $0.conversationId == expectedSid }) {
                 currentSession = matched
@@ -554,6 +723,7 @@ extension AppState {
             }
             effectiveSessionId = currentSession?.id ?? boundTargetSid
             effectiveConversationId = {
+                if let c = activeTarget?.conversationId, !c.isEmpty { return c }
                 if let c = conversationId, !c.isEmpty { return c }
                 if let c = currentSession?.conversationId, !c.isEmpty { return c }
                 if let c = expectedConversationId, !c.isEmpty { return c }
@@ -565,19 +735,24 @@ extension AppState {
             targetSessionKey = activeSessionKey
         } else {
             let sid = boundTargetSid!
-            let busyOnTarget = running.values.contains(where: { $0.sessionId == sid })
-                || serverRunning[sid] != nil
-            guard !busyOnTarget else {
-                return "语音绑定的原会话已有另一个 Antigravity 任务正在执行，请稍等片刻后再试。"
-            }
             effectiveSessionId = sid
             let matchedSession = sessions.first(where: { $0.id == sid || $0.conversationId == sid })
             effectiveConversationId = {
+                if let c = activeTarget?.conversationId, !c.isEmpty { return c }
                 if let c = expectedConversationId, !c.isEmpty { return c }
                 if let c = matchedSession?.conversationId, !c.isEmpty { return c }
                 return nil
             }()
             targetSessionKey = sid
+        }
+
+        // 若目标会话正在执行任务，不再拒接，而是自动脱离旧流并调用 /api/steer 安全中止当前步骤并无缝继续
+        if let activeTarget {
+            onStep("⚡ 正在安全中止上一轮并切入插话…")
+            detachRunningTaskForSteer(
+                taskId: activeTarget.taskId,
+                notice: "⚡ 已响应实时语音中途插话，安全中止本轮并切入新指令"
+            )
         }
 
         let bubbleId = UUID()
@@ -594,26 +769,46 @@ extension AppState {
         }
 
         do {
-            let r = try await api.run(
-                prompt: prompt,
-                model: model,
-                conversationId: effectiveConversationId,
-                sessionId: effectiveSessionId,
-                effort: reasoningEffort.isEmpty ? nil : reasoningEffort,
-                mode: agentMode == "auto" ? nil : agentMode,
-                resume: false
-            )
-            let resolvedConvId = r.conversationId ?? effectiveConversationId
-            if isViewingBoundSession, let c = r.conversationId { conversationId = c }
-            rememberModel(model, forSessionId: effectiveSessionId ?? r.conversationId ?? r.id, conversationId: resolvedConvId)
+            let newTaskId: String
+            let returnedConvId: String?
+            if shouldSteer {
+                let sr = try await api.steer(
+                    prompt: prompt,
+                    taskId: activeTarget?.taskId,
+                    model: model,
+                    conversationId: effectiveConversationId,
+                    sessionId: effectiveSessionId,
+                    effort: reasoningEffort.isEmpty ? nil : reasoningEffort,
+                    mode: agentMode == "auto" ? nil : agentMode,
+                    source: "live_voice"
+                )
+                guard let id = sr.id else { throw APIError.server(sr.error ?? "中途插话失败") }
+                newTaskId = id
+                returnedConvId = sr.conversationId
+            } else {
+                let r = try await api.run(
+                    prompt: prompt,
+                    model: model,
+                    conversationId: effectiveConversationId,
+                    sessionId: effectiveSessionId,
+                    effort: reasoningEffort.isEmpty ? nil : reasoningEffort,
+                    mode: agentMode == "auto" ? nil : agentMode,
+                    resume: false
+                )
+                newTaskId = r.id
+                returnedConvId = r.conversationId
+            }
+            let resolvedConvId = returnedConvId ?? effectiveConversationId
+            if isViewingBoundSession, let c = returnedConvId, !c.isEmpty { conversationId = c }
+            rememberModel(model, forSessionId: effectiveSessionId ?? returnedConvId ?? newTaskId, conversationId: resolvedConvId)
             if isViewingBoundSession {
-                lastActiveTaskId = r.id
+                lastActiveTaskId = newTaskId
                 if let idx = items.firstIndex(where: { $0.id == bubbleId }) {
-                    items[idx].taskId = r.id
+                    items[idx].taskId = newTaskId
                 }
             } else if var targetBuf = sessionItems[targetSessionKey],
                       let idx = targetBuf.firstIndex(where: { $0.id == bubbleId }) {
-                targetBuf[idx].taskId = r.id
+                targetBuf[idx].taskId = newTaskId
                 sessionItems[targetSessionKey] = targetBuf
             }
             let now = Date()
@@ -626,24 +821,24 @@ extension AppState {
                 LiveActivityManager.shared.start(
                     title: activityTitle,
                     sessionKey: targetSessionKey,
-                    step: "语音任务执行中…",
+                    step: shouldSteer ? "语音中途插话执行中…" : "语音任务执行中…",
                     startedAt: now,
                     subagentCount: max(0, running.count)
                 )
             }
-            running[r.id] = RunningTask(
-                taskId: r.id,
+            running[newTaskId] = RunningTask(
+                taskId: newTaskId,
                 sessionId: targetSessionKey,
                 conversationId: resolvedConvId,
                 title: String(prompt.prefix(18)),
                 startedAt: now,
                 accountEmail: activeAccount?.email
             )
-            taskBuffers[r.id] = isViewingBoundSession ? items : (sessionItems[targetSessionKey] ?? [userItem])
-            listen(taskId: r.id)
+            taskBuffers[newTaskId] = isViewingBoundSession ? items : (sessionItems[targetSessionKey] ?? [userItem])
+            listen(taskId: newTaskId)
             syncWidgetSnapshot()
 
-            let taskId = r.id
+            let taskId = newTaskId
             return await withTaskCancellationHandler {
                 await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
                     if Task.isCancelled {
@@ -1392,6 +1587,10 @@ extension AppState {
             if let u = ev.usage {
                 buf.append(ChatItem(kind: .usage(u)))
             }
+        case "steer_interrupted":
+            if let t = ev.text, !t.isEmpty {
+                buf.append(ChatItem(kind: .note(text: t)))
+            }
         case "error":
             buf.append(ChatItem(kind: .error(text: ev.error ?? ev.text ?? "未知错误")))
         case "end":
@@ -1476,6 +1675,11 @@ extension AppState {
         case "usage":
             if let u = ev.usage {
                 items.append(ChatItem(kind: .usage(u)))
+            }
+
+        case "steer_interrupted":
+            if let t = ev.text, !t.isEmpty {
+                items.append(ChatItem(kind: .note(text: t)))
             }
 
         case "error":
@@ -1606,7 +1810,7 @@ extension AppState {
                 let parsed = Self.splitPromptAttachments(raw)
                 let paths = parsed.paths
                 var shown = parsed.body
-                for marker in ["【行为约定】", "【系统续接提示】"] {
+                for marker in ["【行为约定】", "【系统续接提示】", "【中途插话纠偏】"] {
                     if let r = shown.range(of: marker) {
                         let after = shown[r.lowerBound...]
                         if let end = after.range(of: "\n\n") {
@@ -1656,6 +1860,11 @@ extension AppState {
             case "usage":
                 if let u = ev.usage {
                     out.append(ChatItem(kind: .usage(u)))
+                }
+
+            case "steer_interrupted":
+                if let t = ev.text, !t.isEmpty {
+                    out.append(ChatItem(kind: .note(text: t)))
                 }
 
             case "error":

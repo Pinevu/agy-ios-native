@@ -1810,6 +1810,12 @@ final class RealtimeVoiceManager: ObservableObject {
     private var handshakeFallbackTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var activeToolTasks: [String: Task<Void, Never>] = [:]
+    private var activeToolCallIds: [String: String] = [:]
+    private var preActiveTaskUserItemIds: Set<String> = []
+    private var postActiveTaskUserItemIds: Set<String> = []
+    private var userSpokeSinceActiveTaskStarted: Bool = false
+    private var lastAutoSteerAt: Date = .distantPast
+    private var lastAutoSteerPrompt: String = ""
     private var handledCallIds: Set<String> = []
     private var connectionEpoch: Int = 0
     private var reconnectAttempts: Int = 0
@@ -2511,6 +2517,12 @@ final class RealtimeVoiceManager: ObservableObject {
             t.cancel()
         }
         activeToolTasks.removeAll()
+        activeToolCallIds.removeAll()
+        preActiveTaskUserItemIds.removeAll()
+        postActiveTaskUserItemIds.removeAll()
+        userSpokeSinceActiveTaskStarted = false
+        lastAutoSteerAt = .distantPast
+        lastAutoSteerPrompt = ""
         handledCallIds.removeAll()
         pendingToolOutputs.removeAll()
         UIApplication.shared.isIdleTimerDisabled = false
@@ -2856,6 +2868,42 @@ final class RealtimeVoiceManager: ObservableObject {
         return ["no problem", "no worries"].contains(where: { containsWholeEnglishWord($0, in: lower) })
     }
 
+    /// 判断用户在任务运行中途说出的短语是否仅为无指令随口附和（如“嗯/好的/知道了”），避免误中断
+    private static func isMinorBackchannel(_ text: String) -> Bool {
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        let clean = text.trimmingCharacters(in: trimChars).lowercased()
+        guard !clean.isEmpty else { return true }
+        let fillers: Set<String> = [
+            "嗯", "嗯嗯", "哦", "哦哦", "啊", "好", "好的", "好吧", "行", "行吧", "对", "是的",
+            "明白", "知道了", "收到", "了解", "没事", "没关系", "谢谢", "感谢", "哈哈", "呵呵",
+            "ok", "okay", "yes", "yeah", "yep", "uh", "uh-huh", "aha", "got it", "thanks", "thank you"
+        ]
+        if fillers.contains(clean) { return true }
+        return clean.count <= 1
+    }
+
+    /// 判断用户在任务运行中途是否发出了纯停止指令（不含新任务要求）
+    private static func isPureStopTaskCommand(_ text: String) -> Bool {
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        let clean = text.trimmingCharacters(in: trimChars).lowercased()
+        guard !clean.isEmpty, clean.count <= 12 else { return false }
+        let pureStops: Set<String> = [
+            "停止", "停下", "停一下", "先停下", "先停一下", "暂停", "暂停一下",
+            "停止任务", "终止任务", "中止任务", "取消任务", "别做了", "先别做了",
+            "不要做了", "不用做了", "算了别做了", "算了停吧", "停掉", "停掉吧",
+            "stop", "stop it", "stop now", "cancel", "cancel task", "abort", "never mind"
+        ]
+        return pureStops.contains(clean)
+    }
+
+    private var hasRunningAgentTask: Bool {
+        !activeToolTasks.isEmpty
+            || (boundAppState?.isBoundSessionRunning(
+                expectedSessionId: boundSessionId,
+                expectedConversationId: boundConversationId
+            ) == true)
+    }
+
     /// 识别高危/破坏性操作词，防止模型在二次确认时静默为原任务偷塞删除/清空/重启等破坏性指令
     private static func hasAddedDestructiveIntent(pendingPrompt: String, candidatePrompt: String) -> Bool {
         let pLow = pendingPrompt.lowercased()
@@ -3093,6 +3141,12 @@ final class RealtimeVoiceManager: ObservableObject {
                     postPendingUserItemIds.insert(sid)
                 }
             }
+            if hasRunningAgentTask {
+                userSpokeSinceActiveTaskStarted = true
+                if let sid = speechItemId, !sid.isEmpty, !preActiveTaskUserItemIds.contains(sid) {
+                    postActiveTaskUserItemIds.insert(sid)
+                }
+            }
             if !isAudioPlaying {
                 suppressEchoResponseUntil = nil
             }
@@ -3119,6 +3173,12 @@ final class RealtimeVoiceManager: ObservableObject {
             recordObservedUserItemId(committedId)
             if pendingAgentDispatch != nil, let cid = committedId, !cid.isEmpty, !prePendingUserItemIds.contains(cid) {
                 postPendingUserItemIds.insert(cid)
+            }
+            if hasRunningAgentTask {
+                userSpokeSinceActiveTaskStarted = true
+                if let cid = committedId, !cid.isEmpty, !preActiveTaskUserItemIds.contains(cid) {
+                    postActiveTaskUserItemIds.insert(cid)
+                }
             }
 
         case let t where t.hasPrefix("conversation.item.input_audio_transcription") && t.hasSuffix(".completed"):
@@ -3159,35 +3219,52 @@ final class RealtimeVoiceManager: ObservableObject {
                 }
                 suppressEchoResponseUntil = nil
                 appendCaption(role: .user, text: tr)
-                // 隔离确认卡片弹出之前的上一轮迟到转写（例如 Turn 1 原话“查一下为什么不能登录”晚到），
-                // 绝不误当作本轮确认/取消口令触发误取消或误放行
-                let isStalePrePending = !itemId.isEmpty && prePendingUserItemIds.contains(itemId)
-                let belongsToPostPending = !isStalePrePending && (
-                    userSpokeSincePendingDispatch
-                    || (!itemId.isEmpty && postPendingUserItemIds.contains(itemId))
-                )
-                if belongsToPostPending {
-                    if let verifyReq = pendingVerifyRequest, verifyReq.epoch == epoch {
-                        // 正在等待本轮转写以裁决已到达的 confirmed=true function_call：零延迟立刻裁决并闭环回传 function_call_output
-                        pendingDispatchVerifyTask?.cancel()
-                        pendingDispatchVerifyTask = nil
-                        pendingVerifyRequest = nil
-                        userSpokeSincePendingDispatch = true
-                        lastUserTranscriptSincePending = tr
-                        resolveConfirmedDispatchWithTranscript(
-                            pending: verifyReq.pending,
-                            callId: verifyReq.callId,
-                            candidatePrompt: verifyReq.candidatePrompt,
-                            explicitConfirmedArg: verifyReq.explicitConfirmedArg,
-                            transcript: tr,
-                            epoch: epoch
-                        )
-                    } else if pendingAgentDispatch != nil {
-                        userSpokeSincePendingDispatch = true
-                        lastUserTranscriptSincePending = tr
-                        if Self.looksLikeCancellation(tr) {
-                            clearPendingAgentDispatchState()
-                            appendCaption(role: .system, text: "已根据口头指令取消派发任务")
+                if pendingAgentDispatch != nil {
+                    // 隔离确认卡片弹出之前的上一轮迟到转写（例如 Turn 1 原话晚到），绝不误触发确认或取消
+                    let isStalePrePending = !itemId.isEmpty && prePendingUserItemIds.contains(itemId)
+                    let belongsToPostPending = !isStalePrePending && (
+                        userSpokeSincePendingDispatch
+                        || (!itemId.isEmpty && postPendingUserItemIds.contains(itemId))
+                    )
+                    if belongsToPostPending {
+                        if let verifyReq = pendingVerifyRequest, verifyReq.epoch == epoch {
+                            pendingDispatchVerifyTask?.cancel()
+                            pendingDispatchVerifyTask = nil
+                            pendingVerifyRequest = nil
+                            userSpokeSincePendingDispatch = true
+                            lastUserTranscriptSincePending = tr
+                            resolveConfirmedDispatchWithTranscript(
+                                pending: verifyReq.pending,
+                                callId: verifyReq.callId,
+                                candidatePrompt: verifyReq.candidatePrompt,
+                                explicitConfirmedArg: verifyReq.explicitConfirmedArg,
+                                transcript: tr,
+                                epoch: epoch
+                            )
+                        } else {
+                            userSpokeSincePendingDispatch = true
+                            lastUserTranscriptSincePending = tr
+                            if Self.looksLikeCancellation(tr) {
+                                clearPendingAgentDispatchState()
+                                appendCaption(role: .system, text: "已根据口头指令取消派发任务")
+                            }
+                        }
+                    }
+                } else if config.routingMode != .voiceOnly,
+                          hasRunningAgentTask,
+                          !Self.isMinorBackchannel(tr) {
+                    // 隔离启动任务前同一轮语音的迟到转写，仅响应任务运行期间用户新开口说出的插话纠偏
+                    let isStalePreTask = !itemId.isEmpty && preActiveTaskUserItemIds.contains(itemId)
+                    let belongsToMidTaskSpeech = !isStalePreTask && (
+                        userSpokeSinceActiveTaskStarted
+                        || (!itemId.isEmpty && postActiveTaskUserItemIds.contains(itemId))
+                    )
+                    if belongsToMidTaskSpeech {
+                        let needsDangerConfirm = config.confirmBeforeDispatch
+                            && !Self.isPureStopTaskCommand(tr)
+                            && Self.hasAddedDestructiveIntent(pendingPrompt: "", candidatePrompt: tr)
+                        if !needsDangerConfirm {
+                            triggerVoiceMidTaskSteer(transcript: tr, epoch: epoch)
                         }
                     }
                 }
@@ -3338,8 +3415,8 @@ final class RealtimeVoiceManager: ObservableObject {
             ]
         }
         let toolDesc = config.confirmBeforeDispatch
-            ? "将任务或深度问题交给当前 Antigravity Agent 会话执行。首次调用时（confirmed=false）客户端会先弹出确认卡片并暂停执行，等待你向用户口头复述确认；只有用户明确同意后再传 confirmed=true 才会真正执行。"
-            : "将任务或深度问题交给当前 Antigravity Agent 会话执行。Antigravity 拥有完整 VPS 终端、文件读写、代码分析、MCP 工具、联网检索与长期记忆能力。凡是需要查询真实服务器/代码/文件/网络状态、修改文件、执行命令或复杂推理的请求，都应调用此工具。"
+            ? "将任务或深度问题交给当前 Antigravity Agent 会话执行。首次调用时（confirmed=false）客户端会先弹出确认卡片并暂停执行，等待你向用户口头复述确认；只有用户明确同意后再传 confirmed=true 才会真正执行。若 Antigravity 正在后台执行任务且用户中途开口纠偏/调整，可直接调用本工具传入新指令，客户端会自动安全中止上一轮并无缝继续。"
+            : "将任务或深度问题交给当前 Antigravity Agent 会话执行。Antigravity 拥有完整 VPS 终端、文件读写、代码分析、MCP 工具、联网检索与长期记忆能力。凡是需要查询真实服务器/代码/文件/网络状态、修改文件、执行命令或复杂推理的请求，都应调用此工具；若已有任务正在执行而用户中途插话调整，也直接调用本工具传入新指令，客户端会自动安全中止原步骤并继续。"
         let toolDefs: [[String: Any]] = (config.routingMode == .voiceOnly) ? [] : [
             [
                 "type": "function",
@@ -3428,6 +3505,9 @@ final class RealtimeVoiceManager: ObservableObject {
             }
         case .voiceOnly:
             lines.append("当前为纯语音直聊模式，直接自然对话即可。")
+        }
+        if config.routingMode != .voiceOnly {
+            lines.append("中途插话纠偏：当 Antigravity 正在后台执行长任务时，如果用户中途开口要求调整、改方向、补充条件或中止当前步骤，不要让用户干等任务结束，请立即调用 ask_antigravity 传入用户的新指令（客户端会自动在安全边界中止旧步骤并无缝续接上下文）；若工具返回 already_steering，说明客户端已自动接管插话，只需简短口语回应“好，正在按你说的改”即可。")
         }
         let custom = config.customInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty {
@@ -3558,6 +3638,33 @@ final class RealtimeVoiceManager: ObservableObject {
         guard boundAppState != nil else {
             enqueueOrSendToolOutput(callId: callId, output: "{\"error\":\"Antigravity session unavailable\"}", stripTools: true)
             return
+        }
+
+        // 防重复插话去重：若刚刚已由语音转写通道自动触发了同主题中途插话，直接应答已接管即可，避免重复中止刚启动的新 Turn
+        let sinceAutoSteer = Date().timeIntervalSince(lastAutoSteerAt)
+        if sinceAutoSteer <= 5.0 && !lastAutoSteerPrompt.isEmpty {
+            let sameSteer = Self.promptsShareContext(lastAutoSteerPrompt, prompt) || sinceAutoSteer <= 2.2
+            if sameSteer {
+                enqueueOrSendToolOutput(
+                    callId: callId,
+                    output: "{\"status\":\"already_steering\",\"instruction\":\"客户端已响应用户中途插话并正在按新指令继续执行，无需重复派发，简短口语回应“好，正在按你说的调整”即可。\"}",
+                    stripTools: true
+                )
+                return
+            }
+        }
+
+        // 若目标会话已有运行中任务，允许直接触发中途插话安全中止续接（高危破坏词仍走确认卡片护栏）
+        let isMidTaskRunning = hasRunningAgentTask
+        if isMidTaskRunning {
+            let needsDangerConfirm = config.confirmBeforeDispatch
+                && Self.hasAddedDestructiveIntent(pendingPrompt: "", candidatePrompt: prompt)
+            if !needsDangerConfirm {
+                clearPendingAgentDispatchState(closeOrphanedCall: false)
+                cancelSupersededToolTasks(excludingCallId: callId)
+                executeConfirmedAgentTask(callId: callId, prompt: prompt, epoch: epoch, forceSteer: true)
+                return
+            }
         }
 
         // 派发前强确认门控（安全加固）：
@@ -3704,7 +3811,106 @@ final class RealtimeVoiceManager: ObservableObject {
         enqueueOrSendToolOutput(callId: callId, output: payloadStr, stripTools: false)
     }
 
-    private func executeConfirmedAgentTask(callId: String?, prompt: String, epoch: Int) {
+    private func cancelSupersededToolTasks(excludingCallId: String? = nil) {
+        let oldTasks = activeToolTasks
+        activeToolTasks.removeAll()
+        for (_, t) in oldTasks {
+            t.cancel()
+        }
+        let oldCallIds = activeToolCallIds
+        activeToolCallIds.removeAll()
+        for (_, cid) in oldCallIds {
+            if let excl = excludingCallId, cid == excl { continue }
+            sendJSON([
+                "type": "conversation.item.create",
+                "item": [
+                    "type": "function_call_output",
+                    "call_id": cid,
+                    "output": "{\"status\":\"superseded_by_steer\",\"note\":\"该任务已被用户中途插话安全中止并由新指令接替。\"}"
+                ]
+            ])
+        }
+    }
+
+    private func triggerVoiceMidTaskSteer(transcript: String, epoch: Int) {
+        guard let appState = boundAppState else { return }
+        let clean = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+
+        lastAutoSteerAt = Date()
+        lastAutoSteerPrompt = clean
+        clearPendingAgentDispatchState(closeOrphanedCall: false)
+
+        let oldTasks = activeToolTasks
+        activeToolTasks.removeAll()
+        for (_, t) in oldTasks {
+            t.cancel()
+        }
+        let openCallIds = Array(Set(activeToolCallIds.values))
+        activeToolCallIds.removeAll()
+
+        if Self.isPureStopTaskCommand(clean) {
+            appendCaption(role: .agent, text: "⚡ 已收到语音中止指令，正在安全停止当前任务")
+            activeAgentStep = nil
+            if phase.isActiveSession {
+                phase = .thinking
+            }
+            for cid in openCallIds {
+                enqueueOrSendToolOutput(
+                    callId: cid,
+                    output: "{\"status\":\"stopped_by_user\",\"instruction\":\"用户已口头要求停止当前任务，客户端正在安全中止，请用一句简短口语回应“好，已经帮你停掉了”，不要再调用工具。\"}",
+                    stripTools: true
+                )
+            }
+            let expectedSid = boundSessionId
+            let expectedCid = boundConversationId
+            Task { @MainActor [weak self] in
+                _ = await appState.stopBoundSessionTask(
+                    expectedSessionId: expectedSid,
+                    expectedConversationId: expectedCid
+                )
+                guard let self, self.connectionEpoch == epoch else { return }
+                if self.activeToolTasks.isEmpty {
+                    self.activeAgentStep = nil
+                    if !self.isAudioPlaying && !self.isResponseInProgress && self.phase.isActiveSession {
+                        self.phase = .listening
+                    }
+                }
+            }
+            return
+        }
+
+        // 先闭合上一轮尚未返回的 function_call，保持 Realtime WebSocket 协议干净并给用户即时口语反馈
+        let ackPayloadObj: [String: Any] = [
+            "status": "steered_by_user",
+            "new_instruction": clean,
+            "instruction": "用户已在任务中途插话纠偏，客户端已自动在安全边界中止旧步骤并按新指令继续执行。请只用极简短的一句口语确认（如“好，我马上按你说的调整”），绝对不要再次调用 ask_antigravity。"
+        ]
+        let ackPayload: String = {
+            if let d = try? JSONSerialization.data(withJSONObject: ackPayloadObj),
+               let s = String(data: d, encoding: .utf8) {
+                return s
+            }
+            return "{\"status\":\"steered_by_user\",\"instruction\":\"已按用户中途插话继续执行，请简短口语确认即可。\"}"
+        }()
+        if let firstCid = openCallIds.first {
+            for extraCid in openCallIds.dropFirst() {
+                sendJSON([
+                    "type": "conversation.item.create",
+                    "item": [
+                        "type": "function_call_output",
+                        "call_id": extraCid,
+                        "output": "{\"status\":\"superseded_by_steer\"}"
+                    ]
+                ])
+            }
+            enqueueOrSendToolOutput(callId: firstCid, output: ackPayload, stripTools: true)
+        }
+
+        executeConfirmedAgentTask(callId: nil, prompt: clean, epoch: epoch, forceSteer: true)
+    }
+
+    private func executeConfirmedAgentTask(callId: String?, prompt: String, epoch: Int, forceSteer: Bool = false) {
         guard let appState = boundAppState else {
             if let cid = callId {
                 enqueueOrSendToolOutput(callId: cid, output: "{\"error\":\"Antigravity session unavailable\"}", stripTools: true)
@@ -3713,10 +3919,17 @@ final class RealtimeVoiceManager: ObservableObject {
         }
 
         let taskKey = callId ?? "manual-\(UUID().uuidString)"
-        let stepText = "正在派发任务…"
+        if let cid = callId {
+            activeToolCallIds[taskKey] = cid
+        }
+        // 记录任务启动前已观测到的 user item_id，防止本轮原话迟到转写被误判为“中途插话”
+        preActiveTaskUserItemIds = Set(recentObservedUserItemIds)
+        postActiveTaskUserItemIds.removeAll()
+        userSpokeSinceActiveTaskStarted = false
+        let stepText = forceSteer ? "⚡ 中途插话安全中止并继续…" : "正在派发任务…"
         activeAgentStep = stepText
         phase = .runningAgent(step: stepText)
-        appendCaption(role: .agent, text: "派发任务：\(prompt)")
+        appendCaption(role: .agent, text: forceSteer ? "⚡ 中途插话：\(prompt)" : "派发任务：\(prompt)")
 
         let expectedSid = boundSessionId
         let expectedCid = boundConversationId
@@ -3724,18 +3937,22 @@ final class RealtimeVoiceManager: ObservableObject {
             defer {
                 if let self, self.connectionEpoch == epoch {
                     self.activeToolTasks.removeValue(forKey: taskKey)
+                    self.activeToolCallIds.removeValue(forKey: taskKey)
                 }
             }
             let result = await appState.executeLiveVoiceTask(
                 prompt: prompt,
                 expectedSessionId: expectedSid,
-                expectedConversationId: expectedCid
+                expectedConversationId: expectedCid,
+                forceSteer: forceSteer
             ) { [weak self] step in
                 guard let self, self.connectionEpoch == epoch else { return }
                 self.activeAgentStep = step
                 self.phase = .runningAgent(step: step)
             }
             guard let self, self.connectionEpoch == epoch, !Task.isCancelled else { return }
+            let cleanResult = result.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanResult.isEmpty else { return }
 
             // P1-2: 仅当所有并发工具任务均已结束时才清空胶囊，避免误擦除仍在执行的任务
             let otherRunning = self.activeToolTasks.keys.contains { $0 != taskKey }
@@ -3746,16 +3963,19 @@ final class RealtimeVoiceManager: ObservableObject {
 
             let maxLen = 1800
             let trimmedResult: String
-            if result.count > maxLen {
-                trimmedResult = String(result.prefix(maxLen)) + "…（完整内容已写入聊天记录，请用一两句简洁口语汇报核心结论）"
+            if cleanResult.count > maxLen {
+                trimmedResult = String(cleanResult.prefix(maxLen)) + "…（完整内容已写入聊天记录，请用一两句简洁口语汇报核心结论）"
             } else {
-                trimmedResult = result
+                trimmedResult = cleanResult
             }
             self.appendCaption(role: .agent, text: "执行完成，正在口语播报…")
             if let cid = callId {
                 self.enqueueOrSendToolOutput(callId: cid, output: trimmedResult, stripTools: true)
             } else {
-                let injected = "[用户已点击确认并由 Antigravity 执行完成，请用简洁自然的口语向用户汇报核心结果]\n任务：\(prompt)\n结果：\(trimmedResult)"
+                let header = forceSteer
+                    ? "[用户中途语音插话后的 Antigravity 调整任务已执行完成，请用简洁自然的口语向用户汇报最新结果]"
+                    : "[用户已点击确认并由 Antigravity 执行完成，请用简洁自然的口语向用户汇报核心结果]"
+                let injected = "\(header)\n任务：\(prompt)\n结果：\(trimmedResult)"
                 self.enqueueOrSendToolOutput(callId: nil, output: injected, stripTools: true)
             }
         }
