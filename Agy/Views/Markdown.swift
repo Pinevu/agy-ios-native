@@ -439,7 +439,7 @@ struct FlowLayout: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let rawW = proposal.width
-        let maxW = (rawW != nil && rawW!.isFinite && rawW! > 20) ? rawW! : max(200, UIScreen.main.bounds.width - 32)
+        let maxW = (rawW != nil && rawW!.isFinite && rawW! > 20) ? rawW! : min(788, max(200, UIScreen.main.bounds.width - 32))
         var x: CGFloat = 0, y: CGFloat = 0, lineH: CGFloat = 0
         for sv in subviews {
             let s = sv.sizeThatFits(.unspecified)

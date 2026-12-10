@@ -47,7 +47,8 @@ struct SelectableText: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: SelectableLabel, context: Context) -> CGSize? {
-        let fallbackWidth = max(200, UIScreen.main.bounds.width - 32)
+        let winW = uiView.window?.bounds.width ?? 0
+        let fallbackWidth = min(788, max(200, (winW > 20 ? winW : UIScreen.main.bounds.width) - 32))
         let width: CGFloat
         if let pw = proposal.width, pw.isFinite, pw > 20 {
             width = pw

@@ -19,19 +19,16 @@ struct SideSlideFullScreenContainer<Content: View>: View {
     let onDismissed: () -> Void
     @ViewBuilder let content: (@escaping () -> Void) -> Content
 
-    @State private var offsetX: CGFloat = UIScreen.main.bounds.width
+    @State private var offsetX: CGFloat = 0
+    @State private var didSlideIn: Bool = false
     @State private var isClosing: Bool = false
 
-    private var screenWidth: CGFloat {
-        max(320, UIScreen.main.bounds.width)
-    }
-
-    private func triggerClose() {
+    private func triggerClose(width: CGFloat) {
         guard !isClosing else { return }
         isClosing = true
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         withAnimation(.spring(response: 0.25, dampingFraction: 0.98)) {
-            offsetX = screenWidth
+            offsetX = width
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
             var tx = Transaction()
@@ -43,62 +40,68 @@ struct SideSlideFullScreenContainer<Content: View>: View {
     }
 
     var body: some View {
-        let progress = max(0.0, min(1.0, 1.0 - Double(offsetX / screenWidth)))
-        ZStack(alignment: .leading) {
-            Color.black.opacity(0.16 * progress)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+        GeometryReader { geo in
+            let containerWidth = max(320, geo.size.width)
+            let effectiveOffsetX = didSlideIn ? offsetX : containerWidth
+            let progress = max(0.0, min(1.0, 1.0 - Double(effectiveOffsetX / containerWidth)))
 
-            content(triggerClose)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(.systemGroupedBackground).ignoresSafeArea())
-                .overlay(alignment: .leading) {
-                    Rectangle()
-                        .fill(Color(.separator).opacity(0.32))
-                        .frame(width: 0.5)
-                        .ignoresSafeArea()
-                }
-                .background(alignment: .leading) {
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.09 * progress * min(1.0, Double(offsetX) / 12.0))],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: 10)
-                    .offset(x: -10)
+            ZStack(alignment: .leading) {
+                Color.black.opacity(0.16 * progress)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
-                }
-                .compositingGroup()
-                .offset(x: offsetX)
-                .allowsHitTesting(!isClosing)
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 16)
-                        .onChanged { v in
-                            guard swipeBackEnabled,
-                                  !isClosing,
-                                  v.startLocation.x < 48,
-                                  v.translation.width > 0,
-                                  abs(v.translation.width) > abs(v.translation.height) * 1.15 else { return }
-                            offsetX = v.translation.width
-                        }
-                        .onEnded { v in
-                            guard !isClosing, offsetX > 0 else { return }
-                            if v.translation.width > 86 || v.predictedEndTranslation.width > 175 {
-                                triggerClose()
-                            } else {
-                                withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
-                                    offsetX = 0
+
+                content { triggerClose(width: containerWidth) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemGroupedBackground).ignoresSafeArea())
+                    .overlay(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color(.separator).opacity(0.32))
+                            .frame(width: 0.5)
+                            .ignoresSafeArea()
+                    }
+                    .background(alignment: .leading) {
+                        LinearGradient(
+                            colors: [.clear, .black.opacity(0.09 * progress * min(1.0, Double(effectiveOffsetX) / 12.0))],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 10)
+                        .offset(x: -10)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                    }
+                    .compositingGroup()
+                    .offset(x: effectiveOffsetX)
+                    .allowsHitTesting(!isClosing)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 16)
+                            .onChanged { v in
+                                guard swipeBackEnabled,
+                                      !isClosing,
+                                      v.startLocation.x < 48,
+                                      v.translation.width > 0,
+                                      abs(v.translation.width) > abs(v.translation.height) * 1.15 else { return }
+                                offsetX = v.translation.width
+                            }
+                            .onEnded { v in
+                                guard !isClosing, offsetX > 0 else { return }
+                                if v.translation.width > 86 || v.predictedEndTranslation.width > 175 {
+                                    triggerClose(width: containerWidth)
+                                } else {
+                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
+                                        offsetX = 0
+                                    }
                                 }
                             }
-                        }
-                )
-        }
-        .onAppear {
-            offsetX = screenWidth
-            DispatchQueue.main.async {
-                withAnimation(.spring(response: 0.29, dampingFraction: 0.96)) {
-                    offsetX = 0
+                    )
+            }
+            .onAppear {
+                offsetX = containerWidth
+                didSlideIn = true
+                DispatchQueue.main.async {
+                    withAnimation(.spring(response: 0.29, dampingFraction: 0.96)) {
+                        offsetX = 0
+                    }
                 }
             }
         }
@@ -113,6 +116,9 @@ struct DrawerView: View {
     @ObservedObject private var appearance = AppearanceSettings.shared
     @Binding var isPresented: Bool
     @Binding var subpageOpen: Bool
+    /// iPad 宽屏双栏常驻侧边栏模式：切换会话不收起侧栏，子页面委托给外层全窗展示
+    var isSidebarEmbedded: Bool = false
+    var onOpenExternalSubpage: ((FullScreenSubpage) -> Void)? = nil
     var onStartLiveVoice: ((Session) -> Void)? = nil
 
     @State private var query = ""
@@ -186,7 +192,9 @@ struct DrawerView: View {
                             if !batchMode {
                                 Button {
                                     state.newSession()
-                                    isPresented = false
+                                    if !isSidebarEmbedded {
+                                        isPresented = false
+                                    }
                                 } label: {
                                     HStack(spacing: 11) {
                                         Image(systemName: "square.and.pencil")
@@ -294,10 +302,10 @@ struct DrawerView: View {
             }
         }
         .frame(maxHeight: .infinity)
-        .background(Color(.systemBackground))
+        .background(isSidebarEmbedded ? Color(.secondarySystemBackground).opacity(0.45) : Color(.systemBackground))
         .allowsHitTesting(activeSubpage == nil)
-        .overlay(alignment: .leading) {
-            Rectangle().fill(Color(.separator).opacity(0.3)).frame(width: 0.5)
+        .overlay(alignment: isSidebarEmbedded ? .trailing : .leading) {
+            Rectangle().fill(Color(.separator).opacity(isSidebarEmbedded ? 0.42 : 0.3)).frame(width: 0.5)
         }
 
             if let page = activeSubpage {
@@ -418,10 +426,11 @@ struct DrawerView: View {
     // MARK: - 顶部 & 搜索栏 & 分组条
 
     private var header: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: isSidebarEmbedded ? 10 : 14) {
             Text("Antigravity")
-                .font(.system(size: 25, weight: .semibold))
+                .font(.system(size: isSidebarEmbedded ? 21 : 25, weight: .semibold))
                 .foregroundStyle(.primary)
+                .lineLimit(1)
 
             Spacer(minLength: 0)
 
@@ -433,7 +442,7 @@ struct DrawerView: View {
                 }
             } label: {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 18, weight: .regular))
+                    .font(.system(size: isSidebarEmbedded ? 16.5 : 18, weight: .regular))
                     .foregroundStyle(showSearch ? appearance.accent : .primary)
                     .frame(width: 30, height: 30)
             }
@@ -443,24 +452,26 @@ struct DrawerView: View {
                 showNewGroup = true
             } label: {
                 Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 18, weight: .regular))
+                    .font(.system(size: isSidebarEmbedded ? 16.5 : 18, weight: .regular))
                     .foregroundStyle(.primary)
                     .frame(width: 30, height: 30)
             }
             .buttonStyle(.plain)
 
-            Button {
-                isPresented = false
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(.primary)
-                    .frame(width: 30, height: 30)
+            if !isSidebarEmbedded {
+                Button {
+                    isPresented = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 14)
+        .padding(.horizontal, isSidebarEmbedded ? 16 : 20)
+        .padding(.top, isSidebarEmbedded ? 12 : 14)
         .padding(.bottom, 10)
     }
 
@@ -579,7 +590,9 @@ struct DrawerView: View {
             ForEach(state.searchResults) { res in
                 Button {
                     Task { await state.openSessionById(res.id) }
-                    isPresented = false
+                    if !isSidebarEmbedded {
+                        isPresented = false
+                    }
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -623,6 +636,10 @@ struct DrawerView: View {
     }
 
     private func openSubpage(_ page: FullScreenSubpage) {
+        if let onOpenExternalSubpage {
+            onOpenExternalSubpage(page)
+            return
+        }
         let performOpen: @MainActor () -> Void = {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             var tx = Transaction()
@@ -735,7 +752,9 @@ struct DrawerView: View {
                     if isSelected { selectedIds.remove(s.id) } else { selectedIds.insert(s.id) }
                 } else {
                     Task { await state.open(s) }
-                    withAnimation(.easeOut(duration: 0.22)) { isPresented = false }
+                    if !isSidebarEmbedded {
+                        withAnimation(.easeOut(duration: 0.22)) { isPresented = false }
+                    }
                 }
             } label: {
                 HStack(spacing: 9) {

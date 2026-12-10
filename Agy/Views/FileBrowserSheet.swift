@@ -112,9 +112,18 @@ struct FileBrowserSheet: View {
         )) {
             if let p = previewImagePath {
                 NavigationStack {
-                    ScrollView([.vertical, .horizontal]) {
-                        AuthImage(path: p, maxWidth: UIScreen.main.bounds.width - 24, maxHeight: 720, corner: 12, thumbWidth: 0)
+                    GeometryReader { previewGeo in
+                        ScrollView([.vertical, .horizontal]) {
+                            AuthImage(
+                                path: p,
+                                maxWidth: max(280, previewGeo.size.width - 32),
+                                maxHeight: max(360, previewGeo.size.height - 32),
+                                corner: 12,
+                                thumbWidth: 0
+                            )
                             .padding()
+                            .frame(minWidth: previewGeo.size.width, minHeight: previewGeo.size.height)
+                        }
                     }
                     .navigationTitle((p as NSString).lastPathComponent)
                     .navigationBarTitleDisplayMode(.inline)

@@ -296,13 +296,16 @@ private struct ChatUnitRow: View, Equatable {
 struct ChatView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var router: DeepLinkRouter
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject private var speech = SpeechManager.shared
     @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
 
+    @AppStorage("agy_ipad_sidebar_visible") private var isSidebarVisible: Bool = true
     @State private var showDrawer = false
     @State private var drawerSubpageOpen = false
     @State private var chatSubpage: FullScreenSubpage? = nil
+    @State private var chatSettingsNested = false
     @State private var showRunningList = false
     @State private var confirmStopBannerTask: RunningTask? = nil
     @State private var confirmStopSheetTask: RunningTask? = nil
@@ -402,42 +405,80 @@ struct ChatView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            VStack(spacing: 0) {
-                header
-                if let active = activeBannerTask {
-                    activeTaskBar(active)
-                }
-                Divider().opacity(0.20)
-                messageList
-                if state.pendingUndoTransfer != nil {
-                    undoTransferBar
-                }
-                composer
-            }
-            .background(Color(.systemBackground).ignoresSafeArea())
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 20)
-                    .onEnded { v in
-                        guard !showDrawer else { return }
-                        let dx = v.translation.width
-                        let dy = v.translation.height
-                        guard v.startLocation.x < 44,
-                              dx > 60,
-                              abs(dx) > abs(dy) * 1.5 else { return }
-                        dismissKeyboard()
-                        withAnimation(.easeOut(duration: 0.26)) { showDrawer = true }
-                    }
-            )
+        GeometryReader { rootGeo in
+            let isTwoColumnLayout = (horizontalSizeClass == .regular) && (rootGeo.size.width >= 700)
+            let sidebarWidth: CGFloat = min(336, max(280, rootGeo.size.width * 0.29))
+            let detailWidth: CGFloat = max(320, rootGeo.size.width - ((isTwoColumnLayout && isSidebarVisible) ? sidebarWidth : 0))
+            let readingMaxWidth: CGFloat = detailWidth > 760 ? 820 : .infinity
 
-            if showDrawer {
-                DrawerView(
-                    isPresented: $showDrawer,
-                    subpageOpen: $drawerSubpageOpen,
-                    onStartLiveVoice: { session in
-                        presentLiveVoice(for: session, fromMenu: true)
+            ZStack(alignment: .leading) {
+                HStack(spacing: 0) {
+                    if isTwoColumnLayout && isSidebarVisible {
+                        DrawerView(
+                            isPresented: $showDrawer,
+                            subpageOpen: $drawerSubpageOpen,
+                            isSidebarEmbedded: true,
+                            onOpenExternalSubpage: { page in
+                                openChatSubpage(page)
+                            },
+                            onStartLiveVoice: { session in
+                                presentLiveVoice(for: session, fromMenu: true)
+                            }
+                        )
+                        .frame(width: sidebarWidth)
+                        .frame(maxHeight: .infinity)
+                        .transition(.move(edge: .leading))
                     }
-                )
+
+                    VStack(spacing: 0) {
+                        header(isTwoColumn: isTwoColumnLayout)
+                        if let active = activeBannerTask {
+                            activeTaskBar(active)
+                                .frame(maxWidth: readingMaxWidth)
+                                .frame(maxWidth: .infinity)
+                        }
+                        Divider().opacity(0.20)
+                        messageList(readingMaxWidth: readingMaxWidth)
+                        if state.pendingUndoTransfer != nil {
+                            undoTransferBar
+                                .frame(maxWidth: readingMaxWidth)
+                                .frame(maxWidth: .infinity)
+                        }
+                        composer(readingMaxWidth: readingMaxWidth)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.systemBackground).ignoresSafeArea())
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 20)
+                            .onEnded { v in
+                                let dx = v.translation.width
+                                let dy = v.translation.height
+                                guard v.startLocation.x < 44,
+                                      dx > 60,
+                                      abs(dx) > abs(dy) * 1.5 else { return }
+                                if isTwoColumnLayout {
+                                    guard !isSidebarVisible else { return }
+                                    dismissKeyboard()
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                                        isSidebarVisible = true
+                                    }
+                                } else {
+                                    guard !showDrawer else { return }
+                                    dismissKeyboard()
+                                    withAnimation(.easeOut(duration: 0.26)) { showDrawer = true }
+                                }
+                            }
+                    )
+                }
+
+                if !isTwoColumnLayout && showDrawer {
+                    DrawerView(
+                        isPresented: $showDrawer,
+                        subpageOpen: $drawerSubpageOpen,
+                        onStartLiveVoice: { session in
+                            presentLiveVoice(for: session, fromMenu: true)
+                        }
+                    )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(.systemBackground).ignoresSafeArea())
                     .transition(.move(edge: .leading))
@@ -453,46 +494,91 @@ struct ChatView: View {
                             }
                     )
                     .zIndex(3)
-            }
+                }
 
-            if let page = chatSubpage {
-                SideSlideFullScreenContainer(onDismissed: closeChatSubpageImmediate) { closeSlide in
-                    switch page {
-                    case .settings:
-                        SettingsSheet(
-                            onClose: closeSlide,
-                            onOpenSession: { sid in
+                if let page = chatSubpage {
+                    SideSlideFullScreenContainer(
+                        swipeBackEnabled: !(page == .settings && chatSettingsNested),
+                        onDismissed: closeChatSubpageImmediate
+                    ) { closeSlide in
+                        switch page {
+                        case .settings:
+                            SettingsSheet(
+                                onClose: closeSlide,
+                                onNestedChanged: { nested in
+                                    chatSettingsNested = nested
+                                },
+                                onOpenSession: { sid in
+                                    closeChatSubpageImmediate()
+                                    Task { await state.openSessionById(sid) }
+                                },
+                                onLogout: {
+                                    closeChatSubpageImmediate()
+                                }
+                            )
+                        case .jobs:
+                            JobsSheet(onClose: closeSlide) { sid in
                                 closeChatSubpageImmediate()
                                 Task { await state.openSessionById(sid) }
-                            },
-                            onLogout: {
-                                closeChatSubpageImmediate()
                             }
-                        )
-                    case .jobs:
-                        JobsSheet(onClose: closeSlide) { sid in
-                            closeChatSubpageImmediate()
-                            Task { await state.openSessionById(sid) }
+                        case .skills:
+                            SkillsSheet(onClose: closeSlide)
+                        case .mcp:
+                            MCPSheet(onClose: closeSlide)
+                        case .env:
+                            EnvVarsSheet(onClose: closeSlide)
+                        case .memory:
+                            AgentMemorySheet(onClose: closeSlide)
+                        case .voice:
+                            VoiceSettingsSheet(onClose: closeSlide)
+                        case .usage:
+                            QuotaSheet(onClose: closeSlide)
                         }
-                    case .skills:
-                        SkillsSheet(onClose: closeSlide)
-                    case .mcp:
-                        MCPSheet(onClose: closeSlide)
-                    case .env:
-                        EnvVarsSheet(onClose: closeSlide)
-                    case .memory:
-                        AgentMemorySheet(onClose: closeSlide)
-                    case .voice:
-                        VoiceSettingsSheet(onClose: closeSlide)
-                    case .usage:
-                        QuotaSheet(onClose: closeSlide)
                     }
+                    .id(page)
+                    .zIndex(5)
                 }
-                .id(page)
-                .zIndex(5)
+            }
+            .animation(.easeOut(duration: 0.24), value: showDrawer)
+            .animation(.spring(response: 0.28, dampingFraction: 0.90), value: isSidebarVisible)
+            .onChange(of: isTwoColumnLayout) { wide in
+                if wide && showDrawer {
+                    showDrawer = false
+                    isSidebarVisible = true
+                }
+            }
+            .background {
+                // iPad 外接键盘快捷键（⌘\ 折叠/展开侧栏、⌘N 新建对话、⌘F 会话内搜索、⌘↩ 发送/中途插话）
+                Group {
+                    Button("") {
+                        toggleSidebarOrDrawer(isTwoColumn: isTwoColumnLayout)
+                    }
+                    .keyboardShortcut("\\", modifiers: .command)
+
+                    Button("") {
+                        startNewChatAction()
+                    }
+                    .keyboardShortcut("n", modifiers: .command)
+
+                    Button("") {
+                        toggleChatSearchAction()
+                    }
+                    .keyboardShortcut("f", modifiers: .command)
+
+                    Button("") {
+                        let hasContent = !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !state.attachments.isEmpty
+                        if hasContent && !state.isUploadingAttachments {
+                            submitComposerInput(preferSteer: state.isCurrentTaskRunning, steerSource: "ios_chat")
+                        }
+                    }
+                    .keyboardShortcut(.return, modifiers: .command)
+                }
+                .frame(width: 0, height: 0)
+                .opacity(0.001)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
             }
         }
-        .animation(.easeOut(duration: 0.24), value: showDrawer)
         .onAppear {
             lastObservedSessionId = state.currentSession?.id
             input = state.savedDraft(for: state.currentSession?.id)
@@ -824,8 +910,59 @@ struct ChatView: View {
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
+            chatSettingsNested = false
             chatSubpage = nil
         }
+    }
+
+    private func toggleSidebarOrDrawer(isTwoColumn: Bool) {
+        dismissKeyboard()
+        if editingItem == nil {
+            let isVoiceActive = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
+            state.saveDraft(isVoiceActive ? draftBeforeVoice : input, for: state.currentSession?.id)
+        }
+        if isTwoColumn {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                isSidebarVisible.toggle()
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.24)) {
+                showDrawer.toggle()
+            }
+        }
+    }
+
+    private func toggleChatSearchAction() {
+        dismissKeyboard()
+        let opening = !showChatSearch
+        withAnimation(.easeOut(duration: 0.18)) {
+            showChatSearch = opening
+            if !opening {
+                chatSearchQuery = ""
+                chatSearchIndex = 0
+                chatSearchFocused = false
+            }
+        }
+        if opening {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                chatSearchFocused = true
+            }
+        }
+    }
+
+    private func startNewChatAction() {
+        dismissKeyboard()
+        let wasVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
+        let wasEditing = (editingItem != nil)
+        cancelActiveVoiceInput(restoreDraft: wasVoice)
+        if !wasEditing {
+            state.saveDraft(input, for: state.currentSession?.id)
+        }
+        state.newSession()
+        input = state.savedDraft(for: nil)
+        editingItem = nil
+        editingPaths = []
+        inputFocused = false
     }
 
     /// 统一且防丢弃的实时语音入口路由：
@@ -1143,25 +1280,26 @@ struct ChatView: View {
         .padding(.bottom, 6)
     }
 
-    private var header: some View {
+    private func header(isTwoColumn: Bool) -> some View {
         HStack(spacing: 8) {
-            // 左侧：极简侧栏按钮（顺应左滑抽屉方向）
+            // 左侧：极简侧栏按钮（宽屏双栏下支持折叠/展开常驻侧边栏，窄屏下打开抽屉）
             Button {
-                dismissKeyboard()
-                if editingItem == nil {
-                    let isVoiceActive = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
-                    state.saveDraft(isVoiceActive ? draftBeforeVoice : input, for: state.currentSession?.id)
-                }
-                withAnimation(.easeOut(duration: 0.24)) { showDrawer = true }
+                toggleSidebarOrDrawer(isTwoColumn: isTwoColumn)
             } label: {
                 Image(systemName: "sidebar.left")
                     .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(isTwoColumn && isSidebarVisible ? appearance.accent : .primary)
                     .frame(width: 36, height: 36)
+                    .background(
+                        (isTwoColumn && isSidebarVisible)
+                            ? appearance.accent.opacity(0.11)
+                            : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    )
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("打开侧栏")
+            .accessibilityLabel(isTwoColumn ? (isSidebarVisible ? "收起侧栏" : "展开侧栏") : "打开侧栏")
 
             Spacer(minLength: 4)
 
@@ -1235,21 +1373,7 @@ struct ChatView: View {
                     }
 
                     Button {
-                        dismissKeyboard()
-                        let opening = !showChatSearch
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            showChatSearch = opening
-                            if !opening {
-                                chatSearchQuery = ""
-                                chatSearchIndex = 0
-                                chatSearchFocused = false
-                            }
-                        }
-                        if opening {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                                chatSearchFocused = true
-                            }
-                        }
+                        toggleChatSearchAction()
                     } label: {
                         Label(showChatSearch ? "关闭会话搜索" : "搜索本会话", systemImage: "magnifyingglass")
                     }
@@ -1313,18 +1437,7 @@ struct ChatView: View {
                 .accessibilityLabel("更多工具")
 
                 Button {
-                    dismissKeyboard()
-                    let wasVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
-                    let wasEditing = (editingItem != nil)
-                    cancelActiveVoiceInput(restoreDraft: wasVoice)
-                    if !wasEditing {
-                        state.saveDraft(input, for: state.currentSession?.id)
-                    }
-                    state.newSession()
-                    input = state.savedDraft(for: nil)
-                    editingItem = nil
-                    editingPaths = []
-                    inputFocused = false
+                    startNewChatAction()
                 } label: {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 18, weight: .medium))
@@ -1393,7 +1506,7 @@ struct ChatView: View {
         }
     }
 
-    private var messageList: some View {
+    private func messageList(readingMaxWidth: CGFloat) -> some View {
         ScrollViewReader { proxy in
             let units = displayUnits
             let kw = showChatSearch ? chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : ""
@@ -1486,6 +1599,8 @@ struct ChatView: View {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
+                    .frame(maxWidth: readingMaxWidth)
+                    .frame(maxWidth: .infinity)
                     .background(Color(.secondarySystemBackground))
                     .overlay(alignment: .bottom) { Divider().opacity(0.35) }
                     .onChange(of: chatSearchQuery) { _ in
@@ -1509,6 +1624,8 @@ struct ChatView: View {
                                 emptyState
                             }
                         }
+                        .frame(maxWidth: readingMaxWidth)
+                        .frame(maxWidth: .infinity)
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
@@ -1530,6 +1647,8 @@ struct ChatView: View {
                             actions: rowActions
                         )
                         .equatable()
+                        .frame(maxWidth: readingMaxWidth, alignment: .leading)
+                        .frame(maxWidth: .infinity)
                         .id(unit.id)
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
@@ -1544,6 +1663,8 @@ struct ChatView: View {
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 0)
                     }
+                    .frame(maxWidth: readingMaxWidth, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                     .listRowSeparator(.hidden)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
@@ -2547,7 +2668,7 @@ struct ChatView: View {
         }
     }
 
-    private var composer: some View {
+    private func composer(readingMaxWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
             slashCommandBar
             fileMentionBar
@@ -3077,6 +3198,8 @@ struct ChatView: View {
                     }
             )
         }
+        .frame(maxWidth: readingMaxWidth)
+        .frame(maxWidth: .infinity)
         .background(Color(.systemBackground))
         .overlay(alignment: .top) { Divider().opacity(0.18) }
     }

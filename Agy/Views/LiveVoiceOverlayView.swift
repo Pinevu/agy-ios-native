@@ -36,13 +36,20 @@ struct LiveVoiceOverlayView: View {
 
     var body: some View {
         GeometryReader { geo in
+            let availW = geo.size.width
             let availH = geo.size.height
             let isSmallScreen = availH < 700
+            let isWideLayout = availW >= 700
+            let isLandscapeSplit = availW >= 760 && availW > availH
+            let contentMaxW: CGFloat = isWideLayout ? 720 : .infinity
             let hasCaptions = live.showCaptions && !live.captions.isEmpty
             let expanded = hasCaptions && isCaptionsExpanded
             let hasAgentPill = (live.activeAgentStep != nil)
-            // 按是否展开字幕与屏幕高度自适应分配空间：有字幕时收紧上方留白与球体直径，将主体高度让给实时字幕面板
+            // 按是否展开字幕与屏幕尺寸自适应分配空间：iPad 横屏双栏展示声波球 + 实时字幕
             let orbDiameter: CGFloat = {
+                if isLandscapeSplit && hasCaptions && !expanded {
+                    return min(210, max(150, min(availH * 0.34, availW * 0.22)))
+                }
                 if hasCaptions {
                     return isSmallScreen
                         ? min(114, max(96, availH * 0.175))
@@ -53,7 +60,7 @@ struct LiveVoiceOverlayView: View {
                         : min(232, max(176, availH * 0.29))
                 }
             }()
-            let glowCenterY: CGFloat = expanded ? 0.12 : (hasCaptions ? 0.23 : 0.42)
+            let glowCenterY: CGFloat = (isLandscapeSplit && hasCaptions && !expanded) ? 0.44 : (expanded ? 0.12 : (hasCaptions ? 0.23 : 0.42))
 
             ZStack {
                 ambientBackdrop(centerY: glowCenterY)
@@ -63,22 +70,65 @@ struct LiveVoiceOverlayView: View {
                     topBar
                         .padding(.horizontal, 16)
                         .padding(.top, 6)
+                        .frame(maxWidth: isLandscapeSplit ? 1040 : contentMaxW)
                         .layoutPriority(2)
 
                     if live.isConfigured {
                         topSubStatusRow
                             .padding(.horizontal, 18)
                             .padding(.top, 8)
+                            .frame(maxWidth: isLandscapeSplit ? 1040 : contentMaxW)
                             .layoutPriority(2)
                     }
 
                     if !live.isConfigured {
                         unconfiguredView
+                            .frame(maxWidth: contentMaxW)
+                    } else if isLandscapeSplit && hasCaptions && !expanded {
+                        // iPad 横屏专属双栏语音视图：左侧声波球/进度/确认卡，右侧实时字幕流
+                        HStack(alignment: .center, spacing: 24) {
+                            VStack(spacing: 12) {
+                                Spacer(minLength: 8)
+                                liveOrbSection(containerSize: orbDiameter, compactLayout: false)
+                                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+
+                                if let step = live.activeAgentStep {
+                                    agentActivityPill(step: step)
+                                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                                }
+
+                                if case .error(let msg) = live.phase {
+                                    errorBanner(msg)
+                                }
+
+                                if let pending = live.pendingAgentDispatch {
+                                    pendingDispatchConfirmationCard(pending)
+                                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                                }
+                                Spacer(minLength: 8)
+                            }
+                            .frame(width: min(360, max(280, availW * 0.36)))
+
+                            captionsPanel(isExpanded: false, isSmallScreen: false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .transition(.opacity.combined(with: .move(edge: .trailing)))
+                        }
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 14)
+                        .frame(maxWidth: 1040, maxHeight: .infinity)
+                        .layoutPriority(1)
+
+                        bottomControlDock
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 14)
+                            .frame(maxWidth: 560)
+                            .layoutPriority(2)
                     } else {
                         if expanded {
                             compactLiveStatusBar
                                 .padding(.horizontal, 16)
                                 .padding(.top, 10)
+                                .frame(maxWidth: contentMaxW)
                                 .layoutPriority(2)
                                 .transition(.opacity.combined(with: .move(edge: .top)))
                         } else {
@@ -97,6 +147,7 @@ struct LiveVoiceOverlayView: View {
                                 agentActivityPill(step: step)
                                     .padding(.top, hasCaptions ? 8 : 12)
                                     .padding(.horizontal, 20)
+                                    .frame(maxWidth: contentMaxW)
                                     .layoutPriority(2)
                                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
                             }
@@ -106,6 +157,7 @@ struct LiveVoiceOverlayView: View {
                             errorBanner(msg)
                                 .padding(.top, hasCaptions ? 8 : 12)
                                 .padding(.horizontal, 16)
+                                .frame(maxWidth: contentMaxW)
                                 .layoutPriority(2)
                         }
 
@@ -113,6 +165,7 @@ struct LiveVoiceOverlayView: View {
                             pendingDispatchConfirmationCard(pending)
                                 .padding(.top, hasCaptions ? 8 : 12)
                                 .padding(.horizontal, 14)
+                                .frame(maxWidth: contentMaxW)
                                 .layoutPriority(2)
                                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
                         }
@@ -122,7 +175,7 @@ struct LiveVoiceOverlayView: View {
                                 .padding(.horizontal, 14)
                                 .padding(.top, expanded ? 10 : (isSmallScreen ? 10 : 14))
                                 .padding(.bottom, 12)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .frame(maxWidth: contentMaxW, maxHeight: .infinity)
                                 .layoutPriority(1)
                                 .transition(.opacity.combined(with: .move(edge: .bottom)))
                         } else {
@@ -132,9 +185,11 @@ struct LiveVoiceOverlayView: View {
                         bottomControlDock
                             .padding(.horizontal, 16)
                             .padding(.bottom, isSmallScreen ? 10 : 14)
+                            .frame(maxWidth: isWideLayout ? 560 : .infinity)
                             .layoutPriority(2)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .animation(.spring(response: 0.40, dampingFraction: 0.86), value: hasCaptions)
                 .animation(.spring(response: 0.38, dampingFraction: 0.86), value: expanded)
                 .animation(.easeOut(duration: 0.22), value: hasAgentPill)

@@ -303,9 +303,13 @@ struct MathView: View {
     @State private var renderedImage: UIImage?
     @State private var failed = false
     @State private var jobId: UUID?
+    @State private var measuredWidth: CGFloat = 0
 
     private var isDark: Bool { colorScheme == .dark }
-    private var renderWidth: CGFloat { max(240, UIScreen.main.bounds.width - 36) }
+    private var renderWidth: CGFloat {
+        let base = measuredWidth > 40 ? measuredWidth : min(780, max(240, UIScreen.main.bounds.width - 36))
+        return min(780, max(240, base))
+    }
 
     var body: some View {
         Group {
@@ -337,6 +341,23 @@ struct MathView: View {
                     .padding(.vertical, 4)
             }
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        let w = geo.size.width
+                        if w > 40 && abs(w - measuredWidth) > 12 {
+                            measuredWidth = w
+                        }
+                    }
+                    .onChange(of: geo.size.width) { newW in
+                        if newW > 40 && abs(newW - measuredWidth) > 24 {
+                            measuredWidth = newW
+                            if !nativeOK { scheduleKaTeX() }
+                        }
+                    }
+            }
+        )
         .onAppear { prepare() }
         .onChange(of: latex) { _ in prepare() }
         .onChange(of: colorScheme) { _ in
