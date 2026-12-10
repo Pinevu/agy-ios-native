@@ -774,16 +774,16 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private var trailingSilenceChunks: Int = 0
     private var chunksSinceLastVerify: Int = 0
     private var lastVerifiedTime: CFTimeInterval = 0
-    private var idleNoiseFloorLevel: Float = 0.0035
+    private var idleNoiseFloorLevel: Float = 0.0022
     /// 最近 ~1.08s（36 × 30ms）原始能量滑动窗口，用于识别持续稳态环境底噪（空调/风扇）
     private var recentEnergyWindow: [Float] = []
     private let energyWindowCapacity: Int = 36
     private var noiseCalibrationChunks: Int = 0
 
-    /// 30ms 切片本地能量双门槛（远场灵敏拾音，AI 播报期间随扬声器电平动态抬高过滤回声）
-    private let onsetNormThresholdIdle: Float = 0.0075
+    /// 30ms 切片本地能量双门槛（高灵敏度远场拾音，AI 播报期间随扬声器电平动态抬高过滤回声）
+    private let onsetNormThresholdIdle: Float = 0.0050
     private let onsetNormThresholdDuringPlayback: Float = 0.036
-    private let sustainNormThreshold: Float = 0.0045
+    private let sustainNormThreshold: Float = 0.0030
     /// 极速两阶段验证样本数（严格对应预热固定桶 T=36 / T=80）
     private let stage1Samples16k: Int = 4800    // 0.30s -> T=36 快速放行
     private let stage2Samples16k: Int = 10400   // 0.65s -> T=80 终判
@@ -892,7 +892,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         noiseCalibrationChunks = 0
         lastVerifiedTime = 0
         assistantSpeakingStartedAt = 0
-        idleNoiseFloorLevel = 0.0035
+        idleNoiseFloorLevel = 0.0022
         stateLock.unlock()
     }
 
@@ -1029,18 +1029,18 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             }
 
             if state == .gatedIdle {
-                let provisionalOnset = min(0.18, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.55 + 0.003))
+                let provisionalOnset = min(0.12, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.45 + 0.002))
                 if gateLevel >= idleNoiseFloorLevel && gateLevel < provisionalOnset {
                     let upAlpha: Float = noiseCalibrationChunks <= 16 ? 0.05 : 0.01
                     idleNoiseFloorLevel = idleNoiseFloorLevel * (1.0 - upAlpha) + gateLevel * upAlpha
                 }
             }
 
-            idleNoiseFloorLevel = max(0.002, min(0.08, idleNoiseFloorLevel))
+            idleNoiseFloorLevel = max(0.0015, min(0.05, idleNoiseFloorLevel))
         }
 
-        let adaptiveIdleOnset = min(0.18, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.55 + 0.003))
-        let adaptiveIdleSustain = min(0.14, max(sustainNormThreshold, idleNoiseFloorLevel * 1.20 + 0.0015))
+        let adaptiveIdleOnset = min(0.12, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.45 + 0.002))
+        let adaptiveIdleSustain = min(0.09, max(sustainNormThreshold, idleNoiseFloorLevel * 1.15 + 0.001))
 
         // AI 播报期间按扬声器实时响度适度抬高起振门槛，拦截扬声器回声同时保留清晰机主打断
         let onsetThresh: Float = aiSpeaking
@@ -2023,6 +2023,9 @@ final class SpeakerVerificationManager: ObservableObject {
             try session.setCategory(.playAndRecord, mode: .videoChat, options: [.allowBluetooth, .defaultToSpeaker])
             try? session.setPreferredSampleRate(48000)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            if session.isInputGainSettable {
+                try? session.setInputGain(1.0)
+            }
 
             let engine = AVAudioEngine()
             let inputNode = engine.inputNode

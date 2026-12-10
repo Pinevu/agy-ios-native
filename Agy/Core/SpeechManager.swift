@@ -284,8 +284,12 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
+            // 改用 .default 模式（禁用原 .measurement 模式，因 .measurement 会关闭硬件 AGC 与前置增益导致收音极小）
+            try session.setCategory(.playAndRecord, mode: .default, options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            if session.isInputGainSettable {
+                try? session.setInputGain(1.0)
+            }
 
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
@@ -297,11 +301,11 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             levels = Array(repeating: 0.14, count: 32)
 
             let inputNode = audioEngine.inputNode
-            let format = inputNode.outputFormat(forBus: 0)
             inputNode.removeTap(onBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-                request.append(buffer)
-                let amp = Self.rmsLevel(from: buffer)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+                let processed = Self.boostQuietSpeechBufferIfNeeded(buffer)
+                request.append(processed)
+                let amp = Self.rmsLevel(from: processed)
                 Task { @MainActor [weak self] in
                     guard let self, self.isRecording else { return }
                     self.levels.removeFirst()
@@ -367,8 +371,11 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.duckOthers, .defaultToSpeaker])
+            try session.setCategory(.playAndRecord, mode: .default, options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            if session.isInputGainSettable {
+                try? session.setInputGain(1.0)
+            }
 
             let fileURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("agy_stt_\(UUID().uuidString).m4a")
@@ -377,10 +384,11 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 AVSampleRateKey: 16000,
                 AVNumberOfChannelsKey: 1,
                 AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-                AVEncoderBitRateKey: 32000
+                AVEncoderBitRateKey: 48000
             ]
             let recorder = try AVAudioRecorder(url: fileURL, settings: settings)
             recorder.isMeteringEnabled = true
+            recorder.prepareToRecord()
             guard recorder.record() else {
                 errorMessage = "无法启动音频录制"
                 return
@@ -551,8 +559,11 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         stopRecordingInternal(discardCustomFile: true)
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.duckOthers, .defaultToSpeaker])
+            try session.setCategory(.playAndRecord, mode: .default, options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            if session.isInputGainSettable {
+                try? session.setInputGain(1.0)
+            }
 
             let fileURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("agy_stt_test_\(UUID().uuidString).m4a")
@@ -561,10 +572,11 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 AVSampleRateKey: 16000,
                 AVNumberOfChannelsKey: 1,
                 AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-                AVEncoderBitRateKey: 32000
+                AVEncoderBitRateKey: 48000
             ]
             let recorder = try AVAudioRecorder(url: fileURL, settings: settings)
             recorder.isMeteringEnabled = true
+            recorder.prepareToRecord()
             guard recorder.record() else { return false }
             audioRecorder = recorder
             recordedAudioURL = fileURL
@@ -679,6 +691,66 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
     }
 
+    private nonisolated static func boostQuietSpeechBufferIfNeeded(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
+        let frames = Int(buffer.frameLength)
+        guard frames > 0,
+              buffer.format.commonFormat == .pcmFormatFloat32,
+              let srcChannels = buffer.floatChannelData else {
+            return buffer
+        }
+        let chCount = max(1, Int(buffer.format.channelCount))
+        let isInterleaved = buffer.format.isInterleaved
+        let sampleStride = isInterleaved ? chCount : 1
+        let ch0 = srcChannels[0]
+        var sumSq: Float = 0
+        var sampled = 0
+        for i in stride(from: 0, to: frames, by: 2) {
+            let v = ch0[i * sampleStride]
+            sumSq += v * v
+            sampled += 1
+        }
+        let rms = sqrt(sumSq / Float(max(1, sampled)))
+        guard rms >= 0.0008, rms < 0.08 else { return buffer }
+        let gain = min(3.5, max(1.0, 0.12 / rms))
+        guard gain > 1.05,
+              let dst = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameCapacity),
+              let dstChannels = dst.floatChannelData else {
+            return buffer
+        }
+        dst.frameLength = buffer.frameLength
+        if isInterleaved {
+            let total = frames * chCount
+            let srcPtr = srcChannels[0]
+            let dstPtr = dstChannels[0]
+            for i in 0..<total {
+                let v = srcPtr[i] * gain
+                if v > 0.82 {
+                    dstPtr[i] = 0.82 + 0.14 * tanhf((v - 0.82) / 0.14)
+                } else if v < -0.82 {
+                    dstPtr[i] = -0.82 + 0.14 * tanhf((v + 0.82) / 0.14)
+                } else {
+                    dstPtr[i] = v
+                }
+            }
+        } else {
+            for ch in 0..<chCount {
+                let srcPtr = srcChannels[ch]
+                let dstPtr = dstChannels[ch]
+                for i in 0..<frames {
+                    let v = srcPtr[i] * gain
+                    if v > 0.82 {
+                        dstPtr[i] = 0.82 + 0.14 * tanhf((v - 0.82) / 0.14)
+                    } else if v < -0.82 {
+                        dstPtr[i] = -0.82 + 0.14 * tanhf((v + 0.82) / 0.14)
+                    } else {
+                        dstPtr[i] = v
+                    }
+                }
+            }
+        }
+        return dst
+    }
+
     private nonisolated static func rmsLevel(from buffer: AVAudioPCMBuffer) -> CGFloat {
         guard let data = buffer.floatChannelData?[0] else { return 0.14 }
         let n = Int(buffer.frameLength)
@@ -720,7 +792,8 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     private func speakWithSystemTTS(cleanedText: String, itemId: UUID) {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+            try session.setCategory(.playback, mode: .default, options: [.duckOthers])
+            try? session.overrideOutputAudioPort(.none)
             try session.setActive(true)
         } catch {}
 
@@ -728,6 +801,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         let hasChinese = cleanedText.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
         utterance.voice = AVSpeechSynthesisVoice(language: hasChinese ? "zh-CN" : "en-US")
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate * 1.05
+        utterance.volume = 1.0
         loadingTTSItemId = nil
         speakingItemId = itemId
         synthesizer.speak(utterance)
@@ -886,6 +960,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     private func playAudioData(_ data: Data, epoch: Int) async throws {
         guard ttsEpoch == epoch else { return }
         let player = try AVAudioPlayer(data: data)
+        player.volume = 1.0
         player.delegate = self
         player.prepareToPlay()
         audioPlayer = player
@@ -904,7 +979,8 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     private static func activatePlaybackSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try session.setCategory(.playback, mode: .default, options: [.duckOthers])
+        try? session.overrideOutputAudioPort(.none)
         try session.setActive(true)
     }
 

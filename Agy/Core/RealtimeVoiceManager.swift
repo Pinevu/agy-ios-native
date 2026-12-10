@@ -50,7 +50,7 @@ struct RealtimeVoiceConfig: Codable, Equatable {
     /// 派发任务给 Antigravity 前先向用户确认（支持口头或屏幕点击确认，默认开启）
     var confirmBeforeDispatch: Bool = true
     var customInstructions: String = ""
-    var vadThreshold: Double = 0.45
+    var vadThreshold: Double = 0.35
     var silenceDurationMs: Int = 300
     var showCaptionsByDefault: Bool = true
     var preferSpeaker: Bool = true
@@ -67,7 +67,7 @@ struct RealtimeVoiceConfig: Codable, Equatable {
         routingMode = try c.decodeIfPresent(RealtimeRoutingMode.self, forKey: .routingMode) ?? .smartBridge
         confirmBeforeDispatch = try c.decodeIfPresent(Bool.self, forKey: .confirmBeforeDispatch) ?? true
         customInstructions = try c.decodeIfPresent(String.self, forKey: .customInstructions) ?? ""
-        vadThreshold = try c.decodeIfPresent(Double.self, forKey: .vadThreshold) ?? 0.45
+        vadThreshold = try c.decodeIfPresent(Double.self, forKey: .vadThreshold) ?? 0.35
         silenceDurationMs = try c.decodeIfPresent(Int.self, forKey: .silenceDurationMs) ?? 300
         showCaptionsByDefault = try c.decodeIfPresent(Bool.self, forKey: .showCaptionsByDefault) ?? true
         preferSpeaker = try c.decodeIfPresent(Bool.self, forKey: .preferSpeaker) ?? true
@@ -373,6 +373,9 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var playbackPlayerNode: AVAudioPlayerNode?
     private var playbackRunning: Bool = false
     private var playbackSpeakerGate: SpeakerVerificationGate?
+    private var playbackIsBuiltInSpeaker: Bool = true
+    private var playbackCurrentGain: Float = 2.4
+    private var lastSpeakerOverrideEnforceAt: CFTimeInterval = 0
 
     private var targetSampleRate: Double = 24000
     private var preferSpeaker: Bool = true
@@ -609,6 +612,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.pcmCarryByte = nil
             if self.scheduledBuffers == 0 {
                 self.hasStartedTurnPlayback = false
+                self.playbackCurrentGain = self.playbackIsBuiltInSpeaker ? 2.4 : 1.35
                 self.prebufferQueue.removeAll(keepingCapacity: true)
                 self.prebufferedFrames = 0
             }
@@ -659,16 +663,56 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 return
             }
             buffer.frameLength = AVAudioFrameCount(frameCount)
-            var sumSq: Float = 0
+            var rawSumSq: Float = 0
             pcmData.withUnsafeBytes { rawBuf in
                 for i in 0..<frameCount {
                     let rawSample = rawBuf.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
                     let v = Float(Int16(littleEndian: rawSample)) / 32768.0
                     floatChannel[i] = v
-                    sumSq += v * v
+                    rawSumSq += v * v
                 }
             }
-            let rms = sqrtf(sumSq / Float(max(1, frameCount)))
+            let rawRms = sqrtf(rawSumSq / Float(max(1, frameCount)))
+
+            // 自适应下行响度补偿 + 平滑斜坡 + tanhf 软限幅：
+            // 补偿 iOS VPIO 通话通道自带的 -10~-15 dB 硬件压幅与单声道进混音器 -3 dB 衰减，
+            // 且在进入 AVAudioPlayerNode 前完成处理，使 VPIO 硬件 AEC 仍拿到线性无削波参考流
+            let targetGain: Float
+            if self.playbackIsBuiltInSpeaker {
+                if rawRms > 0.003 {
+                    targetGain = max(1.5, min(3.6, 0.24 / rawRms))
+                } else {
+                    targetGain = min(self.playbackCurrentGain, 2.2)
+                }
+            } else {
+                if rawRms > 0.003 {
+                    targetGain = max(1.0, min(2.0, 0.16 / rawRms))
+                } else {
+                    targetGain = min(self.playbackCurrentGain, 1.35)
+                }
+            }
+            let prevGain = self.playbackCurrentGain
+            let gainAlpha: Float = (targetGain < prevGain) ? 0.45 : 0.20
+            let nextGain = prevGain + (targetGain - prevGain) * gainAlpha
+            self.playbackCurrentGain = nextGain
+
+            let step = (nextGain - prevGain) / Float(max(1, frameCount))
+            var boostedSumSq: Float = 0
+            for i in 0..<frameCount {
+                let g = prevGain + step * Float(i)
+                let v = floatChannel[i] * g
+                let out: Float
+                if v > 0.78 {
+                    out = 0.78 + 0.16 * tanhf((v - 0.78) / 0.16)
+                } else if v < -0.78 {
+                    out = -0.78 + 0.16 * tanhf((v + 0.78) / 0.16)
+                } else {
+                    out = v
+                }
+                floatChannel[i] = out
+                boostedSumSq += out * out
+            }
+            let rms = sqrtf(boostedSumSq / Float(max(1, frameCount)))
             let normLevel = min(1.0, max(0.0, rms * 3.8))
             // 首包一入队即激活回声保护窗（消除 40ms 预缓冲缝隙导致首字回声泄漏）；真正播报期间由 scheduleOneBufferLocked 按实时播音进度刷新 RMS
             self.setAssistantPlaybackActive(true)
@@ -881,12 +925,19 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private func applyOutputPortLocked() {
         let session = AVAudioSession.sharedInstance()
         let extName = externalRouteDisplayNameLocked()
-        isUsingBuiltInSpeaker = (extName == nil && preferSpeaker)
+        let speakerHandsFree = (extName == nil && preferSpeaker)
+        isUsingBuiltInSpeaker = speakerHandsFree
+        playbackQueue.async { [weak self] in
+            self?.playbackIsBuiltInSpeaker = speakerHandsFree
+        }
         onRouteChanged?(extName)
         if extName == nil {
             try? session.overrideOutputAudioPort(preferSpeaker ? .speaker : .none)
         } else {
             try? session.overrideOutputAudioPort(.none)
+        }
+        if session.isInputGainSettable {
+            try? session.setInputGain(1.0)
         }
     }
 
@@ -927,8 +978,15 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             if actualSpeakerHandsFree != initialSpeakerHandsFree || actualHasExt != hadExtBeforeActivate {
                 try? session.setPreferredSampleRate(actualHasExt ? targetSampleRate : 48000)
             }
-            if actualHasExt || !actualSpeakerHandsFree {
+            if actualSpeakerHandsFree {
+                // 显式强制路由至内置底部扬声器，防止 iOS .playAndRecord / VPIO 默认退回听筒导致外放音量极小
+                try? session.overrideOutputAudioPort(.speaker)
+            } else {
                 try? session.overrideOutputAudioPort(.none)
+            }
+            // 将硬件麦克风前置增益拉满至 1.0，防止音频模式切换后遗留低硬件输入增益
+            if session.isInputGainSettable {
+                try? session.setInputGain(1.0)
             }
             isUsingBuiltInSpeaker = actualSpeakerHandsFree
             onRouteChanged?(actualExtName)
@@ -974,6 +1032,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             }
 
             eng.attach(player)
+            player.volume = 1.0
+            mainMixer.outputVolume = 1.0
             eng.connect(player, to: mainMixer, format: floatFmt)
             eng.connect(mainMixer, to: outputNode, format: nil)
 
@@ -1022,6 +1082,17 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 onAudioError?("音频引擎未能进入运行态")
                 return
             }
+            // 关键修复：iOS 17/18 上开启双节点 VPIO 并 start() 后，系统可能将输出偷偷切回听筒，
+            // 启动后立即复检并强制重申 .speaker 外放端口与满额硬件输入增益
+            if actualSpeakerHandsFree {
+                let currentOut = session.currentRoute.outputs.first?.portType
+                if currentOut != .builtInSpeaker {
+                    try? session.overrideOutputAudioPort(.speaker)
+                }
+            }
+            if session.isInputGainSettable {
+                try? session.setInputGain(1.0)
+            }
             player.play()
             engine = eng
             playerNode = player
@@ -1030,6 +1101,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 self.playbackEngine = eng
                 self.playbackPlayerNode = player
                 self.playbackFloatFormat = floatFmt
+                self.playbackIsBuiltInSpeaker = actualSpeakerHandsFree
+                self.playbackCurrentGain = actualSpeakerHandsFree ? 2.4 : 1.35
                 self.playbackRunning = true
             }
             setPlaybackAcceptingInput(true)
@@ -1180,14 +1253,14 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     }
 
                     var isStationaryNoise = false
-                    if self.agcWarmupFrames <= 10 {
+                    if self.agcWarmupFrames <= 4 {
                         let sortedWarmup = self.agcRecentRMSWindow.sorted()
                         let p25 = sortedWarmup[max(0, (sortedWarmup.count * 25) / 100)]
-                        self.agcNoiseFloorRMS = max(0.0004, min(0.06, p25))
+                        self.agcNoiseFloorRMS = max(0.0003, min(0.015, p25))
                     } else if rawRMS < self.agcNoiseFloorRMS {
                         self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * 0.85 + rawRMS * 0.15
-                    } else if rawRMS < self.agcNoiseFloorRMS * 1.85 {
-                        self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * 0.985 + rawRMS * 0.015
+                    } else if rawRMS < self.agcNoiseFloorRMS * 1.60 {
+                        self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * 0.99 + rawRMS * 0.01
                     }
 
                     if self.agcRecentRMSWindow.count >= 32 {
@@ -1195,25 +1268,28 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                         let p15 = sorted[max(0, (sorted.count * 15) / 100)]
                         let p25 = sorted[max(0, (sorted.count * 25) / 100)]
                         let p85 = sorted[min(sorted.count - 1, (sorted.count * 85) / 100)]
-                        if p85 <= max(p15 * 1.60, p15 + 0.0025) && p25 < 0.08 {
+                        // 仅严格平坦的环境稳态底噪才触发底噪追踪，绝不把柔和/远场人声误判为底噪而关闭增益
+                        if p85 <= (p15 * 1.25 + 0.0008) && p25 < 0.015 {
                             isStationaryNoise = true
                             if p25 > self.agcNoiseFloorRMS {
-                                self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * 0.80 + p25 * 0.20
+                                self.agcNoiseFloorRMS = self.agcNoiseFloorRMS * 0.85 + p25 * 0.15
                             }
                         }
                     }
-                    self.agcNoiseFloorRMS = max(0.0004, min(0.08, self.agcNoiseFloorRMS))
+                    self.agcNoiseFloorRMS = max(0.0003, min(0.015, self.agcNoiseFloorRMS))
 
-                    let speechTriggerRMS = max(0.0022, self.agcNoiseFloorRMS * 2.0 + 0.0008)
+                    let speechTriggerRMS = max(0.0010, self.agcNoiseFloorRMS * 1.40 + 0.0003)
                     let targetGain: Float
-                    if self.agcWarmupFrames <= 10 || isStationaryNoise || rawRMS < speechTriggerRMS {
+                    if self.agcWarmupFrames <= 4 || isStationaryNoise || rawRMS < speechTriggerRMS {
                         targetGain = 1.0
                     } else {
-                        let maxAllowedGain = max(1.0, min(5.0, 0.045 / max(self.agcNoiseFloorRMS, 0.002)))
-                        let desired = 0.085 / max(rawRMS, 0.0015)
+                        // 提高正常/轻声远场拾音灵敏度：目标 RMS 提升至 0.16（约 -16 dBFS），最大增益放宽至 8.0x (+18 dB)
+                        let maxAllowedGain = max(2.0, min(8.0, 0.10 / max(self.agcNoiseFloorRMS, 0.0015)))
+                        let desired = 0.16 / max(rawRMS, 0.0012)
                         targetGain = max(1.0, min(maxAllowedGain, desired))
                     }
-                    let alpha: Float = (targetGain < self.agcCurrentGain) ? 0.45 : 0.25
+                    // 快攻慢放（Attack 0.65 / Release 0.12）：开口首音节 20~40ms 内即拉升至目标响度，字间短停顿不骤降
+                    let alpha: Float = (targetGain > self.agcCurrentGain) ? 0.65 : 0.12
                     self.agcCurrentGain += (targetGain - self.agcCurrentGain) * alpha
                 }
 
@@ -1223,10 +1299,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     for i in 0..<inFrames {
                         let g = prevGain + step * Float(i)
                         let v = inPtr[i] * g
-                        if v > 0.82 {
-                            inPtr[i] = 0.82 + 0.16 * tanhf((v - 0.82) / 0.16)
-                        } else if v < -0.82 {
-                            inPtr[i] = -0.82 + 0.16 * tanhf((v + 0.82) / 0.16)
+                        if v > 0.84 {
+                            inPtr[i] = 0.84 + 0.14 * tanhf((v - 0.84) / 0.14)
+                        } else if v < -0.84 {
+                            inPtr[i] = -0.84 + 0.14 * tanhf((v + 0.84) / 0.14)
                         } else {
                             inPtr[i] = v
                         }
@@ -1293,9 +1369,9 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     }
                     if !voiceprintOn {
                         // 关闭声纹门禁时的内置扬声器外放回声门控：
-                        // 播报及 450ms 房间余音期间屏蔽残余扬声器回声，仅当用户明显高声连续打断（>=150ms）才放行上行
+                        // 播报及 450ms 房间余音期间屏蔽残余扬声器回声，保留自然开口打断（>=150ms）
                         let curRaw = rawChunkRMS ?? rms
-                        let bargeInThresh = max(0.095, echoState.playbackRMS * 0.85)
+                        let bargeInThresh = max(0.065, echoState.playbackRMS * 0.60)
                         if !self.echoGateBargeInUnlocked {
                             if curRaw >= bargeInThresh {
                                 self.echoGateBargeInStreak += 1
@@ -1415,6 +1491,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         engine = nil
 
         if deactivateSession {
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
@@ -1454,8 +1531,24 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 self.queue.async {
                     guard self.isRunning, !self.isConfiguringEngine, !self.isInterrupted else { return }
                     let extName = self.externalRouteDisplayNameLocked()
-                    self.isUsingBuiltInSpeaker = (extName == nil && self.preferSpeaker)
+                    let speakerHandsFree = (extName == nil && self.preferSpeaker)
+                    self.isUsingBuiltInSpeaker = speakerHandsFree
+                    self.playbackQueue.async { [weak self] in
+                        self?.playbackIsBuiltInSpeaker = speakerHandsFree
+                    }
                     self.onRouteChanged?(extName)
+                    // 若未接外设且偏好外放但系统路由滑落回听筒，温和重申外放路由（带 0.6s 冷却防循环）
+                    let session = AVAudioSession.sharedInstance()
+                    if speakerHandsFree && session.currentRoute.outputs.first?.portType != .builtInSpeaker {
+                        let now = CACurrentMediaTime()
+                        if now - self.lastSpeakerOverrideEnforceAt >= 0.6 {
+                            self.lastSpeakerOverrideEnforceAt = now
+                            try? session.overrideOutputAudioPort(.speaker)
+                        }
+                    }
+                    if session.isInputGainSettable {
+                        try? session.setInputGain(1.0)
+                    }
                     // 仅在真实物理外设插拔时合并重启，绝不监听 .categoryChange（否则 setCategory 会自我触发 150ms 死循环）
                     if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
                         self.scheduleCoalescedRestartLocked(after: 0.2)

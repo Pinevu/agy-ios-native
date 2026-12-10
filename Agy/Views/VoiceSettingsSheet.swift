@@ -599,7 +599,7 @@ struct VoiceSettingsSheet: View {
                     }
                     Slider(value: $liveDraft.vadThreshold, in: 0.20...0.95, step: 0.05)
                         .onChange(of: liveDraft.vadThreshold) { _ in dirty = true }
-                    Text("越低越灵敏（推荐 0.40~0.50，支持正常距离免提说话）")
+                    Text("越低越灵敏（推荐 0.30~0.45，支持正常距离免提说话）")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
