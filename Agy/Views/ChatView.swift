@@ -444,6 +444,11 @@ struct ChatView: View {
                                 .frame(maxWidth: readingMaxWidth)
                                 .frame(maxWidth: .infinity)
                         }
+                        ChatMusicMiniBar {
+                            openChatSubpage(.music)
+                        }
+                        .frame(maxWidth: readingMaxWidth)
+                        .frame(maxWidth: .infinity)
                         composer(readingMaxWidth: readingMaxWidth)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -533,6 +538,8 @@ struct ChatView: View {
                             VoiceSettingsSheet(onClose: closeSlide)
                         case .usage:
                             QuotaSheet(onClose: closeSlide)
+                        case .music:
+                            MusicPlayerView(onClose: closeSlide)
                         }
                     }
                     .id(page)
@@ -1158,6 +1165,8 @@ struct ChatView: View {
             openChatSubpage(.memory)
         case .quota:
             openChatSubpage(.usage)
+        case .music:
+            openChatSubpage(.music)
         case .importFile(let fileURL):
             importPickedURLs([fileURL], moveIfInTemporaryInbox: false)
         }
@@ -1370,6 +1379,12 @@ struct ChatView: View {
                         presentLiveVoice(fromMenu: true)
                     } label: {
                         Label("实时语音对话 (Live)", systemImage: "waveform.and.mic")
+                    }
+
+                    Button {
+                        openChatSubpage(.music)
+                    } label: {
+                        Label("音乐播放器", systemImage: "music.note.list")
                     }
 
                     Button {

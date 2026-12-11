@@ -1,0 +1,1304 @@
+import Foundation
+import AVFoundation
+import MediaPlayer
+import UIKit
+
+/// YouTube Music 风格内置音乐播放管理器
+/// 底层采用原生 AVFoundation (AVPlayer) + MediaPlayer (锁屏/控制中心/灵动岛/耳机线控)，零第三方音频库依赖
+@MainActor
+final class MusicPlayerManager: ObservableObject {
+    static let shared = MusicPlayerManager()
+
+    // MARK: - 播放状态
+
+    @Published var currentTrack: MusicTrack?
+    @Published var queue: [MusicTrack] = []
+    @Published var currentIndex: Int = 0
+    @Published var isPlaying: Bool = false
+    @Published var isBuffering: Bool = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var bufferedTime: Double = 0
+    @Published var repeatMode: MusicRepeatMode = .all
+    @Published var isShuffled: Bool = false
+    @Published var playbackError: String?
+    @Published var isFullPlayerPresented: Bool = false
+
+    // MARK: - 歌词状态
+
+    @Published var lyricsState: MusicLyricsState = .idle
+    @Published var activeLyricIndex: Int? = nil
+
+    // MARK: - 发现页、搜索、歌单、收藏与历史
+
+    @Published var quickPicks: [MusicTrack] = []
+    @Published var featuredPlaylists: [MusicPlaylist] = []
+    @Published var audiusPlaylists: [MusicPlaylist] = []
+    @Published var deezerPlaylists: [MusicPlaylist] = []
+    @Published var isLoadingHome: Bool = false
+    @Published var homeError: String?
+
+    @Published var searchQuery: String = ""
+    @Published var searchFilter: MusicSearchFilter = .all
+    @Published var searchResults: [MusicTrack] = []
+    @Published var isSearching: Bool = false
+    @Published var searchError: String?
+    @Published var recentSearches: [String] = []
+
+    @Published var history: [MusicHistoryEntry] = []
+    @Published var likedTracks: [MusicTrack] = []
+    @Published var customPlaylists: [MusicPlaylist] = []
+
+    // MARK: - 内部播放器与缓存
+
+    private var player: AVPlayer?
+    private var timeObserver: Any?
+    private var itemStatusObs: NSKeyValueObservation?
+    private var timeControlStatusObs: NSKeyValueObservation?
+    private var endObserver: NSObjectProtocol?
+    private var failObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
+
+    private var isScrubbing: Bool = false
+    private var lyricsTask: Task<Void, Never>?
+    private var artworkTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    private var lyricsCache: [String: MusicLyricsState] = [:]
+    private var playlistTracksCache: [String: [MusicTrack]] = [:]
+    private var currentNowPlayingArtwork: MPMediaItemArtwork?
+
+    private let catalog = MusicCatalogService()
+
+    // 持久化键
+    private let kHistoryKey = "agy.music.history.v1"
+    private let kLikedKey = "agy.music.liked.v1"
+    private let kPlaylistsKey = "agy.music.customPlaylists.v1"
+    private let kRecentSearchKey = "agy.music.recentSearches.v1"
+    private let kRepeatModeKey = "agy.music.repeatMode.v1"
+    private let kShuffleKey = "agy.music.shuffle.v1"
+
+    private init() {
+        loadPersistedState()
+        setupRemoteCommandCenter()
+        setupAudioSessionObservers()
+        seedCuratedPlaylists()
+    }
+
+    // MARK: - 首页发现内容加载
+
+    func loadHomeIfNeeded(force: Bool = false) async {
+        if !force && !quickPicks.isEmpty { return }
+        guard !isLoadingHome else { return }
+        isLoadingHome = true
+        homeError = nil
+        defer { isLoadingHome = false }
+
+        async let audiusTracksTask = catalog.fetchAudiusTrendingTracks(limit: 16)
+        async let deezerTracksTask = catalog.fetchDeezerChartTracks(limit: 12)
+        async let audiusPlTask = catalog.fetchAudiusTrendingPlaylists(limit: 8)
+        async let deezerPlTask = catalog.fetchDeezerChartPlaylists(limit: 8)
+
+        let (aTracks, dTracks, aPls, dPls) = await (audiusTracksTask, deezerTracksTask, audiusPlTask, deezerPlTask)
+
+        var mergedPicks: [MusicTrack] = []
+        let maxCount = max(aTracks.count, dTracks.count)
+        for i in 0..<maxCount {
+            if i < aTracks.count { mergedPicks.append(aTracks[i]) }
+            if i < dTracks.count { mergedPicks.append(dTracks[i]) }
+        }
+        if !mergedPicks.isEmpty {
+            quickPicks = mergedPicks
+        } else if quickPicks.isEmpty {
+            homeError = "暂时无法拉取在线榜单，请检查网络或下拉重试"
+        }
+
+        if !aPls.isEmpty {
+            audiusPlaylists = aPls
+        }
+        if !dPls.isEmpty {
+            deezerPlaylists = dPls
+        }
+    }
+
+    private func seedCuratedPlaylists() {
+        featuredPlaylists = [
+            MusicPlaylist(
+                id: "curated-mandopop",
+                title: "华语流行精选",
+                subtitle: "周杰伦 · 林俊杰 · 陈奕迅 · 邓紫棋",
+                curator: "Antigravity 精选",
+                kind: .curatedSearch,
+                searchQueries: ["周杰伦 晴天", "林俊杰 江南", "陈奕迅 十年", "邓紫棋 光年之外", "周杰伦 稻香", "毛不易 消愁"],
+                trackCount: 18,
+                accentHex: "#D93025"
+            ),
+            MusicPlaylist(
+                id: "curated-lofi",
+                title: "深夜专注 · Lo-Fi & Chill",
+                subtitle: "适合写代码、夜读与放空的完整曲目",
+                curator: "Audius 完整流",
+                kind: .curatedSearch,
+                searchQueries: ["audius:lofi chill", "audius:ambient study"],
+                trackCount: 20,
+                accentHex: "#4F46E5"
+            ),
+            MusicPlaylist(
+                id: "curated-electronic",
+                title: "霓虹律动 · Synth & Electronic",
+                subtitle: "夜行驾驶与节奏感电子完整原声",
+                curator: "Audius 完整流",
+                kind: .curatedSearch,
+                searchQueries: ["audius:synthwave", "audius:electronic chill"],
+                trackCount: 20,
+                accentHex: "#0891B2"
+            ),
+            MusicPlaylist(
+                id: "curated-global",
+                title: "欧美金曲热播",
+                subtitle: "Coldplay · Taylor Swift · The Weeknd · Adele",
+                curator: "Antigravity 精选",
+                kind: .curatedSearch,
+                searchQueries: ["Coldplay Viva La Vida", "The Weeknd Blinding Lights", "Taylor Swift Cruel Summer", "Adele Easy On Me"],
+                trackCount: 16,
+                accentHex: "#EA580C"
+            )
+        ]
+    }
+
+    // MARK: - 歌单曲目拉取
+
+    func fetchTracks(for playlist: MusicPlaylist, force: Bool = false) async -> [MusicTrack] {
+        if playlist.kind == .userCustom {
+            return customPlaylists.first(where: { $0.id == playlist.id })?.tracks ?? playlist.tracks
+        }
+        if !force, let cached = playlistTracksCache[playlist.id], !cached.isEmpty {
+            return cached
+        }
+        var fetched: [MusicTrack] = []
+        switch playlist.kind {
+        case .audiusRemote:
+            if let rid = playlist.remoteId {
+                fetched = await catalog.fetchAudiusPlaylistTracks(playlistId: rid)
+            }
+        case .deezerRemote:
+            if let rid = playlist.remoteId {
+                fetched = await catalog.fetchDeezerPlaylistTracks(playlistId: rid)
+            }
+        case .curatedSearch:
+            let queries = playlist.searchQueries ?? [playlist.title]
+            var seen = Set<String>()
+            for q in queries {
+                let batch: [MusicTrack]
+                if q.hasPrefix("audius:") {
+                    let kw = String(q.dropFirst("audius:".count))
+                    batch = await catalog.searchAudius(query: kw, limit: 12)
+                } else {
+                    batch = await catalog.searchITunes(query: q, limit: 4)
+                }
+                for item in batch where !seen.contains(item.id) {
+                    seen.insert(item.id)
+                    fetched.append(item)
+                }
+            }
+        case .userCustom:
+            fetched = playlist.tracks
+        }
+
+        if !fetched.isEmpty {
+            playlistTracksCache[playlist.id] = fetched
+        }
+        return fetched
+    }
+
+    // MARK: - 搜索
+
+    func performSearch(query rawQuery: String? = nil) {
+        let q = (rawQuery ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+        searchQuery = q
+        searchTask?.cancel()
+
+        guard !q.isEmpty else {
+            searchResults = []
+            searchError = nil
+            isSearching = false
+            return
+        }
+
+        addRecentSearch(q)
+        isSearching = true
+        searchError = nil
+        let filter = searchFilter
+
+        searchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let results = await self.catalog.search(query: q, filter: filter)
+            guard !Task.isCancelled else { return }
+            self.isSearching = false
+            self.searchResults = results
+            if results.isEmpty {
+                self.searchError = "未找到「\(q)」相关可播放曲目，可以换个关键词或音源试试"
+            }
+        }
+    }
+
+    func removeRecentSearch(_ q: String) {
+        recentSearches.removeAll { $0 == q }
+        savePersistedState()
+    }
+
+    func clearRecentSearches() {
+        recentSearches.removeAll()
+        savePersistedState()
+    }
+
+    private func addRecentSearch(_ q: String) {
+        recentSearches.removeAll { $0.caseInsensitiveCompare(q) == .orderedSame }
+        recentSearches.insert(q, at: 0)
+        if recentSearches.count > 15 {
+            recentSearches = Array(recentSearches.prefix(15))
+        }
+        savePersistedState()
+    }
+
+    // MARK: - 核心播放控制
+
+    func play(track: MusicTrack, inQueue newQueue: [MusicTrack]? = nil) {
+        if RealtimeVoiceManager.shared.isCallOngoing {
+            playbackError = "实时语音通话进行中，请先挂断后再播放音乐"
+            return
+        }
+
+        if let newQueue, !newQueue.isEmpty {
+            if let idx = newQueue.firstIndex(where: { $0.id == track.id }) {
+                queue = newQueue
+                currentIndex = idx
+            } else {
+                queue = [track] + newQueue
+                currentIndex = 0
+            }
+        } else if let idx = queue.firstIndex(where: { $0.id == track.id }) {
+            currentIndex = idx
+        } else {
+            queue.insert(track, at: 0)
+            currentIndex = 0
+        }
+
+        startPlayingCurrentTrack()
+    }
+
+    func playPlaylist(_ tracks: [MusicTrack], shuffle: Bool = false) {
+        guard !tracks.isEmpty else { return }
+        isShuffled = shuffle
+        savePersistedState()
+        let ordered = shuffle ? tracks.shuffled() : tracks
+        play(track: ordered[0], inQueue: ordered)
+    }
+
+    func playNextInQueue(_ track: MusicTrack) {
+        if queue.isEmpty || currentTrack == nil {
+            play(track: track, inQueue: [track])
+            return
+        }
+        let insertIdx = min(currentIndex + 1, queue.count)
+        queue.insert(track, at: insertIdx)
+    }
+
+    func appendToQueue(_ track: MusicTrack) {
+        if queue.isEmpty || currentTrack == nil {
+            play(track: track, inQueue: [track])
+            return
+        }
+        queue.append(track)
+    }
+
+    func removeFromQueue(at index: Int) {
+        guard queue.indices.contains(index) else { return }
+        if index == currentIndex {
+            queue.remove(at: index)
+            if queue.isEmpty {
+                stop()
+            } else {
+                currentIndex = min(index, queue.count - 1)
+                startPlayingCurrentTrack()
+            }
+        } else {
+            queue.remove(at: index)
+            if index < currentIndex {
+                currentIndex -= 1
+            }
+        }
+    }
+
+    func togglePlayPause() {
+        if isPlaying {
+            pause()
+        } else {
+            resume()
+        }
+    }
+
+    func pause() {
+        player?.pause()
+        isPlaying = false
+        updateNowPlayingPlaybackState()
+    }
+
+    func resume() {
+        guard currentTrack != nil else { return }
+        if RealtimeVoiceManager.shared.isCallOngoing {
+            playbackError = "实时语音通话进行中，请先挂断后再播放音乐"
+            return
+        }
+        if player == nil {
+            startPlayingCurrentTrack()
+            return
+        }
+        configurePlaybackAudioSession()
+        SpeechManager.shared.stopSpeaking()
+        if duration > 0 && currentTime >= max(0, duration - 0.5) {
+            seek(to: 0)
+        }
+        player?.play()
+        isPlaying = true
+        updateNowPlayingPlaybackState()
+    }
+
+    func stop() {
+        cleanupPlayer()
+        currentTrack = nil
+        isPlaying = false
+        isBuffering = false
+        currentTime = 0
+        duration = 0
+        bufferedTime = 0
+        lyricsState = .idle
+        activeLyricIndex = nil
+        playbackError = nil
+        isFullPlayerPresented = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    /// 供实时语音 / 听写 / 朗读启动时自动让出音频会话，避免 AVAudioSession 抢占冲突
+    func pauseForVoiceActivity() {
+        guard isPlaying || isBuffering else { return }
+        player?.pause()
+        isPlaying = false
+        isBuffering = false
+        updateNowPlayingPlaybackState()
+    }
+
+    func nextTrack(userInitiated: Bool = true) {
+        guard !queue.isEmpty else { return }
+        if !userInitiated && repeatMode == .one {
+            seek(to: 0)
+            player?.play()
+            isPlaying = true
+            updateNowPlayingPlaybackState()
+            return
+        }
+
+        if isShuffled && queue.count > 1 {
+            var nextIdx = Int.random(in: 0..<queue.count)
+            if nextIdx == currentIndex {
+                nextIdx = (currentIndex + 1) % queue.count
+            }
+            currentIndex = nextIdx
+            startPlayingCurrentTrack()
+            return
+        }
+
+        if currentIndex + 1 < queue.count {
+            currentIndex += 1
+            startPlayingCurrentTrack()
+        } else if repeatMode == .all || userInitiated {
+            currentIndex = 0
+            startPlayingCurrentTrack()
+        } else {
+            pause()
+            seek(to: 0)
+        }
+    }
+
+    func previousTrack() {
+        guard !queue.isEmpty else { return }
+        if currentTime > 3.0 {
+            seek(to: 0)
+            return
+        }
+        if currentIndex > 0 {
+            currentIndex -= 1
+        } else {
+            currentIndex = queue.count - 1
+        }
+        startPlayingCurrentTrack()
+    }
+
+    func cycleRepeatMode() {
+        repeatMode = repeatMode.next
+        savePersistedState()
+    }
+
+    func toggleShuffle() {
+        isShuffled.toggle()
+        savePersistedState()
+    }
+
+    // MARK: - 进度条拖动控制
+
+    func beginScrubbing() {
+        isScrubbing = true
+    }
+
+    func updateScrubbing(to seconds: Double) {
+        let clamped = max(0, min(seconds, max(duration, 1)))
+        currentTime = clamped
+        syncActiveLyricLine(at: clamped)
+    }
+
+    func endScrubbing(at seconds: Double) {
+        isScrubbing = false
+        seek(to: seconds)
+    }
+
+    func seek(to seconds: Double) {
+        guard let player else { return }
+        let clamped = max(0, min(seconds, max(duration, 1)))
+        let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        currentTime = clamped
+        syncActiveLyricLine(at: clamped)
+        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateNowPlayingPlaybackState()
+            }
+        }
+    }
+
+    // MARK: - 收藏、历史与自定义歌单管理
+
+    func isLiked(_ track: MusicTrack) -> Bool {
+        likedTracks.contains(where: { $0.id == track.id })
+    }
+
+    func toggleLike(_ track: MusicTrack) {
+        if let idx = likedTracks.firstIndex(where: { $0.id == track.id }) {
+            likedTracks.remove(at: idx)
+        } else {
+            likedTracks.insert(track, at: 0)
+        }
+        savePersistedState()
+    }
+
+    func clearHistory() {
+        history.removeAll()
+        savePersistedState()
+    }
+
+    func removeHistoryEntry(id: String) {
+        history.removeAll { $0.id == id }
+        savePersistedState()
+    }
+
+    @discardableResult
+    func createCustomPlaylist(title: String, subtitle: String = "") -> MusicPlaylist {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pl = MusicPlaylist(
+            id: "user-\(UUID().uuidString)",
+            title: cleanTitle.isEmpty ? "新建歌单" : cleanTitle,
+            subtitle: subtitle.trimmingCharacters(in: .whitespacesAndNewlines),
+            curator: "我的歌单",
+            kind: .userCustom,
+            trackCount: 0,
+            tracks: []
+        )
+        customPlaylists.insert(pl, at: 0)
+        savePersistedState()
+        return pl
+    }
+
+    func deleteCustomPlaylist(id: String) {
+        customPlaylists.removeAll { $0.id == id }
+        savePersistedState()
+    }
+
+    func addTrack(_ track: MusicTrack, toCustomPlaylistId playlistId: String) {
+        guard let idx = customPlaylists.firstIndex(where: { $0.id == playlistId }) else { return }
+        if !customPlaylists[idx].tracks.contains(where: { $0.id == track.id }) {
+            customPlaylists[idx].tracks.insert(track, at: 0)
+            customPlaylists[idx].trackCount = customPlaylists[idx].tracks.count
+            if customPlaylists[idx].artworkURL == nil {
+                customPlaylists[idx].artworkURL = track.artworkURL
+            }
+            savePersistedState()
+        }
+    }
+
+    func removeTrack(trackId: String, fromCustomPlaylistId playlistId: String) {
+        guard let idx = customPlaylists.firstIndex(where: { $0.id == playlistId }) else { return }
+        customPlaylists[idx].tracks.removeAll { $0.id == trackId }
+        customPlaylists[idx].trackCount = customPlaylists[idx].tracks.count
+        savePersistedState()
+    }
+
+    func addAndPlayCustomStream(title: String, artist: String, urlString: String) -> Bool {
+        let cleanURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let u = URL(string: cleanURL), let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            playbackError = "请输入有效的 http:// 或 https:// 音频链接"
+            return false
+        }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let track = MusicTrack(
+            id: "custom-\(UUID().uuidString)",
+            title: cleanTitle.isEmpty ? (u.lastPathComponent.isEmpty ? "自定义音频流" : u.lastPathComponent) : cleanTitle,
+            artist: cleanArtist.isEmpty ? (u.host ?? "自定义流媒体") : cleanArtist,
+            album: "自定义流媒体",
+            artworkURL: nil,
+            streamURL: cleanURL,
+            duration: 0,
+            source: .custom,
+            isPreview: false
+        )
+        play(track: track, inQueue: [track] + queue)
+        return true
+    }
+
+    // MARK: - 内部播放启动与观察
+
+    private func startPlayingCurrentTrack() {
+        guard queue.indices.contains(currentIndex) else { return }
+        let track = queue[currentIndex]
+        guard let url = URL(string: track.streamURL) else {
+            playbackError = "无效的音频播放地址"
+            return
+        }
+
+        cleanupPlayer()
+        SpeechManager.shared.stopSpeaking()
+        configurePlaybackAudioSession()
+
+        currentTrack = track
+        playbackError = nil
+        currentTime = 0
+        duration = track.duration
+        bufferedTime = 0
+        isBuffering = true
+        isPlaying = true
+        currentNowPlayingArtwork = nil
+
+        recordHistory(track)
+        loadLyrics(for: track)
+        updateNowPlayingMetadata(for: track)
+
+        let asset = AVURLAsset(url: url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": "AntigravityMusic/1.0 (iOS)"]
+        ])
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 6.0
+
+        let avPlayer = AVPlayer(playerItem: item)
+        avPlayer.automaticallyWaitsToMinimizeStalling = true
+        self.player = avPlayer
+
+        itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch observedItem.status {
+                case .readyToPlay:
+                    let durSec = observedItem.duration.seconds
+                    if durSec.isFinite && durSec > 0 {
+                        self.duration = durSec
+                        self.updateNowPlayingPlaybackState()
+                    }
+                    self.isBuffering = false
+                case .failed:
+                    self.isBuffering = false
+                    self.isPlaying = false
+                    self.playbackError = observedItem.error?.localizedDescription ?? "音频加载失败，请切换曲目或检查网络"
+                    self.updateNowPlayingPlaybackState()
+                case .unknown:
+                    break
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        timeControlStatusObs = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch p.timeControlStatus {
+                case .waitingToPlayAtSpecifiedRate:
+                    self.isBuffering = true
+                case .playing:
+                    self.isBuffering = false
+                    self.isPlaying = true
+                    self.updateNowPlayingPlaybackState()
+                case .paused:
+                    self.isBuffering = false
+                    self.isPlaying = false
+                    self.updateNowPlayingPlaybackState()
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.nextTrack(userInitiated: false)
+            }
+        }
+
+        failObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor [weak self] in
+                self?.isBuffering = false
+                self?.isPlaying = false
+                self?.playbackError = err?.localizedDescription ?? "音频流中断"
+            }
+        }
+
+        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isScrubbing else { return }
+                let sec = cmTime.seconds
+                if sec.isFinite && sec >= 0 {
+                    self.currentTime = sec
+                    self.syncActiveLyricLine(at: sec)
+                }
+                if let currentItem = self.player?.currentItem {
+                    let durSec = currentItem.duration.seconds
+                    if durSec.isFinite && durSec > 0 && abs(self.duration - durSec) > 0.3 {
+                        self.duration = durSec
+                    }
+                    if let range = currentItem.loadedTimeRanges.first?.timeRangeValue {
+                        let end = CMTimeGetSeconds(range.start) + CMTimeGetSeconds(range.duration)
+                        if end.isFinite && end >= 0 {
+                            self.bufferedTime = end
+                        }
+                    }
+                }
+            }
+        }
+
+        avPlayer.play()
+    }
+
+    private func cleanupPlayer() {
+        if let obs = timeObserver, let p = player {
+            p.removeTimeObserver(obs)
+        }
+        timeObserver = nil
+        itemStatusObs?.invalidate()
+        itemStatusObs = nil
+        timeControlStatusObs?.invalidate()
+        timeControlStatusObs = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        if let failObserver {
+            NotificationCenter.default.removeObserver(failObserver)
+            self.failObserver = nil
+        }
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
+    }
+
+    // MARK: - 歌词加载与实时同步
+
+    func reloadLyrics() {
+        guard let track = currentTrack else { return }
+        lyricsCache.removeValue(forKey: track.id)
+        loadLyrics(for: track)
+    }
+
+    private func loadLyrics(for track: MusicTrack) {
+        lyricsTask?.cancel()
+        activeLyricIndex = nil
+
+        if let cached = lyricsCache[track.id] {
+            lyricsState = cached
+            syncActiveLyricLine(at: currentTime)
+            return
+        }
+
+        lyricsState = .loading
+        lyricsTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let state = await self.catalog.fetchLyrics(trackName: track.title, artistName: track.artist)
+            guard !Task.isCancelled, self.currentTrack?.id == track.id else { return }
+            self.lyricsCache[track.id] = state
+            self.lyricsState = state
+            self.syncActiveLyricLine(at: self.currentTime)
+        }
+    }
+
+    private func syncActiveLyricLine(at time: Double) {
+        if case .synced(let lines) = lyricsState {
+            let idx = LRCParser.activeLineIndex(in: lines, at: time)
+            if activeLyricIndex != idx {
+                activeLyricIndex = idx
+            }
+        }
+    }
+
+    // MARK: - AVAudioSession 与系统锁屏控制中心
+
+    private func configurePlaybackAudioSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+        } catch {}
+    }
+
+    private func setupAudioSessionObservers() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let info = note.userInfo,
+                  let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+            let rawOpts = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let opts = AVAudioSession.InterruptionOptions(rawValue: rawOpts)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch type {
+                case .began:
+                    if self.isPlaying {
+                        self.pause()
+                    }
+                case .ended:
+                    if opts.contains(.shouldResume) && !RealtimeVoiceManager.shared.isCallOngoing {
+                        self.resume()
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
+                  reason == .oldDeviceUnavailable else { return }
+            Task { @MainActor [weak self] in
+                if self?.isPlaying == true {
+                    self?.pause()
+                }
+            }
+        }
+    }
+
+    private func setupRemoteCommandCenter() {
+        let cc = MPRemoteCommandCenter.shared()
+        cc.playCommand.isEnabled = true
+        cc.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.resume() }
+            return .success
+        }
+        cc.pauseCommand.isEnabled = true
+        cc.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.pause() }
+            return .success
+        }
+        cc.togglePlayPauseCommand.isEnabled = true
+        cc.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.togglePlayPause() }
+            return .success
+        }
+        cc.nextTrackCommand.isEnabled = true
+        cc.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.nextTrack(userInitiated: true) }
+            return .success
+        }
+        cc.previousTrackCommand.isEnabled = true
+        cc.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor [weak self] in self?.previousTrack() }
+            return .success
+        }
+        cc.changePlaybackPositionCommand.isEnabled = true
+        cc.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let target = posEvent.positionTime
+            Task { @MainActor [weak self] in self?.seek(to: target) }
+            return .success
+        }
+    }
+
+    private func updateNowPlayingMetadata(for track: MusicTrack) {
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: track.album.isEmpty ? track.source.displayName : track.album,
+            MPMediaItemPropertyPlaybackDuration: max(duration, track.duration),
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+        ]
+        if let art = currentNowPlayingArtwork {
+            info[MPMediaItemPropertyArtwork] = art
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+
+        artworkTask?.cancel()
+        guard let artStr = track.artworkURL, let url = URL(string: artStr) else { return }
+        let trackId = track.id
+        artworkTask = Task { [weak self] in
+            guard let img = await MusicArtworkLoader.load(url: url) else { return }
+            let mediaArt = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+            await MainActor.run { [weak self] in
+                guard let self, self.currentTrack?.id == trackId else { return }
+                self.currentNowPlayingArtwork = mediaArt
+                self.updateNowPlayingPlaybackState()
+            }
+        }
+    }
+
+    private func updateNowPlayingPlaybackState() {
+        guard let track = currentTrack else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        info[MPMediaItemPropertyTitle] = track.title
+        info[MPMediaItemPropertyArtist] = track.artist
+        info[MPMediaItemPropertyAlbumTitle] = track.album.isEmpty ? track.source.displayName : track.album
+        info[MPMediaItemPropertyPlaybackDuration] = max(duration, track.duration)
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+        if let art = currentNowPlayingArtwork {
+            info[MPMediaItemPropertyArtwork] = art
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    // MARK: - 历史记录与本地持久化
+
+    private func recordHistory(_ track: MusicTrack) {
+        if let idx = history.firstIndex(where: { $0.track.id == track.id }) {
+            var entry = history.remove(at: idx)
+            entry.track = track
+            entry.playedAt = Date()
+            entry.playCount += 1
+            history.insert(entry, at: 0)
+        } else {
+            let entry = MusicHistoryEntry(id: track.id, track: track, playedAt: Date(), playCount: 1)
+            history.insert(entry, at: 0)
+        }
+        if history.count > 100 {
+            history = Array(history.prefix(100))
+        }
+        savePersistedState()
+    }
+
+    private func loadPersistedState() {
+        let ud = UserDefaults.standard
+        let decoder = JSONDecoder()
+        if let d = ud.data(forKey: kHistoryKey), let val = try? decoder.decode([MusicHistoryEntry].self, from: d) {
+            history = val
+        }
+        if let d = ud.data(forKey: kLikedKey), let val = try? decoder.decode([MusicTrack].self, from: d) {
+            likedTracks = val
+        }
+        if let d = ud.data(forKey: kPlaylistsKey), let val = try? decoder.decode([MusicPlaylist].self, from: d) {
+            customPlaylists = val
+        }
+        if let arr = ud.stringArray(forKey: kRecentSearchKey) {
+            recentSearches = arr
+        }
+        if let raw = ud.string(forKey: kRepeatModeKey), let mode = MusicRepeatMode(rawValue: raw) {
+            repeatMode = mode
+        }
+        isShuffled = ud.bool(forKey: kShuffleKey)
+    }
+
+    private func savePersistedState() {
+        let ud = UserDefaults.standard
+        let encoder = JSONEncoder()
+        if let d = try? encoder.encode(history) { ud.set(d, forKey: kHistoryKey) }
+        if let d = try? encoder.encode(likedTracks) { ud.set(d, forKey: kLikedKey) }
+        if let d = try? encoder.encode(customPlaylists) { ud.set(d, forKey: kPlaylistsKey) }
+        ud.set(recentSearches, forKey: kRecentSearchKey)
+        ud.set(repeatMode.rawValue, forKey: kRepeatModeKey)
+        ud.set(isShuffled, forKey: kShuffleKey)
+    }
+}
+
+// MARK: - 封面异步缓存加载器（复用 ImageCache LRU 内存+磁盘缓存）
+
+enum MusicArtworkLoader {
+    static func load(url: URL) async -> UIImage? {
+        let key = "music-art|\(url.absoluteString)"
+        if let mem = ImageCache.shared.get(key: key) {
+            return mem
+        }
+        if let disk = ImageCache.shared.loadFromDisk(key: key) {
+            ImageCache.shared.set(disk, forKey: key)
+            return disk
+        }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.setValue("AntigravityMusic/1.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let img = UIImage(data: data) else {
+            return nil
+        }
+        ImageCache.shared.set(img, forKey: key)
+        ImageCache.shared.saveToDisk(data, forKey: key)
+        return img
+    }
+}
+
+// MARK: - 多源在线曲库、歌单与同步歌词服务（Audius + iTunes + Deezer + LRCLIB）
+
+private final class MusicCatalogService {
+    private let session: URLSession
+
+    init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 12
+        cfg.timeoutIntervalForResource = 20
+        cfg.httpAdditionalHeaders = ["User-Agent": "AntigravityMusic/1.0 (iOS)"]
+        self.session = URLSession(configuration: cfg)
+    }
+
+    private func fetchJSON(_ urlString: String) async -> Any? {
+        guard let url = URL(string: urlString) else { return nil }
+        guard let (data, resp) = try? await session.data(from: url),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data, options: [])
+    }
+
+    // MARK: 联合搜索
+
+    func search(query: String, filter: MusicSearchFilter) async -> [MusicTrack] {
+        switch filter {
+        case .audius:
+            return await searchAudius(query: query, limit: 25)
+        case .itunes:
+            return await searchITunes(query: query, limit: 25)
+        case .deezer:
+            return await searchDeezer(query: query, limit: 25)
+        case .all:
+            let hasCJK = query.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+            async let itunesRes = searchITunes(query: query, limit: 14)
+            async let audiusRes = searchAudius(query: query, limit: 12)
+            async let deezerRes = searchDeezer(query: query, limit: 12)
+            let (it, au, dz) = await (itunesRes, audiusRes, deezerRes)
+
+            var out: [MusicTrack] = []
+            var seen = Set<String>()
+            func appendUnique(_ list: [MusicTrack]) {
+                for t in list {
+                    let sig = "\(t.source.rawValue)-\(t.id)"
+                    if seen.insert(sig).inserted {
+                        out.append(t)
+                    }
+                }
+            }
+            if hasCJK {
+                appendUnique(it)
+                appendUnique(dz)
+                appendUnique(au)
+            } else {
+                // 英文与纯音乐优先排布完整可播的 Audius 曲目，再交叉展示 Apple / Deezer 曲库
+                let maxN = max(au.count, max(it.count, dz.count))
+                for i in 0..<maxN {
+                    if i < au.count { appendUnique([au[i]]) }
+                    if i < it.count { appendUnique([it[i]]) }
+                    if i < dz.count { appendUnique([dz[i]]) }
+                }
+            }
+            return out
+        }
+    }
+
+    // MARK: Audius（完整免费音频流 + 热门歌单）
+
+    func fetchAudiusTrendingTracks(limit: Int) async -> [MusicTrack] {
+        guard let obj = await fetchJSON("https://api.audius.co/v1/tracks/trending?limit=\(limit)") as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else { return [] }
+        return list.compactMap(parseAudiusTrack)
+    }
+
+    func searchAudius(query: String, limit: Int) async -> [MusicTrack] {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let obj = await fetchJSON("https://api.audius.co/v1/tracks/search?query=\(encoded)&limit=\(limit)") as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else { return [] }
+        return list.compactMap(parseAudiusTrack)
+    }
+
+    func fetchAudiusTrendingPlaylists(limit: Int) async -> [MusicPlaylist] {
+        guard let obj = await fetchJSON("https://api.audius.co/v1/playlists/trending?limit=\(limit)") as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else { return [] }
+        return list.compactMap { item in
+            guard let id = item["id"] as? String,
+                  let name = item["playlist_name"] as? String, !name.isEmpty else { return nil }
+            let user = item["user"] as? [String: Any]
+            let curator = (user?["name"] as? String) ?? "Audius"
+            let desc = (item["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let art = pickAudiusArtwork(item["artwork"] as? [String: Any])
+            let count = (item["track_count"] as? Int)
+                ?? (item["playlist_contents"] as? [[String: Any]])?.count
+                ?? 0
+            return MusicPlaylist(
+                id: "audius-pl-\(id)",
+                title: name,
+                subtitle: desc.isEmpty ? "Audius 热门完整歌单" : desc,
+                curator: curator,
+                artworkURL: art,
+                kind: .audiusRemote,
+                remoteId: id,
+                trackCount: count
+            )
+        }
+    }
+
+    func fetchAudiusPlaylistTracks(playlistId: String) async -> [MusicTrack] {
+        guard let obj = await fetchJSON("https://api.audius.co/v1/playlists/\(playlistId)/tracks") as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else { return [] }
+        return list.compactMap(parseAudiusTrack)
+    }
+
+    private func parseAudiusTrack(_ item: [String: Any]) -> MusicTrack? {
+        if let streamable = item["is_streamable"] as? Bool, !streamable { return nil }
+        if let gated = item["is_stream_gated"] as? Bool, gated { return nil }
+        guard let id = item["id"] as? String, !id.isEmpty,
+              let title = item["title"] as? String, !title.isEmpty else { return nil }
+        let user = item["user"] as? [String: Any]
+        let artist = (user?["name"] as? String) ?? "Unknown Artist"
+        let duration = (item["duration"] as? Double) ?? Double(item["duration"] as? Int ?? 0)
+        let genre = item["genre"] as? String
+        let artwork = pickAudiusArtwork(item["artwork"] as? [String: Any])
+        return MusicTrack(
+            id: "audius-\(id)",
+            title: title,
+            artist: artist,
+            album: genre ?? "Audius",
+            artworkURL: artwork,
+            streamURL: "https://api.audius.co/v1/tracks/\(id)/stream",
+            duration: duration,
+            source: .audius,
+            isPreview: false,
+            genre: genre
+        )
+    }
+
+    private func pickAudiusArtwork(_ dict: [String: Any]?) -> String? {
+        guard let dict else { return nil }
+        return (dict["480x480"] as? String)
+            ?? (dict["1000x1000"] as? String)
+            ?? (dict["150x150"] as? String)
+    }
+
+    // MARK: Deezer（全球排行榜与精选歌单）
+
+    func fetchDeezerChartTracks(limit: Int) async -> [MusicTrack] {
+        guard let obj = await fetchJSON("https://api.deezer.com/chart/0/tracks?limit=\(limit)") as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else { return [] }
+        return list.compactMap(parseDeezerTrack)
+    }
+
+    func fetchDeezerChartPlaylists(limit: Int) async -> [MusicPlaylist] {
+        guard let obj = await fetchJSON("https://api.deezer.com/chart/0/playlists?limit=\(limit)") as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else { return [] }
+        return list.compactMap { item in
+            guard let idNum = item["id"] as? NSNumber,
+                  let title = item["title"] as? String, !title.isEmpty else { return nil }
+            let user = item["user"] as? [String: Any]
+            let curator = (user?["name"] as? String) ?? "Deezer"
+            let art = (item["picture_big"] as? String)
+                ?? (item["picture_xl"] as? String)
+                ?? (item["picture_medium"] as? String)
+            let nb = item["nb_tracks"] as? Int ?? 0
+            let rid = idNum.stringValue
+            return MusicPlaylist(
+                id: "deezer-pl-\(rid)",
+                title: title,
+                subtitle: "Deezer 热门歌单 · \(nb) 首",
+                curator: curator,
+                artworkURL: art,
+                kind: .deezerRemote,
+                remoteId: rid,
+                trackCount: nb
+            )
+        }
+    }
+
+    func fetchDeezerPlaylistTracks(playlistId: String) async -> [MusicTrack] {
+        guard let obj = await fetchJSON("https://api.deezer.com/playlist/\(playlistId)/tracks?limit=40") as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else { return [] }
+        return list.compactMap(parseDeezerTrack)
+    }
+
+    func searchDeezer(query: String, limit: Int) async -> [MusicTrack] {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let obj = await fetchJSON("https://api.deezer.com/search?q=\(encoded)&limit=\(limit)") as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else { return [] }
+        return list.compactMap(parseDeezerTrack)
+    }
+
+    private func parseDeezerTrack(_ item: [String: Any]) -> MusicTrack? {
+        guard let idNum = item["id"] as? NSNumber,
+              let title = item["title"] as? String, !title.isEmpty,
+              let preview = item["preview"] as? String, !preview.isEmpty else { return nil }
+        let artist = (item["artist"] as? [String: Any])?["name"] as? String ?? "Unknown Artist"
+        let albumObj = item["album"] as? [String: Any]
+        let albumTitle = albumObj?["title"] as? String ?? ""
+        let art = (albumObj?["cover_big"] as? String)
+            ?? (albumObj?["cover_xl"] as? String)
+            ?? (albumObj?["cover_medium"] as? String)
+        return MusicTrack(
+            id: "deezer-\(idNum.stringValue)",
+            title: title,
+            artist: artist,
+            album: albumTitle,
+            artworkURL: art,
+            streamURL: preview,
+            duration: 30,
+            source: .deezer,
+            isPreview: true
+        )
+    }
+
+    // MARK: iTunes Search API（丰富华语与全球曲库）
+
+    func searchITunes(query: String, limit: Int) async -> [MusicTrack] {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else { return [] }
+        let hasCJK = query.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        let country = hasCJK ? "tw" : "us"
+        let urlStr = "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=song&country=\(country)&limit=\(limit)"
+        guard let obj = await fetchJSON(urlStr) as? [String: Any],
+              let list = obj["results"] as? [[String: Any]] else { return [] }
+
+        return list.compactMap { item in
+            guard let idNum = item["trackId"] as? NSNumber,
+                  let title = item["trackName"] as? String, !title.isEmpty,
+                  let preview = item["previewUrl"] as? String, !preview.isEmpty else { return nil }
+            let artist = item["artistName"] as? String ?? "Unknown Artist"
+            let album = item["collectionName"] as? String ?? ""
+            let genre = item["primaryGenreName"] as? String
+            let rawArt = item["artworkUrl100"] as? String
+            let hiResArt = rawArt?.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+            return MusicTrack(
+                id: "itunes-\(idNum.stringValue)",
+                title: title,
+                artist: artist,
+                album: album,
+                artworkURL: hiResArt,
+                streamURL: preview,
+                duration: 30,
+                source: .itunes,
+                isPreview: true,
+                genre: genre
+            )
+        }
+    }
+
+    // MARK: LRCLIB 时间轴同步歌词
+
+    func fetchLyrics(trackName: String, artistName: String) async -> MusicLyricsState {
+        let cleanTitle = sanitizeTrackQuery(trackName)
+        let cleanArtist = sanitizeTrackQuery(artistName)
+
+        // 1. 优先精确匹配 /api/get
+        var comp = URLComponents(string: "https://lrclib.net/api/get")
+        comp?.queryItems = [
+            URLQueryItem(name: "track_name", value: cleanTitle),
+            URLQueryItem(name: "artist_name", value: cleanArtist)
+        ]
+        if let u = comp?.url?.absoluteString,
+           let obj = await fetchJSON(u) as? [String: Any],
+           let state = extractLyricsState(from: obj) {
+            return state
+        }
+
+        // 2. 降级模糊搜索 /api/search（歌名 + 歌手）
+        var searchComp = URLComponents(string: "https://lrclib.net/api/search")
+        searchComp?.queryItems = [URLQueryItem(name: "q", value: "\(cleanTitle) \(cleanArtist)")]
+        if let u = searchComp?.url?.absoluteString,
+           let arr = await fetchJSON(u) as? [[String: Any]] {
+            if let bestSynced = arr.first(where: { !((($0["syncedLyrics"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }),
+               let state = extractLyricsState(from: bestSynced) {
+                return state
+            }
+            if let first = arr.first, let state = extractLyricsState(from: first) {
+                return state
+            }
+        }
+
+        // 3. 仅按歌名二次兜底（适配部分独立/翻唱曲目）
+        if !cleanTitle.isEmpty {
+            var titleComp = URLComponents(string: "https://lrclib.net/api/search")
+            titleComp?.queryItems = [URLQueryItem(name: "track_name", value: cleanTitle)]
+            if let u = titleComp?.url?.absoluteString,
+               let arr = await fetchJSON(u) as? [[String: Any]] {
+                if let bestSynced = arr.first(where: { !((($0["syncedLyrics"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }),
+                   let state = extractLyricsState(from: bestSynced) {
+                    return state
+                }
+                if let first = arr.first, let state = extractLyricsState(from: first) {
+                    return state
+                }
+            }
+        }
+
+        return .unavailable("这首歌暂未匹配到歌词，可能是纯音乐或独立新曲")
+    }
+
+    private func extractLyricsState(from obj: [String: Any]) -> MusicLyricsState? {
+        if let synced = obj["syncedLyrics"] as? String, !synced.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let parsed = LRCParser.parse(synced)
+            if !parsed.isEmpty {
+                return .synced(parsed)
+            }
+        }
+        if let plain = obj["plainLyrics"] as? String, !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let lines = plain
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !lines.isEmpty {
+                return .plain(lines)
+            }
+        }
+        if let inst = obj["instrumental"] as? Bool, inst {
+            return .unavailable("纯音乐，请静心欣赏旋律 ♪")
+        }
+        return nil
+    }
+
+    private func sanitizeTrackQuery(_ text: String) -> String {
+        var s = text
+        let patterns = [
+            #"\s*\([^)]*(?:feat|ft\.|remix|live|version|remaster|official|edit|mix)[^)]*\)"#,
+            #"\s*\[[^\]]*(?:feat|ft\.|remix|live|version|remaster|official|edit|mix)[^\]]*\]"#
+        ]
+        for pat in patterns {
+            if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
+                s = regex.stringByReplacingMatches(in: s, options: [], range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "")
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

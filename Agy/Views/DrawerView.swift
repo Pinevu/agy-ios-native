@@ -11,6 +11,7 @@ enum FullScreenSubpage: Equatable {
     case memory
     case voice
     case usage
+    case music
 }
 
 /// 原生全屏右侧滑入 + 左边缘跟手右滑返回容器（纯 GPU 位移合成，消除 .transition 卸载卡顿与全屏阴影离屏渲染）
@@ -114,6 +115,7 @@ struct DrawerView: View {
     @EnvironmentObject var appLock: AppLockManager
     @ObservedObject private var speech = SpeechManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
+    @ObservedObject private var music = MusicPlayerManager.shared
     @Binding var isPresented: Bool
     @Binding var subpageOpen: Bool
     /// iPad 宽屏双栏常驻侧边栏模式：切换会话不收起侧栏，子页面委托给外层全窗展示
@@ -348,6 +350,8 @@ struct DrawerView: View {
                         VoiceSettingsSheet(onClose: closeSlide)
                     case .usage:
                         QuotaSheet(onClose: closeSlide)
+                    case .music:
+                        MusicPlayerView(onClose: closeSlide)
                     }
                 }
                 .id(page)
@@ -1002,6 +1006,21 @@ struct DrawerView: View {
                 }
 
                 Spacer(minLength: 0)
+
+                Button {
+                    openSubpage(.music)
+                } label: {
+                    ZStack {
+                        Image(systemName: music.isPlaying ? "waveform" : "music.note")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(music.currentTrack != nil ? Color(red: 0.96, green: 0.16, blue: 0.22) : .primary)
+                    }
+                    .frame(width: 34, height: 34)
+                    .background(Color(.secondarySystemBackground).opacity(0.85), in: Circle())
+                    .overlay(Circle().stroke(Color(.separator).opacity(0.22), lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("音乐播放器")
 
                 Button {
                     openSubpage(.settings)

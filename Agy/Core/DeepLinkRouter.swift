@@ -17,6 +17,7 @@ final class DeepLinkRouter: ObservableObject {
         case env
         case memory
         case quota
+        case music
         case importFile(URL)
     }
 
@@ -82,6 +83,8 @@ final class DeepLinkRouter: ObservableObject {
             enqueue(.memory)
         case "quota":
             enqueue(.quota)
+        case "music", "player":
+            enqueue(.music)
         default:
             if let prompt = query["prompt"], !prompt.isEmpty {
                 let auto = query["autosend"] == "1" || query["autosend"] == "true"

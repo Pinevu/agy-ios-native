@@ -2080,9 +2080,10 @@ final class RealtimeVoiceManager: ObservableObject {
         boundSessionTitle = context?.sessionTitle ?? appState.currentSession.map { appState.title(of: $0) }
         phase = .connecting
 
-        // 先停止普通听写/朗读，避免音频会话冲突；同时并行预热声纹 Core ML 与刷新服务端长期记忆（与权限/载入完全重叠）
+        // 先停止普通听写/朗读与内置音乐播放，避免音频会话冲突；同时并行预热声纹 Core ML 与刷新服务端长期记忆（与权限/载入完全重叠）
         SpeechManager.shared.stopSpeaking()
         SpeechManager.shared.cancelRecording()
+        MusicPlayerManager.shared.pauseForVoiceActivity()
         if SpeakerVerificationManager.shared.isEffectivelyActive {
             SpeakerVerificationManager.shared.preloadModelInBackground(priority: .userInitiated)
         }
@@ -3252,8 +3253,9 @@ final class RealtimeVoiceManager: ObservableObject {
                     }
                 } else if config.routingMode != .voiceOnly,
                           hasRunningAgentTask,
-                          !Self.isMinorBackchannel(tr) {
-                    // 隔离启动任务前同一轮语音的迟到转写，仅响应任务运行期间用户新开口说出的插话纠偏
+                          !Self.isMinorBackchannel(tr),
+                          Self.looksLikeTaskSteerIntent(tr) {
+                    // 隔离启动任务前同一轮语音的迟到转写，仅响应任务运行期间用户新开口说出且确有中止/改方向/纠偏意图的插话，避免日常闲聊误中断后台长任务
                     let isStalePreTask = !itemId.isEmpty && preActiveTaskUserItemIds.contains(itemId)
                     let belongsToMidTaskSpeech = !isStalePreTask && (
                         userSpokeSinceActiveTaskStarted
@@ -3417,8 +3419,18 @@ final class RealtimeVoiceManager: ObservableObject {
         let toolDesc = config.confirmBeforeDispatch
             ? "将任务或深度问题交给当前 Antigravity Agent 会话执行。首次调用时（confirmed=false）客户端会先弹出确认卡片并暂停执行，等待你向用户口头复述确认；只有用户明确同意后再传 confirmed=true 才会真正执行。若 Antigravity 正在后台执行任务且用户中途开口纠偏/调整，可直接调用本工具传入新指令，客户端会自动安全中止上一轮并无缝继续。"
             : "将任务或深度问题交给当前 Antigravity Agent 会话执行。Antigravity 拥有完整 VPS 终端、文件读写、代码分析、MCP 工具、联网检索与长期记忆能力。凡是需要查询真实服务器/代码/文件/网络状态、修改文件、执行命令或复杂推理的请求，都应调用此工具；若已有任务正在执行而用户中途插话调整，也直接调用本工具传入新指令，客户端会自动安全中止原步骤并继续。"
-        let toolDefs: [[String: Any]] = (config.routingMode == .voiceOnly) ? [] : [
-            [
+        let timeToolDef: [String: Any] = [
+            "type": "function",
+            "name": "get_current_time",
+            "description": "获取设备本地当前实时动态时钟，包括精确年月日、星期几、农历日期、时分秒、时段（清晨/上午/下午/晚上等）、时区以及昨天和明天的日期星期。本地 0 延迟执行，无需联网或派发后台任务。只要用户问时间、日期、星期、明天周几，或对话推进后需要最新动态时间，立即调用此工具。",
+            "parameters": [
+                "type": "object",
+                "properties": [:] as [String: Any]
+            ]
+        ]
+        var toolDefs: [[String: Any]] = [timeToolDef]
+        if config.routingMode != .voiceOnly {
+            toolDefs.append([
                 "type": "function",
                 "name": "ask_antigravity",
                 "description": toolDesc,
@@ -3427,8 +3439,8 @@ final class RealtimeVoiceManager: ObservableObject {
                     "properties": toolProps,
                     "required": ["prompt"]
                 ]
-            ]
-        ]
+            ])
+        }
 
         var sessionDict: [String: Any] = [
             "instructions": instructions,
@@ -3488,7 +3500,8 @@ final class RealtimeVoiceManager: ObservableObject {
     private func buildSystemInstructions() -> String {
         var lines: [String] = [
             "你是 Antigravity 移动端的实时语音助手，正在与用户进行全双工语音通话。",
-            "表达要求：全程用自然、简洁、亲切的口语回复，避免朗读 Markdown 符号、长代码块、URL 或大段列表。"
+            "表达要求：全程用自然、简洁、亲切的口语回复，避免朗读 Markdown 符号、长代码块、URL 或大段列表。",
+            "内置动态实时时钟（务必牢记）：\(buildCurrentTimeContext())。注意时间会随着对话推进实时流逝，绝不要把时间静止在开场那一刻——当用户问现在几点、今天几号/星期几、明天星期几，或对话持续数分钟需要最新时间时，直接调用内置 get_current_time 工具（本地秒返，不要派发 ask_antigravity）即可拿到此刻准确动态时间。"
         ]
         switch config.routingMode {
         case .smartBridge:
@@ -3598,6 +3611,10 @@ final class RealtimeVoiceManager: ObservableObject {
     // MARK: - Antigravity 工具桥接执行（防并发清空 + response.create 排队防冲突）
 
     private func handleToolCall(callId: String, name: String, argumentsJSON: String, epoch: Int) {
+        if name == "get_current_time" {
+            enqueueOrSendToolOutput(callId: callId, output: buildCurrentTimeToolJSON(), stripTools: false)
+            return
+        }
         guard name == "ask_antigravity" else {
             enqueueOrSendToolOutput(callId: callId, output: "{\"error\":\"unsupported tool: \(name)\"}", stripTools: true)
             return
@@ -4044,6 +4061,123 @@ final class RealtimeVoiceManager: ObservableObject {
         toolsTemporarilyStrippedForTurn2 = false
         guard phase.isActiveSession, sessionUpdateSent, config.routingMode != .voiceOnly else { return }
         sendSessionUpdate(flavor: protocolFlavor, epoch: connectionEpoch)
+    }
+
+    // MARK: - 内置动态实时时钟与中途插话意图判断
+
+    private func buildCurrentTimeContext(now: Date = Date()) -> String {
+        let cal = Calendar.current
+        let tz = TimeZone.current
+        let fmtDate = DateFormatter()
+        fmtDate.locale = Locale(identifier: "zh_CN")
+        fmtDate.timeZone = tz
+        fmtDate.dateFormat = "yyyy年M月d日 EEEE HH:mm:ss"
+
+        let fmtDay = DateFormatter()
+        fmtDay.locale = Locale(identifier: "zh_CN")
+        fmtDay.timeZone = tz
+        fmtDay.dateFormat = "M月d日 EEEE"
+
+        let lunarFmt = DateFormatter()
+        lunarFmt.calendar = Calendar(identifier: .chinese)
+        lunarFmt.locale = Locale(identifier: "zh_CN")
+        lunarFmt.timeZone = tz
+        lunarFmt.dateFormat = "MMMdd"
+
+        let hour = cal.component(.hour, from: now)
+        let period: String
+        switch hour {
+        case 0..<5: period = "凌晨"
+        case 5..<8: period = "清晨"
+        case 8..<12: period = "上午"
+        case 12..<14: period = "中午"
+        case 14..<18: period = "下午"
+        case 18..<20: period = "傍晚"
+        default: period = "晚上"
+        }
+
+        let offsetHours = tz.secondsFromGMT(for: now) / 3600
+        let utcStr = offsetHours >= 0 ? "UTC+\(offsetHours)" : "UTC\(offsetHours)"
+        let yesterday = cal.date(byAdding: .day, value: -1, to: now).map { fmtDay.string(from: $0) } ?? ""
+        let tomorrow = cal.date(byAdding: .day, value: 1, to: now).map { fmtDay.string(from: $0) } ?? ""
+        let lunar = lunarFmt.string(from: now)
+
+        return "此刻为 \(fmtDate.string(from: now))（\(period)，农历\(lunar)，\(tz.identifier) \(utcStr)）；昨天是 \(yesterday)，明天是 \(tomorrow)"
+    }
+
+    private func buildCurrentTimeToolJSON(now: Date = Date()) -> String {
+        let cal = Calendar.current
+        let tz = TimeZone.current
+        let iso = ISO8601DateFormatter()
+        iso.timeZone = tz
+        let fmtDate = DateFormatter()
+        fmtDate.locale = Locale(identifier: "zh_CN")
+        fmtDate.timeZone = tz
+        fmtDate.dateFormat = "yyyy-MM-dd"
+        let fmtTime = DateFormatter()
+        fmtTime.locale = Locale(identifier: "zh_CN")
+        fmtTime.timeZone = tz
+        fmtTime.dateFormat = "HH:mm:ss"
+        let fmtWeekday = DateFormatter()
+        fmtWeekday.locale = Locale(identifier: "zh_CN")
+        fmtWeekday.timeZone = tz
+        fmtWeekday.dateFormat = "EEEE"
+        let lunarFmt = DateFormatter()
+        lunarFmt.calendar = Calendar(identifier: .chinese)
+        lunarFmt.locale = Locale(identifier: "zh_CN")
+        lunarFmt.timeZone = tz
+        lunarFmt.dateFormat = "MMMdd"
+
+        let tomorrowDate = cal.date(byAdding: .day, value: 1, to: now) ?? now
+        let yesterdayDate = cal.date(byAdding: .day, value: -1, to: now) ?? now
+
+        let payload: [String: Any] = [
+            "summary": buildCurrentTimeContext(now: now),
+            "iso8601": iso.string(from: now),
+            "date": fmtDate.string(from: now),
+            "time": fmtTime.string(from: now),
+            "weekday": fmtWeekday.string(from: now),
+            "lunar_date": lunarFmt.string(from: now),
+            "tomorrow_date": fmtDate.string(from: tomorrowDate),
+            "tomorrow_weekday": fmtWeekday.string(from: tomorrowDate),
+            "yesterday_date": fmtDate.string(from: yesterdayDate),
+            "yesterday_weekday": fmtWeekday.string(from: yesterdayDate),
+            "timezone": tz.identifier,
+            "unix_timestamp": Int(now.timeIntervalSince1970)
+        ]
+        if let d = try? JSONSerialization.data(withJSONObject: payload),
+           let s = String(data: d, encoding: .utf8) {
+            return s
+        }
+        return "{\"summary\":\"\(buildCurrentTimeContext(now: now))\"}"
+    }
+
+    /// 区分“真正要求中止/修改/纠偏后台任务”与“后台执行期间的日常闲聊/进度询问”，避免闲聊误杀正在运行的编码任务
+    private static func looksLikeTaskSteerIntent(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if isPureStopTaskCommand(trimmed) { return true }
+
+        // 纯进度询问（“好了吗”“做完了吗”“进度怎么样”）交给语音模型回答，不中断后台任务
+        let pureStatusChecks = [
+            "好了吗", "做完了吗", "执行完了吗", "执行好了吗", "完成了吗", "弄好了吗",
+            "搞定了吗", "怎么样了", "到哪一步了", "还要多久", "快好了吗", "还在跑吗"
+        ]
+        let lower = trimmed.lowercased()
+        let steerKeywords = [
+            "停下", "停止", "先停", "别做", "不要做", "不用做", "取消", "中止", "终止", "暂停",
+            "改成", "改为", "改一下", "改下", "换成", "换一下", "换个", "调整一下", "调整下",
+            "加上", "加个", "增加", "补充", "顺便", "去掉", "删掉", "不要加", "别加", "不加",
+            "重新", "重做", "优先", "先做", "先帮我", "帮我把", "把那个", "继续执行", "别停",
+            "不用管", "换方向", "改方向", "stop", "cancel", "change", "instead", "abort"
+        ]
+        if steerKeywords.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if pureStatusChecks.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        return false
     }
 
     private func sendJSON(_ dict: [String: Any]) {

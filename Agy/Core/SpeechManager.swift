@@ -252,6 +252,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             return
         }
         stopSpeaking()
+        MusicPlayerManager.shared.pauseForVoiceActivity()
         errorMessage = nil
         sttUploadTask?.cancel()
         sttUploadTask = nil
@@ -778,6 +779,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     func speak(text: String, itemId: UUID) {
         stopSpeaking()
+        MusicPlayerManager.shared.pauseForVoiceActivity()
         errorMessage = nil
         let cleaned = Self.stripMarkdown(text)
         guard !cleaned.isEmpty else { return }
