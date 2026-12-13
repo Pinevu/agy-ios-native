@@ -1833,6 +1833,7 @@ final class RealtimeVoiceManager: ObservableObject {
     private var pendingCancelResponseId: String? = nil
     private var pendingToolOutputs: [(callId: String?, output: String, stripTools: Bool)] = []
     private var toolsTemporarilyStrippedForTurn2 = false
+    private var pendingStopSessionAfterMusicReply = false
     private var userSpokeSincePendingDispatch = false
     private var lastUserTranscriptSincePending: String = ""
     private var hasEverReceivedInputTranscription: Bool = false
@@ -2143,6 +2144,7 @@ final class RealtimeVoiceManager: ObservableObject {
         hasEverReceivedInputTranscription = false
         recentObservedUserItemIds.removeAll()
         toolsTemporarilyStrippedForTurn2 = false
+        pendingStopSessionAfterMusicReply = false
         connectedServerModel = nil
         reconnectAttempts = 0
         callStartedAt = Date()
@@ -2358,6 +2360,10 @@ final class RealtimeVoiceManager: ObservableObject {
                     if self.activeAgentStep == nil && self.phase == .speaking && (forcedReset || !self.isResponseInProgress) {
                         self.phase = .listening
                     }
+                    if self.pendingStopSessionAfterMusicReply && !self.isResponseInProgress {
+                        self.pendingStopSessionAfterMusicReply = false
+                        self.stopSession(force: true)
+                    }
                 }
             },
             onRouteChanged: { [weak self] extName in
@@ -2550,6 +2556,7 @@ final class RealtimeVoiceManager: ObservableObject {
         hasEverReceivedInputTranscription = false
         recentObservedUserItemIds.removeAll()
         toolsTemporarilyStrippedForTurn2 = false
+        pendingStopSessionAfterMusicReply = false
         audioLevel = 0
         activeAgentStep = nil
         clearPendingAgentDispatchState(closeOrphanedCall: false)
@@ -3441,7 +3448,49 @@ final class RealtimeVoiceManager: ObservableObject {
                 "properties": [:] as [String: Any]
             ]
         ]
-        var toolDefs: [[String: Any]] = [timeToolDef]
+        let musicToolDef: [String: Any] = [
+            "type": "function",
+            "name": "control_music",
+            "description": "在实时语音通话中直接唤醒并控制内置多渠道音乐播放器（支持用户自建 Navidrome/Subsonic、Jellyfin/Emby、VPS 本地目录曲库、M3U 歌单源，以及 Audius 完整曲库、Apple 华语/全球、Deezer 榜单和 24/7 音乐电台）。本地直连执行，无需确认卡、绝不要派发给 ask_antigravity。默认采用边聊边听模式（keep_voice=true）：保持实时语音不断开，音乐以柔和背景音混音播放；仅当用户明确说“放完歌就挂断/退出语音专心听”时才传 keep_voice=false。",
+            "parameters": [
+                "type": "object",
+                "properties": [
+                    "action": [
+                        "type": "string",
+                        "enum": ["play", "play_playlist", "play_liked", "play_history", "pause", "resume", "next", "previous", "stop", "status", "volume", "open_player", "list_sources"],
+                        "description": "操作类型：play 搜歌或点播，play_playlist 按歌单名播放，play_liked 播我喜欢的，play_history 播最近听过，pause/resume/next/previous/stop 播控，status 查当前曲目，volume 调背景音乐音量，open_player 最小化语音并打开播放器页，list_sources 查已配置音源"
+                    ],
+                    "query": [
+                        "type": "string",
+                        "description": "歌名、歌手、风格、电台关键词或歌单名（如“周杰伦 晴天”“Lo-Fi”“我的深夜歌单”）；播控/查状态时可留空"
+                    ],
+                    "source": [
+                        "type": "string",
+                        "enum": ["auto", "self_hosted", "navidrome", "subsonic", "jellyfin", "vps", "m3u", "audius", "itunes", "deezer", "radio"],
+                        "description": "指定渠道；默认 auto（优先自建服务器完整曲目，再按曲风匹配在线曲库与电台）"
+                    ],
+                    "keep_voice": [
+                        "type": "boolean",
+                        "description": "默认 true（留着实时语音不断，音乐压低当背景音继续聊）；仅当用户明确要求挂断语音专心听歌时传 false"
+                    ],
+                    "open_ui": [
+                        "type": "boolean",
+                        "description": "是否顺手把语音最小化成悬浮球并打开播放器界面，默认 false"
+                    ],
+                    "bgm_volume": [
+                        "type": "number",
+                        "description": "背景音乐音量（0.05 到 0.85，例如 0.25 表示 25%）；需要精确调音量时传入"
+                    ],
+                    "volume_direction": [
+                        "type": "string",
+                        "enum": ["up", "down"],
+                        "description": "用户说“音乐声大一点/小一点”时传 up 或 down"
+                    ]
+                ],
+                "required": ["action"]
+            ]
+        ]
+        var toolDefs: [[String: Any]] = [timeToolDef, musicToolDef]
         if config.routingMode != .voiceOnly {
             toolDefs.append([
                 "type": "function",
@@ -3514,7 +3563,8 @@ final class RealtimeVoiceManager: ObservableObject {
         var lines: [String] = [
             "你是 Antigravity 移动端的实时语音助手，正在与用户进行全双工语音通话。",
             "表达要求：全程用自然、简洁、亲切的口语回复，避免朗读 Markdown 符号、长代码块、URL 或大段列表。",
-            "内置动态实时时钟（务必牢记）：\(buildCurrentTimeContext())。注意时间会随着对话推进实时流逝，绝不要把时间静止在开场那一刻——当用户问现在几点、今天几号/星期几、明天星期几，或对话持续数分钟需要最新时间时，直接调用内置 get_current_time 工具（本地秒返，不要派发 ask_antigravity）即可拿到此刻准确动态时间。"
+            "内置动态实时时钟（务必牢记）：\(buildCurrentTimeContext())。注意时间会随着对话推进实时流逝，绝不要把时间静止在开场那一刻——当用户问现在几点、今天几号/星期几、明天星期几，或对话持续数分钟需要最新时间时，直接调用内置 get_current_time 工具（本地秒返，不要派发 ask_antigravity）即可拿到此刻准确动态时间。",
+            "实时语音音乐唤醒（本地直连）：只要用户开口说放首歌、点某个歌手/歌单/电台、切上一首/下一首、暂停/继续/停止、调大调小背景音乐音量、问现在放的什么歌、问有哪些自建音源或打开播放器，直接调用内置 control_music 工具秒执行，绝不要派发给 ask_antigravity。默认传 keep_voice=true（保持语音通话不断、音乐压低当背景音边聊边听）；只有用户明确说挂断或退出语音专心听歌时才传 keep_voice=false。"
         ]
         switch config.routingMode {
         case .smartBridge:
@@ -3626,6 +3676,10 @@ final class RealtimeVoiceManager: ObservableObject {
     private func handleToolCall(callId: String, name: String, argumentsJSON: String, epoch: Int) {
         if name == "get_current_time" {
             enqueueOrSendToolOutput(callId: callId, output: buildCurrentTimeToolJSON(), stripTools: false)
+            return
+        }
+        if name == "control_music" {
+            handleControlMusicToolCall(callId: callId, argumentsJSON: argumentsJSON, epoch: epoch)
             return
         }
         guard name == "ask_antigravity" else {
@@ -4076,6 +4130,81 @@ final class RealtimeVoiceManager: ObservableObject {
         sendSessionUpdate(flavor: protocolFlavor, epoch: connectionEpoch)
     }
 
+    // MARK: - 实时语音音乐控制直连执行（本地异步，不走后台派发，保留后续连续播控能力）
+
+    private func handleControlMusicToolCall(callId: String, argumentsJSON: String, epoch: Int) {
+        var action = "play"
+        var query: String? = nil
+        var source: String? = nil
+        var keepVoice = true
+        var openUI = false
+        var bgmVolume: Double? = nil
+        var volumeDirection: String? = nil
+
+        if let data = argumentsJSON.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let a = obj["action"] as? String, !a.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                action = a
+            }
+            if let q = obj["query"] as? String {
+                query = q
+            }
+            if let s = obj["source"] as? String {
+                source = s
+            }
+            if let kv = obj["keep_voice"] as? Bool {
+                keepVoice = kv
+            } else if let n = obj["keep_voice"] as? NSNumber {
+                keepVoice = n.boolValue
+            }
+            if let ou = obj["open_ui"] as? Bool {
+                openUI = ou
+            } else if let n = obj["open_ui"] as? NSNumber {
+                openUI = n.boolValue
+            }
+            if let vol = obj["bgm_volume"] as? Double {
+                bgmVolume = vol
+            } else if let n = obj["bgm_volume"] as? NSNumber {
+                bgmVolume = n.doubleValue
+            }
+            if let dir = obj["volume_direction"] as? String {
+                volumeDirection = dir
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self, self.connectionEpoch == epoch else { return }
+            let resultObj = await MusicPlayerManager.shared.handleVoiceMusicCommand(
+                action: action,
+                query: query,
+                source: source,
+                bgmVolume: bgmVolume,
+                volumeDirection: volumeDirection,
+                keepVoice: keepVoice,
+                openUI: openUI
+            )
+            guard self.connectionEpoch == epoch else { return }
+            if !keepVoice, (resultObj["ok"] as? Bool) == true {
+                self.pendingStopSessionAfterMusicReply = true
+            }
+            let jsonText: String
+            if let d = try? JSONSerialization.data(withJSONObject: resultObj),
+               let s = String(data: d, encoding: .utf8) {
+                jsonText = s
+            } else {
+                jsonText = "{\"ok\":true}"
+            }
+            if let title = resultObj["title"] as? String, !title.isEmpty {
+                let artist = (resultObj["artist"] as? String) ?? ""
+                let src = (resultObj["source"] as? String) ?? ""
+                let label = artist.isEmpty ? "🎵 正在播放：\(title)" : "🎵 正在播放：\(title) · \(artist)"
+                self.appendCaption(role: .system, text: src.isEmpty ? label : "\(label)（\(src)）")
+            }
+            // stripTools: false，方便紧接着连续口头切歌/暂停/调音量
+            self.enqueueOrSendToolOutput(callId: callId, output: jsonText, stripTools: false)
+        }
+    }
+
     // MARK: - 内置动态实时时钟与中途插话意图判断
 
     private func buildCurrentTimeContext(now: Date = Date()) -> String {
@@ -4169,6 +4298,14 @@ final class RealtimeVoiceManager: ObservableObject {
     private static func looksLikeTaskSteerIntent(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+        // 音乐播控口令优先交给本地 control_music，绝不误杀后台正在运行的编码任务
+        let musicControlKeywords = [
+            "放首歌", "放一首", "播放音乐", "来首歌", "听歌", "换一首", "下一首", "上一首",
+            "切歌", "暂停音乐", "继续播放", "音乐声音", "背景音", "打开音乐", "打开播放器"
+        ]
+        if musicControlKeywords.contains(where: { trimmed.contains($0) }) {
+            return false
+        }
         if isPureStopTaskCommand(trimmed) { return true }
 
         // 纯进度询问（“好了吗”“做完了吗”“进度怎么样”）交给语音模型回答，不中断后台任务

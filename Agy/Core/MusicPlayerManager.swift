@@ -41,15 +41,29 @@ final class MusicPlayerManager: ObservableObject {
     @Published var isFullPlayerPresented: Bool = false
 
     /// 语音共存模式：开启后切换至实时语音/听写时保留低音量背景音乐不断播；关闭时语音期间暂避并在结束或切回播放器时自动从原进度续播
-    @Published var allowVoiceCoexistence: Bool = false {
+    @Published var allowVoiceCoexistence: Bool = true {
         didSet {
             UserDefaults.standard.set(allowVoiceCoexistence, forKey: kVoiceCoexistenceKey)
             if !activeVoiceSources.isEmpty {
                 if allowVoiceCoexistence {
-                    resumeInCoexistenceIfNeeded(targetVolume: Self.duckedCoexistenceVolume)
+                    resumeInCoexistenceIfNeeded(targetVolume: voiceBGMVolume)
                 } else if activeVoiceSources.contains(where: \.usesMicrophone), (isPlaying || isBuffering) {
                     suspendForVoiceKeepingSnapshot()
                 }
+            }
+        }
+    }
+    /// 语音通话背景音乐音量（方案 2 边聊边听默认 22%，支持在界面或实时语音里口头调大调小）
+    @Published var voiceBGMVolume: Float = 0.22 {
+        didSet {
+            let clamped = max(0.05, min(0.85, voiceBGMVolume))
+            if abs(clamped - voiceBGMVolume) > 0.001 {
+                voiceBGMVolume = clamped
+                return
+            }
+            UserDefaults.standard.set(Double(clamped), forKey: kVoiceBGMVolumeKey)
+            if isDuckedForVoice, !activeVoiceSources.isEmpty {
+                player?.volume = clamped
             }
         }
     }
@@ -71,7 +85,13 @@ final class MusicPlayerManager: ObservableObject {
     @Published var lyricsState: MusicLyricsState = .idle
     @Published var activeLyricIndex: Int? = nil
 
-    // MARK: - 发现页、搜索、歌单、收藏与历史
+    // MARK: - 发现页、多渠道、自建服务器、搜索、歌单、收藏与历史
+
+    @Published var selfHostedServers: [SelfHostedMusicServer] = []
+    @Published var onlineChannels: MusicOnlineChannelsConfig = MusicOnlineChannelsConfig()
+    @Published var selfHostedQuickPicks: [MusicTrack] = []
+    @Published var selfHostedPlaylists: [MusicPlaylist] = []
+    @Published var radioStations: [MusicTrack] = []
 
     @Published var quickPicks: [MusicTrack] = []
     @Published var featuredPlaylists: [MusicPlaylist] = []
@@ -79,6 +99,10 @@ final class MusicPlayerManager: ObservableObject {
     @Published var deezerPlaylists: [MusicPlaylist] = []
     @Published var isLoadingHome: Bool = false
     @Published var homeError: String?
+
+    var enabledSelfHostedServers: [SelfHostedMusicServer] {
+        selfHostedServers.filter(\.isEnabled)
+    }
 
     @Published var searchQuery: String = ""
     @Published var searchFilter: MusicSearchFilter = .all
@@ -118,10 +142,10 @@ final class MusicPlayerManager: ObservableObject {
     private var activeVoiceSources: Set<VoiceAudioSource> = []
     private var voiceSuspensionSnapshot: VoiceSuspensionSnapshot?
     private var coexistenceNudgeTask: Task<Void, Never>?
-    private static let duckedCoexistenceVolume: Float = 0.18
     private static let foregroundCoexistenceVolume: Float = 0.45
 
     private let catalog = MusicCatalogService()
+    private let selfHosted = MusicSelfHostedService()
 
     // 持久化键
     private let kHistoryKey = "agy.music.history.v1"
@@ -131,6 +155,9 @@ final class MusicPlayerManager: ObservableObject {
     private let kRepeatModeKey = "agy.music.repeatMode.v1"
     private let kShuffleKey = "agy.music.shuffle.v1"
     private let kVoiceCoexistenceKey = "agy.music.allowVoiceCoexistence.v1"
+    private let kVoiceBGMVolumeKey = "agy.music.voiceBGMVolume.v1"
+    private let kSelfHostedServersKey = "agy.music.selfHostedServers.v1"
+    private let kOnlineChannelsKey = "agy.music.onlineChannels.v1"
 
     private init() {
         loadPersistedState()
@@ -139,21 +166,77 @@ final class MusicPlayerManager: ObservableObject {
         seedCuratedPlaylists()
     }
 
-    // MARK: - 首页发现内容加载
+    // MARK: - 自建服务器与多渠道配置管理
+
+    func upsertSelfHostedServer(_ server: SelfHostedMusicServer, secret: String?) {
+        if let secret {
+            server.saveSecret(secret)
+        }
+        if let idx = selfHostedServers.firstIndex(where: { $0.id == server.id }) {
+            selfHostedServers[idx] = server
+        } else {
+            selfHostedServers.insert(server, at: 0)
+        }
+        playlistTracksCache.removeAll()
+        savePersistedState()
+        Task { await loadHomeIfNeeded(force: true) }
+    }
+
+    func deleteSelfHostedServer(id: String) {
+        if let hit = selfHostedServers.first(where: { $0.id == id }) {
+            hit.deleteSecret()
+        }
+        selfHostedServers.removeAll { $0.id == id }
+        selfHostedQuickPicks.removeAll { $0.serverId == id }
+        selfHostedPlaylists.removeAll { $0.serverId == id }
+        playlistTracksCache.removeAll()
+        savePersistedState()
+    }
+
+    func toggleSelfHostedServer(id: String, enabled: Bool) {
+        guard let idx = selfHostedServers.firstIndex(where: { $0.id == id }) else { return }
+        selfHostedServers[idx].isEnabled = enabled
+        savePersistedState()
+        Task { await loadHomeIfNeeded(force: true) }
+    }
+
+    func updateOnlineChannels(_ cfg: MusicOnlineChannelsConfig) {
+        onlineChannels = cfg
+        savePersistedState()
+        Task { await loadHomeIfNeeded(force: true) }
+    }
+
+    func testSelfHostedServer(_ server: SelfHostedMusicServer, overrideSecret: String? = nil) async -> (ok: Bool, latencyMs: Int, message: String) {
+        await selfHosted.testConnection(server: server, overrideSecret: overrideSecret)
+    }
+
+    // MARK: - 首页发现内容加载（并行聚合自建服务器 + 在线渠道 + 电台）
 
     func loadHomeIfNeeded(force: Bool = false) async {
-        if !force && !quickPicks.isEmpty { return }
+        if !force && (!quickPicks.isEmpty || !selfHostedQuickPicks.isEmpty) { return }
         guard !isLoadingHome else { return }
         isLoadingHome = true
         homeError = nil
         defer { isLoadingHome = false }
 
-        async let audiusTracksTask = catalog.fetchAudiusTrendingTracks(limit: 16)
-        async let deezerTracksTask = catalog.fetchDeezerChartTracks(limit: 12)
-        async let audiusPlTask = catalog.fetchAudiusTrendingPlaylists(limit: 8)
-        async let deezerPlTask = catalog.fetchDeezerChartPlaylists(limit: 8)
+        let activeServers = enabledSelfHostedServers
+        let channels = onlineChannels
 
-        let (aTracks, dTracks, aPls, dPls) = await (audiusTracksTask, deezerTracksTask, audiusPlTask, deezerPlTask)
+        async let selfTracksTask: [MusicTrack] = fetchAllSelfHostedHomeTracks(activeServers, limit: 14)
+        async let selfPlaylistsTask: [MusicPlaylist] = fetchAllSelfHostedPlaylists(activeServers)
+        async let audiusTracksTask: [MusicTrack] = channels.enableAudius ? catalog.fetchAudiusTrendingTracks(limit: 16) : []
+        async let deezerTracksTask: [MusicTrack] = channels.enableDeezer ? catalog.fetchDeezerChartTracks(limit: 12) : []
+        async let audiusPlTask: [MusicPlaylist] = channels.enableAudius ? catalog.fetchAudiusTrendingPlaylists(limit: 8) : []
+        async let deezerPlTask: [MusicPlaylist] = channels.enableDeezer ? catalog.fetchDeezerChartPlaylists(limit: 8) : []
+        async let radioTask: [MusicTrack] = channels.enableRadio ? selfHosted.fetchTrendingRadio(limit: 12) : []
+
+        let (sTracks, sPls, aTracks, dTracks, aPls, dPls, rTracks) = await (
+            selfTracksTask, selfPlaylistsTask, audiusTracksTask, deezerTracksTask, audiusPlTask, deezerPlTask, radioTask
+        )
+
+        selfHostedQuickPicks = sTracks
+        selfHostedPlaylists = sPls
+        radioStations = rTracks
 
         var mergedPicks: [MusicTrack] = []
         let maxCount = max(aTracks.count, dTracks.count)
@@ -161,18 +244,40 @@ final class MusicPlayerManager: ObservableObject {
             if i < aTracks.count { mergedPicks.append(aTracks[i]) }
             if i < dTracks.count { mergedPicks.append(dTracks[i]) }
         }
-        if !mergedPicks.isEmpty {
-            quickPicks = mergedPicks
-        } else if quickPicks.isEmpty {
-            homeError = "暂时无法拉取在线榜单，请检查网络或下拉重试"
-        }
+        quickPicks = mergedPicks
+        audiusPlaylists = aPls
+        deezerPlaylists = dPls
 
-        if !aPls.isEmpty {
-            audiusPlaylists = aPls
+        if mergedPicks.isEmpty && sTracks.isEmpty && rTracks.isEmpty {
+            homeError = "当前未拉取到曲目，请检查网络或在右上角「音源」开启至少一个渠道"
         }
-        if !dPls.isEmpty {
-            deezerPlaylists = dPls
+    }
+
+    private func fetchAllSelfHostedHomeTracks(_ servers: [SelfHostedMusicServer], limit: Int) async -> [MusicTrack] {
+        var collected: [MusicTrack] = []
+        for srv in servers {
+            let batch = await selfHosted.fetchHomeTracks(server: srv, limit: limit)
+            collected.append(contentsOf: batch)
         }
+        return collected
+    }
+
+    private func fetchAllSelfHostedPlaylists(_ servers: [SelfHostedMusicServer]) async -> [MusicPlaylist] {
+        var collected: [MusicPlaylist] = []
+        for srv in servers {
+            let batch = await selfHosted.fetchPlaylists(server: srv)
+            collected.append(contentsOf: batch)
+        }
+        return collected
+    }
+
+    private func searchAllSelfHosted(_ servers: [SelfHostedMusicServer], query: String, limit: Int) async -> [MusicTrack] {
+        var collected: [MusicTrack] = []
+        for srv in servers {
+            let batch = await selfHosted.search(server: srv, query: query, limit: limit)
+            collected.append(contentsOf: batch)
+        }
+        return collected
     }
 
     private func seedCuratedPlaylists() {
@@ -255,6 +360,13 @@ final class MusicPlayerManager: ObservableObject {
                     fetched.append(item)
                 }
             }
+        case .subsonicRemote, .jellyfinRemote, .vpsFolder, .m3uFeed:
+            if let sid = playlist.serverId,
+               let srv = selfHostedServers.first(where: { $0.id == sid }) {
+                fetched = await selfHosted.fetchPlaylistTracks(server: srv, playlist: playlist)
+            } else {
+                fetched = playlist.tracks
+            }
         case .userCustom:
             fetched = playlist.tracks
         }
@@ -286,13 +398,85 @@ final class MusicPlayerManager: ObservableObject {
 
         searchTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let results = await self.catalog.search(query: q, filter: filter)
+            let results = await self.searchAcrossChannels(query: q, filter: filter)
             guard !Task.isCancelled else { return }
             self.isSearching = false
             self.searchResults = results
             if results.isEmpty {
                 self.searchError = "未找到「\(q)」相关可播放曲目，可以换个关键词或音源试试"
             }
+        }
+    }
+
+    /// 跨多渠道统一搜索（自建音乐服务器完整曲目始终优先排在最前）
+    func searchAcrossChannels(query: String, filter: MusicSearchFilter, serverKindHint: SelfHostedServerKind? = nil) async -> [MusicTrack] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+
+        let activeServers = enabledSelfHostedServers.filter { srv in
+            if let hint = serverKindHint { return srv.kind == hint }
+            return true
+        }
+        let channels = onlineChannels
+
+        switch filter {
+        case .selfHosted:
+            var out: [MusicTrack] = []
+            for srv in activeServers {
+                let batch = await selfHosted.search(server: srv, query: q, limit: 25)
+                out.append(contentsOf: batch)
+            }
+            return out
+
+        case .audius:
+            return await catalog.searchAudius(query: q, limit: 25)
+
+        case .itunes:
+            return await catalog.searchITunes(query: q, limit: 25)
+
+        case .deezer:
+            return await catalog.searchDeezer(query: q, limit: 25)
+
+        case .radio:
+            return await selfHosted.searchRadio(query: q, limit: 20)
+
+        case .all:
+            let hasCJK = q.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+            async let selfRes: [MusicTrack] = searchAllSelfHosted(activeServers, query: q, limit: 15)
+            async let itunesRes: [MusicTrack] = channels.enableITunes ? catalog.searchITunes(query: q, limit: 14) : []
+            async let audiusRes: [MusicTrack] = channels.enableAudius ? catalog.searchAudius(query: q, limit: 12) : []
+            async let deezerRes: [MusicTrack] = channels.enableDeezer ? catalog.searchDeezer(query: q, limit: 12) : []
+            async let radioRes: [MusicTrack] = channels.enableRadio ? selfHosted.searchRadio(query: q, limit: 6) : []
+
+            let (sh, it, au, dz, rd) = await (selfRes, itunesRes, audiusRes, deezerRes, radioRes)
+
+            var out: [MusicTrack] = []
+            var seen = Set<String>()
+            func appendUnique(_ list: [MusicTrack]) {
+                for t in list {
+                    let sig = "\(t.source.rawValue)-\(t.id)"
+                    if seen.insert(sig).inserted {
+                        out.append(t)
+                    }
+                }
+            }
+            // 自建曲库完整无损音轨永远排最前
+            appendUnique(sh)
+            if hasCJK {
+                appendUnique(it)
+                appendUnique(dz)
+                appendUnique(au)
+                appendUnique(rd)
+            } else {
+                let maxN = max(au.count, max(it.count, dz.count))
+                for i in 0..<maxN {
+                    if i < au.count { appendUnique([au[i]]) }
+                    if i < it.count { appendUnique([it[i]]) }
+                    if i < dz.count { appendUnique([dz[i]]) }
+                }
+                appendUnique(rd)
+            }
+            return out
         }
     }
 
@@ -466,7 +650,7 @@ final class MusicPlayerManager: ObservableObject {
             }
             isSuspendedByVoice = false
             isDuckedForVoice = true
-            player?.volume = Self.duckedCoexistenceVolume
+            player?.volume = voiceBGMVolume
             if player != nil, !isPlaying {
                 player?.play()
                 isPlaying = true
@@ -492,7 +676,7 @@ final class MusicPlayerManager: ObservableObject {
             try? await Task.sleep(nanoseconds: 160_000_000)
             guard let self, !Task.isCancelled else { return }
             guard !self.activeVoiceSources.isEmpty, self.isDuckedForVoice, self.currentTrack != nil else { return }
-            p.volume = Self.duckedCoexistenceVolume
+            p.volume = self.voiceBGMVolume
             if p.timeControlStatus == .paused {
                 p.play()
                 self.isPlaying = true
@@ -510,7 +694,7 @@ final class MusicPlayerManager: ObservableObject {
         // 若仍有其他语音源（例如实时语音仍在进行），维持对应共存/暂避策略
         if !activeVoiceSources.isEmpty {
             if !activeVoiceSources.contains(where: \.usesMicrophone) && isSuspendedByVoice {
-                resumeInCoexistenceIfNeeded(targetVolume: Self.duckedCoexistenceVolume)
+                resumeInCoexistenceIfNeeded(targetVolume: voiceBGMVolume)
             }
             return
         }
@@ -862,15 +1046,21 @@ final class MusicPlayerManager: ObservableObject {
         loadLyrics(for: track)
         updateNowPlayingMetadata(for: track)
 
+        var headers: [String: String] = ["User-Agent": "AntigravityMusic/1.0 (iOS)"]
+        if let custom = track.customHeaders {
+            for (k, v) in custom {
+                headers[k] = v
+            }
+        }
         let asset = AVURLAsset(url: url, options: [
-            "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": "AntigravityMusic/1.0 (iOS)"]
+            "AVURLAssetHTTPHeaderFieldsKey": headers
         ])
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 6.0
+        item.preferredForwardBufferDuration = track.isLiveStream ? 2.0 : 6.0
 
         let avPlayer = AVPlayer(playerItem: item)
         avPlayer.automaticallyWaitsToMinimizeStalling = true
-        avPlayer.volume = micActive ? Self.foregroundCoexistenceVolume : 1.0
+        avPlayer.volume = micActive ? voiceBGMVolume : 1.0
         self.player = avPlayer
 
         itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
@@ -1010,7 +1200,25 @@ final class MusicPlayerManager: ObservableObject {
         lyricsState = .loading
         lyricsTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let state = await self.catalog.fetchLyrics(trackName: track.title, artistName: track.artist)
+            var resolved: MusicLyricsState? = nil
+            if track.source == .subsonic,
+               let sid = track.serverId,
+               let srv = self.selfHostedServers.first(where: { $0.id == sid }) {
+                resolved = await self.selfHosted.fetchSubsonicLyrics(
+                    server: srv,
+                    songId: track.serverSongId,
+                    title: track.title,
+                    artist: track.artist
+                )
+            }
+            let state: MusicLyricsState
+            if let resolved {
+                state = resolved
+            } else if track.isLiveStream {
+                state = .unavailable("电台直播流暂不提供同步歌词")
+            } else {
+                state = await self.catalog.fetchLyrics(trackName: track.title, artistName: track.artist)
+            }
             guard !Task.isCancelled, self.currentTrack?.id == track.id else { return }
             self.lyricsCache[track.id] = state
             self.lyricsState = state
@@ -1214,7 +1422,23 @@ final class MusicPlayerManager: ObservableObject {
             repeatMode = mode
         }
         isShuffled = ud.bool(forKey: kShuffleKey)
-        allowVoiceCoexistence = ud.bool(forKey: kVoiceCoexistenceKey)
+        if ud.object(forKey: kVoiceCoexistenceKey) != nil {
+            allowVoiceCoexistence = ud.bool(forKey: kVoiceCoexistenceKey)
+        } else {
+            allowVoiceCoexistence = true
+        }
+        let savedVol = ud.double(forKey: kVoiceBGMVolumeKey)
+        if savedVol >= 0.05 && savedVol <= 0.85 {
+            voiceBGMVolume = Float(savedVol)
+        }
+        if let d = ud.data(forKey: kSelfHostedServersKey),
+           let val = try? decoder.decode([SelfHostedMusicServer].self, from: d) {
+            selfHostedServers = val
+        }
+        if let d = ud.data(forKey: kOnlineChannelsKey),
+           let val = try? decoder.decode(MusicOnlineChannelsConfig.self, from: d) {
+            onlineChannels = val
+        }
     }
 
     private func savePersistedState() {
@@ -1223,9 +1447,303 @@ final class MusicPlayerManager: ObservableObject {
         if let d = try? encoder.encode(history) { ud.set(d, forKey: kHistoryKey) }
         if let d = try? encoder.encode(likedTracks) { ud.set(d, forKey: kLikedKey) }
         if let d = try? encoder.encode(customPlaylists) { ud.set(d, forKey: kPlaylistsKey) }
+        if let d = try? encoder.encode(selfHostedServers) { ud.set(d, forKey: kSelfHostedServersKey) }
+        if let d = try? encoder.encode(onlineChannels) { ud.set(d, forKey: kOnlineChannelsKey) }
         ud.set(recentSearches, forKey: kRecentSearchKey)
         ud.set(repeatMode.rawValue, forKey: kRepeatModeKey)
         ud.set(isShuffled, forKey: kShuffleKey)
+    }
+
+    // MARK: - 实时语音音乐唤醒与控制统一入口（默认方案 2：留着语音不断 + 低音 BGM 共存）
+
+    func handleVoiceMusicCommand(
+        action rawAction: String,
+        query: String? = nil,
+        source rawSource: String? = nil,
+        bgmVolume: Double? = nil,
+        volumeDirection: String? = nil,
+        keepVoice: Bool = true,
+        openUI: Bool = false
+    ) async -> [String: Any] {
+        let action = rawAction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let q = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if let v = bgmVolume {
+            let clamped = Float(max(0.05, min(0.85, v)))
+            voiceBGMVolume = clamped
+            if isPlaying || isDuckedForVoice {
+                player?.volume = isAnyMicVoiceActive() ? clamped : min(1.0, clamped)
+            }
+        } else if let dir = volumeDirection?.lowercased() {
+            if dir.contains("up") || dir.contains("loud") || dir.contains("大") || dir.contains("高") {
+                voiceBGMVolume = min(0.85, voiceBGMVolume + 0.12)
+            } else if dir.contains("down") || dir.contains("quiet") || dir.contains("low") || dir.contains("小") || dir.contains("低") {
+                voiceBGMVolume = max(0.06, voiceBGMVolume - 0.10)
+            }
+        }
+
+        if openUI {
+            RealtimeVoiceManager.shared.minimizeToFloating()
+            DeepLinkRouter.shared.enqueue(.music)
+        }
+
+        func playInVoiceMode(track: MusicTrack, inQueue list: [MusicTrack]) {
+            if keepVoice {
+                if !allowVoiceCoexistence { allowVoiceCoexistence = true }
+                activeVoiceSources.insert(.realtimeVoice)
+            }
+            play(track: track, inQueue: list)
+            if keepVoice {
+                isDuckedForVoice = true
+                player?.volume = voiceBGMVolume
+                notifyVoiceAudioSessionActivated(.realtimeVoice)
+            }
+        }
+
+        switch action {
+        case "pause":
+            pause()
+            return [
+                "ok": true,
+                "action": "pause",
+                "message": "已暂停播放"
+            ]
+
+        case "resume":
+            if currentTrack != nil {
+                if keepVoice {
+                    if !allowVoiceCoexistence { allowVoiceCoexistence = true }
+                    activeVoiceSources.insert(.realtimeVoice)
+                    resumeInCoexistenceIfNeeded(targetVolume: voiceBGMVolume)
+                } else {
+                    resume()
+                }
+                return trackPayload(action: "resume", keepVoice: keepVoice)
+            }
+            if let recent = history.first {
+                playInVoiceMode(track: recent.track, inQueue: history.map(\.track))
+                return trackPayload(action: "resume_history", keepVoice: keepVoice)
+            }
+            await loadHomeIfNeeded()
+            let pool = !selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : quickPicks
+            if let first = pool.first {
+                playInVoiceMode(track: first, inQueue: pool)
+                return trackPayload(action: "play_recommended", keepVoice: keepVoice)
+            }
+            return ["ok": false, "error": "当前没有待继续播放的歌曲"]
+
+        case "stop":
+            stop()
+            return ["ok": true, "action": "stop", "message": "已停止音乐播放"]
+
+        case "next":
+            if queue.isEmpty {
+                await loadHomeIfNeeded()
+                let pool = !selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : quickPicks
+                guard let first = pool.first else {
+                    return ["ok": false, "error": "当前播放队列为空"]
+                }
+                playInVoiceMode(track: first, inQueue: pool)
+                return trackPayload(action: "next", keepVoice: keepVoice)
+            }
+            nextTrack(userInitiated: true)
+            if keepVoice {
+                isDuckedForVoice = true
+                player?.volume = voiceBGMVolume
+            }
+            return trackPayload(action: "next", keepVoice: keepVoice)
+
+        case "previous", "prev":
+            guard !queue.isEmpty else {
+                return ["ok": false, "error": "当前播放队列为空"]
+            }
+            previousTrack()
+            if keepVoice {
+                isDuckedForVoice = true
+                player?.volume = voiceBGMVolume
+            }
+            return trackPayload(action: "previous", keepVoice: keepVoice)
+
+        case "volume":
+            return [
+                "ok": true,
+                "action": "volume",
+                "bgm_volume_percent": Int((voiceBGMVolume * 100).rounded()),
+                "message": "已把语音背景音乐音量调到 \(Int((voiceBGMVolume * 100).rounded()))%"
+            ]
+
+        case "open_player":
+            RealtimeVoiceManager.shared.minimizeToFloating()
+            DeepLinkRouter.shared.enqueue(.music)
+            return [
+                "ok": true,
+                "action": "open_player",
+                "message": "已把语音收成悬浮球并打开音乐播放器"
+            ]
+
+        case "status":
+            if let t = currentTrack {
+                return [
+                    "ok": true,
+                    "action": "status",
+                    "playing": isPlaying,
+                    "title": t.title,
+                    "artist": t.artist,
+                    "source": t.source.displayName,
+                    "is_preview": t.isPreview,
+                    "elapsed": MusicTrack.formatTime(currentTime),
+                    "duration": t.formattedDuration,
+                    "bgm_volume_percent": Int((voiceBGMVolume * 100).rounded()),
+                    "coexistence_enabled": allowVoiceCoexistence
+                ]
+            }
+            return ["ok": true, "action": "status", "playing": false, "message": "当前没有在播放音乐"]
+
+        case "list_sources":
+            let srvSummary = selfHostedServers.map { "\($0.name)(\($0.kind.shortTag), \($0.isEnabled ? "已启用" : "已停用"))" }
+            var onlineList: [String] = []
+            if onlineChannels.enableAudius { onlineList.append("Audius 完整曲库") }
+            if onlineChannels.enableITunes { onlineList.append("Apple 华语/全球") }
+            if onlineChannels.enableDeezer { onlineList.append("Deezer 榜单") }
+            if onlineChannels.enableRadio { onlineList.append("24/7 在线电台") }
+            return [
+                "ok": true,
+                "action": "list_sources",
+                "self_hosted_servers": srvSummary,
+                "online_channels": onlineList
+            ]
+
+        case "play_liked":
+            guard let first = likedTracks.first else {
+                return ["ok": false, "error": "你还没有收藏任何喜欢的歌曲"]
+            }
+            playInVoiceMode(track: first, inQueue: likedTracks)
+            return trackPayload(action: "play_liked", keepVoice: keepVoice)
+
+        case "play_history":
+            guard let first = history.first else {
+                return ["ok": false, "error": "最近还没有播放历史"]
+            }
+            playInVoiceMode(track: first.track, inQueue: history.map(\.track))
+            return trackPayload(action: "play_history", keepVoice: keepVoice)
+
+        case "play_playlist":
+            await loadHomeIfNeeded()
+            let allPlaylists = customPlaylists + selfHostedPlaylists + featuredPlaylists + audiusPlaylists + deezerPlaylists
+            let targetPlaylist: MusicPlaylist?
+            if q.isEmpty {
+                targetPlaylist = selfHostedPlaylists.first ?? customPlaylists.first ?? featuredPlaylists.first ?? audiusPlaylists.first
+            } else {
+                let lower = q.lowercased()
+                targetPlaylist = allPlaylists.first(where: {
+                    $0.title.lowercased().contains(lower) || $0.subtitle.lowercased().contains(lower) || $0.curator.lowercased().contains(lower)
+                })
+            }
+            if let pl = targetPlaylist {
+                let tracks = await fetchTracks(for: pl)
+                if let first = tracks.first {
+                    playInVoiceMode(track: first, inQueue: tracks)
+                    var res = trackPayload(action: "play_playlist", keepVoice: keepVoice)
+                    res["playlist"] = pl.title
+                    res["queue_count"] = tracks.count
+                    return res
+                }
+            }
+            // 若没匹配到同名歌单，自动按关键词搜歌播放
+            if !q.isEmpty {
+                let results = await searchAcrossChannels(query: q, filter: resolveVoiceSearchFilter(rawSource).filter, serverKindHint: resolveVoiceSearchFilter(rawSource).kindHint)
+                if let first = results.first {
+                    playInVoiceMode(track: first, inQueue: results)
+                    return trackPayload(action: "play", keepVoice: keepVoice)
+                }
+            }
+            return ["ok": false, "error": "没有找到匹配「\(q)」的可播放歌单"]
+
+        default:
+            // "play" 或默认点播
+            if q.isEmpty {
+                if currentTrack != nil {
+                    if keepVoice {
+                        if !allowVoiceCoexistence { allowVoiceCoexistence = true }
+                        activeVoiceSources.insert(.realtimeVoice)
+                        resumeInCoexistenceIfNeeded(targetVolume: voiceBGMVolume)
+                    } else {
+                        resume()
+                    }
+                    return trackPayload(action: "resume", keepVoice: keepVoice)
+                }
+                await loadHomeIfNeeded()
+                let resolved = resolveVoiceSearchFilter(rawSource)
+                let pool: [MusicTrack]
+                switch resolved.filter {
+                case .selfHosted:
+                    pool = selfHostedQuickPicks
+                case .radio:
+                    pool = radioStations
+                default:
+                    pool = !selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : (!quickPicks.isEmpty ? quickPicks : radioStations)
+                }
+                if let first = pool.first {
+                    playInVoiceMode(track: first, inQueue: pool)
+                    return trackPayload(action: "play_recommended", keepVoice: keepVoice)
+                }
+                return ["ok": false, "error": "暂时没有拉取到推荐曲目，请检查网络或音源配置"]
+            }
+
+            let resolved = resolveVoiceSearchFilter(rawSource)
+            let results = await searchAcrossChannels(query: q, filter: resolved.filter, serverKindHint: resolved.kindHint)
+            if let first = results.first {
+                playInVoiceMode(track: first, inQueue: results)
+                return trackPayload(action: "play", keepVoice: keepVoice)
+            }
+            return ["ok": false, "error": "在当前已启用的音乐渠道中没有搜到「\(q)」"]
+        }
+    }
+
+    private func resolveVoiceSearchFilter(_ rawSource: String?) -> (filter: MusicSearchFilter, kindHint: SelfHostedServerKind?) {
+        let s = (rawSource ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch s {
+        case "navidrome", "subsonic":
+            return (.selfHosted, .subsonic)
+        case "jellyfin", "emby":
+            return (.selfHosted, .jellyfin)
+        case "vps", "vps_folder", "local":
+            return (.selfHosted, .vpsFolder)
+        case "m3u", "m3u8":
+            return (.selfHosted, .m3uFeed)
+        case "self_hosted", "selfhosted", "server", "自建":
+            return (.selfHosted, nil)
+        case "audius":
+            return (.audius, nil)
+        case "itunes", "apple":
+            return (.itunes, nil)
+        case "deezer":
+            return (.deezer, nil)
+        case "radio", "电台":
+            return (.radio, nil)
+        default:
+            return (.all, nil)
+        }
+    }
+
+    private func trackPayload(action: String, keepVoice: Bool) -> [String: Any] {
+        guard let t = currentTrack else {
+            return ["ok": true, "action": action]
+        }
+        return [
+            "ok": true,
+            "action": action,
+            "title": t.title,
+            "artist": t.artist,
+            "source": t.source.displayName,
+            "is_preview": t.isPreview,
+            "is_live": t.isLiveStream,
+            "keep_voice": keepVoice,
+            "bgm_volume_percent": Int((voiceBGMVolume * 100).rounded()),
+            "note": keepVoice
+                ? "已以低音量背景音乐开始播放，通话保持不断。请简短自然地告诉用户正在播放哪首歌（若为 30 秒试听源可轻轻提一句），不要念 URL。"
+                : "已开始播放并将在你说完简短确认后自动挂断语音、恢复全音量高音质播放。"
+        ]
     }
 }
 
@@ -1274,50 +1792,6 @@ private final class MusicCatalogService {
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else { return nil }
         return try? JSONSerialization.jsonObject(with: data, options: [])
-    }
-
-    // MARK: 联合搜索
-
-    func search(query: String, filter: MusicSearchFilter) async -> [MusicTrack] {
-        switch filter {
-        case .audius:
-            return await searchAudius(query: query, limit: 25)
-        case .itunes:
-            return await searchITunes(query: query, limit: 25)
-        case .deezer:
-            return await searchDeezer(query: query, limit: 25)
-        case .all:
-            let hasCJK = query.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
-            async let itunesRes = searchITunes(query: query, limit: 14)
-            async let audiusRes = searchAudius(query: query, limit: 12)
-            async let deezerRes = searchDeezer(query: query, limit: 12)
-            let (it, au, dz) = await (itunesRes, audiusRes, deezerRes)
-
-            var out: [MusicTrack] = []
-            var seen = Set<String>()
-            func appendUnique(_ list: [MusicTrack]) {
-                for t in list {
-                    let sig = "\(t.source.rawValue)-\(t.id)"
-                    if seen.insert(sig).inserted {
-                        out.append(t)
-                    }
-                }
-            }
-            if hasCJK {
-                appendUnique(it)
-                appendUnique(dz)
-                appendUnique(au)
-            } else {
-                // 英文与纯音乐优先排布完整可播的 Audius 曲目，再交叉展示 Apple / Deezer 曲库
-                let maxN = max(au.count, max(it.count, dz.count))
-                for i in 0..<maxN {
-                    if i < au.count { appendUnique([au[i]]) }
-                    if i < it.count { appendUnique([it[i]]) }
-                    if i < dz.count { appendUnique([dz[i]]) }
-                }
-            }
-            return out
-        }
     }
 
     // MARK: Audius（完整免费音频流 + 热门歌单）

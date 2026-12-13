@@ -36,6 +36,7 @@ struct MusicPlayerView: View {
     @State private var showCreatePlaylistAlert = false
     @State private var newPlaylistName = ""
     @State private var showAddStreamSheet = false
+    @State private var showSourcesSheet = false
     @State private var customStreamTitle = ""
     @State private var customStreamArtist = ""
     @State private var customStreamURL = ""
@@ -136,6 +137,10 @@ struct MusicPlayerView: View {
                 .preferredColorScheme(.dark)
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showSourcesSheet) {
+            MusicSourcesSheet()
+                .preferredColorScheme(.dark)
         }
         .alert("新建歌单", isPresented: $showCreatePlaylistAlert) {
             TextField("歌单名称（例如：晚风歌单）", text: $newPlaylistName)
@@ -249,6 +254,32 @@ struct MusicPlayerView: View {
             .accessibilityLabel(music.allowVoiceCoexistence ? "语音共存已开启，点击切换为语音避让自动续播" : "语音避让自动续播，点击开启语音共存")
 
             Button {
+                showSourcesSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "server.rack")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(music.enabledSelfHostedServers.isEmpty ? "音源" : "自建·\(music.enabledSelfHostedServers.count)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(music.enabledSelfHostedServers.isEmpty ? Color.white.opacity(0.86) : Color.cyan)
+                .padding(.horizontal, 9)
+                .frame(height: 30)
+                .background(
+                    music.enabledSelfHostedServers.isEmpty ? Color.white.opacity(0.08) : Color.cyan.opacity(0.16),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(
+                        music.enabledSelfHostedServers.isEmpty ? Color.white.opacity(0.12) : Color.cyan.opacity(0.4),
+                        lineWidth: 0.6
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("管理音乐渠道与自建服务器")
+
+            Button {
                 showAddStreamSheet = true
             } label: {
                 Image(systemName: "link.badge.plus")
@@ -358,6 +389,92 @@ struct MusicPlayerView: View {
                     .padding(.horizontal, 16)
                 }
 
+                // 自建音乐服务器曲库与歌单（已配置时置顶展示；未配置时展示精巧接入入口）
+                if !music.selfHostedQuickPicks.isEmpty || !music.selfHostedPlaylists.isEmpty {
+                    if !music.selfHostedQuickPicks.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                sectionHeader("自建曲库直连", subtitle: "完整无损 · 语音点歌优先命中")
+                                Spacer()
+                                Button("播放全部") {
+                                    music.playPlaylist(music.selfHostedQuickPicks)
+                                }
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(Color.cyan.opacity(0.22), in: Capsule())
+                                .padding(.trailing, 16)
+                            }
+                            let cols = chunkTracks(music.selfHostedQuickPicks, size: 4)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(alignment: .top, spacing: 14) {
+                                    ForEach(Array(cols.enumerated()), id: \.offset) { _, colTracks in
+                                        VStack(spacing: 8) {
+                                            ForEach(colTracks) { track in
+                                                MusicTrackRow(
+                                                    track: track,
+                                                    isCurrent: music.currentTrack?.id == track.id,
+                                                    isPlaying: music.isPlaying && music.currentTrack?.id == track.id,
+                                                    onTap: { music.play(track: track, inQueue: music.selfHostedQuickPicks) },
+                                                    onAddToPlaylist: { trackForPlaylistPicker = track }
+                                                )
+                                            }
+                                        }
+                                        .frame(width: min(UIScreen.main.bounds.width - 44, 332))
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            }
+                        }
+                    }
+
+                    if !music.selfHostedPlaylists.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            sectionHeader("自建服务器歌单", subtitle: "Navidrome · Jellyfin · VPS 目录 · M3U")
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 14) {
+                                    ForEach(music.selfHostedPlaylists) { pl in
+                                        playlistCard(pl, width: 148)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                            }
+                        }
+                    }
+                } else {
+                    Button {
+                        showSourcesSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "server.rack")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(.cyan)
+                                .frame(width: 36, height: 36)
+                                .background(Color.cyan.opacity(0.15), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("接入自建音乐服务器")
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Text("Navidrome / Subsonic · Jellyfin / Emby · VPS 目录 · M3U")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.4))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.6))
+                        .padding(.horizontal, 16)
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 // 精选策划歌单（支持一键点播华语 & 完整 Lo-Fi / 电子流）
                 VStack(alignment: .leading, spacing: 12) {
                     sectionHeader("为你精选歌单", subtitle: "华语经典 · 深夜专注 · 完整原声")
@@ -460,6 +577,33 @@ struct MusicPlayerView: View {
                             HStack(spacing: 14) {
                                 ForEach(music.deezerPlaylists) { pl in
                                     playlistCard(pl, width: 148)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                }
+
+                // 24/7 在线音乐电台
+                if !music.radioStations.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        sectionHeader("24/7 在线音乐电台", subtitle: "全天免费直播 · 随时随地放背景音")
+                        let cols = chunkTracks(music.radioStations, size: 3)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: 14) {
+                                ForEach(Array(cols.enumerated()), id: \.offset) { _, colTracks in
+                                    VStack(spacing: 8) {
+                                        ForEach(colTracks) { track in
+                                            MusicTrackRow(
+                                                track: track,
+                                                isCurrent: music.currentTrack?.id == track.id,
+                                                isPlaying: music.isPlaying && music.currentTrack?.id == track.id,
+                                                onTap: { music.play(track: track, inQueue: music.radioStations) },
+                                                onAddToPlaylist: { trackForPlaylistPicker = track }
+                                            )
+                                        }
+                                    }
+                                    .frame(width: min(UIScreen.main.bounds.width - 44, 332))
                                 }
                             }
                             .padding(.horizontal, 16)
@@ -1489,34 +1633,52 @@ struct MusicFullPlayerSheet: View {
                     .padding(.horizontal, 24)
                 }
 
-                // 可拖动进度条
-                VStack(spacing: 6) {
-                    Slider(
-                        value: $sliderValue,
-                        in: 0...max(music.duration, 1),
-                        onEditingChanged: { editing in
-                            isDraggingSlider = editing
-                            if editing {
-                                music.beginScrubbing()
-                            } else {
-                                music.endScrubbing(at: sliderValue)
-                            }
-                        }
-                    )
-                    .tint(.white)
-
-                    HStack {
-                        Text(MusicTrack.formatTime(isDraggingSlider ? sliderValue : music.currentTime))
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.68))
+                // 可拖动进度条（直播电台自动切换为 LIVE 实时流标识）
+                if music.currentTrack?.isLiveStream == true {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(Color(red: 0.96, green: 0.16, blue: 0.22))
+                            .frame(width: 8, height: 8)
+                        Text("LIVE 实时音频流")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.86))
                         Spacer()
-                        Text(MusicTrack.formatTime(music.duration))
+                        Text("已听 \(MusicTrack.formatTime(music.currentTime))")
                             .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.68))
+                            .foregroundStyle(.white.opacity(0.62))
                     }
+                    .padding(.horizontal, 24)
+                    .padding(.top, 22)
+                    .padding(.bottom, 6)
+                } else {
+                    VStack(spacing: 6) {
+                        Slider(
+                            value: $sliderValue,
+                            in: 0...max(music.duration, 1),
+                            onEditingChanged: { editing in
+                                isDraggingSlider = editing
+                                if editing {
+                                    music.beginScrubbing()
+                                } else {
+                                    music.endScrubbing(at: sliderValue)
+                                }
+                            }
+                        )
+                        .tint(.white)
+
+                        HStack {
+                            Text(MusicTrack.formatTime(isDraggingSlider ? sliderValue : music.currentTime))
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.68))
+                            Spacer()
+                            Text(MusicTrack.formatTime(music.duration))
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.top, 18)
                 }
-                .padding(.horizontal, 24)
-                .padding(.top, 18)
 
                 // 核心播放控制栏
                 HStack(spacing: 0) {
@@ -2064,12 +2226,13 @@ struct MusicTrackRow: View {
                         .lineLimit(1)
 
                     if !track.isPreview {
-                        Text("完整")
+                        let badgeColor: Color = track.source.isSelfHosted ? .cyan : (track.isLiveStream ? .pink : .green)
+                        Text(track.source.badgeText)
                             .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(badgeColor)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
-                            .background(Color.green.opacity(0.16), in: Capsule())
+                            .background(badgeColor.opacity(0.16), in: Capsule())
                     }
                 }
 
