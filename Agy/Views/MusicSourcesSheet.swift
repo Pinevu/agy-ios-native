@@ -5,6 +5,7 @@ import UIKit
 struct MusicSourcesSheet: View {
     @ObservedObject private var music = MusicPlayerManager.shared
     @Environment(\.dismiss) private var dismiss
+    var onOpenAddCustomStream: (() -> Void)? = nil
 
     @State private var editingServer: SelfHostedMusicServer? = nil
     @State private var showAddServer = false
@@ -41,6 +42,20 @@ struct MusicSourcesSheet: View {
                             Text("添加自建音乐服务器 / 曲库")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.white)
+                        }
+                    }
+
+                    if let onOpenAddCustomStream {
+                        Button {
+                            onOpenAddCustomStream()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "link.badge.plus")
+                                    .foregroundStyle(.cyan)
+                                Text("播放单个自定义音频链接")
+                                    .font(.system(size: 14.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.9))
+                            }
                         }
                     }
                 } header: {

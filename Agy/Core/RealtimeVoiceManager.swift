@@ -2250,6 +2250,7 @@ final class RealtimeVoiceManager: ObservableObject {
                                     // 此处仅更新 UI 播报态，杜绝 MainActor 异步滞后把门禁反锁在播报高门槛状态
                                     if !self.isAudioPlaying {
                                         self.isAudioPlaying = true
+                                        MusicPlayerManager.shared.setVoiceSpeechDeepDuck(true)
                                     }
                                     if self.activeAgentStep == nil && self.phase != .speaking {
                                         self.phase = .speaking
@@ -2312,10 +2313,17 @@ final class RealtimeVoiceManager: ObservableObject {
         guard !audioStartedForCurrentConnection else { return }
         audioStartedForCurrentConnection = true
         let guardRef = transportGuard
+        let gate = SpeakerVerificationManager.shared.realtimeGate
+        gate.onSpeechCandidateDetected = { active in
+            Task { @MainActor in
+                MusicPlayerManager.shared.setVoiceSpeechDeepDuck(active)
+            }
+        }
+        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: externalAudioRouteName == nil && preferSpeaker)
         audioPipeline.start(
             sampleRate: config.effectiveSampleRate,
             preferSpeaker: preferSpeaker,
-            speakerGate: SpeakerVerificationManager.shared.realtimeGate,
+            speakerGate: gate,
             onMicChunk: { [weak self] pcmData, _ in
                 // P1-4: 麦克风 Base64 编码与 WS 发送完全在音频串行队列完成，零 MainActor 阻塞
                 if let ws = guardRef.currentTaskForMicSend(epoch: epoch) {
@@ -2360,6 +2368,9 @@ final class RealtimeVoiceManager: ObservableObject {
                     if self.activeAgentStep == nil && self.phase == .speaking && (forcedReset || !self.isResponseInProgress) {
                         self.phase = .listening
                     }
+                    if !self.isAudioPlaying && self.phase != .userSpeaking {
+                        MusicPlayerManager.shared.setVoiceSpeechDeepDuck(false)
+                    }
                     if self.pendingStopSessionAfterMusicReply && !self.isResponseInProgress {
                         self.pendingStopSessionAfterMusicReply = false
                         self.stopSession(force: true)
@@ -2370,6 +2381,7 @@ final class RealtimeVoiceManager: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionEpoch == epoch else { return }
                     self.externalAudioRouteName = extName
+                    MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: extName == nil && self.preferSpeaker)
                 }
             },
             onAudioError: { [weak self] msg in
@@ -2549,6 +2561,9 @@ final class RealtimeVoiceManager: ObservableObject {
 
         isAudioPlaying = false
         SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
+        SpeakerVerificationManager.shared.realtimeGate.onSpeechCandidateDetected = nil
+        SpeakerVerificationManager.shared.realtimeGate.setBackgroundMusicCoexistence(active: false, onBuiltInSpeaker: false)
+        MusicPlayerManager.shared.setVoiceSpeechDeepDuck(false)
         isResponseInProgress = false
         activeResponseId = nil
         awaitingCancelAck = false
@@ -2580,6 +2595,7 @@ final class RealtimeVoiceManager: ObservableObject {
         preferSpeaker.toggle()
         config.preferSpeaker = preferSpeaker
         audioPipeline.setPreferSpeaker(preferSpeaker)
+        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: externalAudioRouteName == nil && preferSpeaker)
     }
 
     func toggleCaptions() {
@@ -2623,6 +2639,9 @@ final class RealtimeVoiceManager: ObservableObject {
         audioPipeline.interruptPlayback()
         isAudioPlaying = false
         SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
+        SpeakerVerificationManager.shared.realtimeGate.onSpeechCandidateDetected = nil
+        SpeakerVerificationManager.shared.realtimeGate.setBackgroundMusicCoexistence(active: false, onBuiltInSpeaker: false)
+        MusicPlayerManager.shared.setVoiceSpeechDeepDuck(false)
         archiveActiveAssistantCaptionText()
         activeAssistantCaptionId = nil
         suppressEchoResponseUntil = nil
@@ -3174,6 +3193,7 @@ final class RealtimeVoiceManager: ObservableObject {
             audioPipeline.interruptPlayback()
             isAudioPlaying = false
             SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
+            MusicPlayerManager.shared.setVoiceSpeechDeepDuck(true)
             archiveActiveAssistantCaptionText()
             activeAssistantCaptionId = nil
             restoreToolsAfterTurn2IfNeeded()
@@ -3185,6 +3205,9 @@ final class RealtimeVoiceManager: ObservableObject {
             recordObservedUserItemId(obj["item_id"] as? String)
             // 服务端已确认用户本轮说完，立刻关闭声纹放行窗，防止紧随其后的 AI 播报声漏回 server_vad
             SpeakerVerificationManager.shared.realtimeGate.closeTurnForAssistantReply()
+            if !isAudioPlaying {
+                MusicPlayerManager.shared.setVoiceSpeechDeepDuck(false)
+            }
             if activeAgentStep == nil {
                 phase = .thinking
             }

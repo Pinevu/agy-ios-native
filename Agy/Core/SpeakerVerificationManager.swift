@@ -821,6 +821,11 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private var profile: VoiceprintProfile? = nil
     private var isAssistantSpeaking: Bool = false
     private var currentPlaybackLevel: Float = 0
+    /// 音乐与实时语音共存态标志：外放共存时启用音乐底噪追踪、开口瞬时深压回调与远场声纹余弦补偿
+    private var bgMusicActive: Bool = false
+    private var bgMusicOnSpeaker: Bool = false
+    private var musicNoiseFloorLevel: Float = 0.004
+    private var didSignalSpeechDuckInTurn: Bool = false
 
     // 实时门控状态（由 stateLock 保护）
     private var state: GateState = .gatedIdle
@@ -868,6 +873,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     var onVerificationEvent: ((VoiceprintCheckLog, SpeakerInferenceMetrics) -> Void)?
     /// 当后台 verifyQueue 放行待发音频时通知音频采集队列立刻拉取发送（无需等下一个 30ms 切片）
     var onAsyncWakeup: (() -> Void)?
+    /// 检测到人声候选起振/结束回调（供外放音乐共存时在 t=0ms 瞬时深压背景乐，保住 0.3~0.65s 声纹提取窗口高信噪比）
+    var onSpeechCandidateDetected: ((Bool) -> Void)?
 
     init(model: SpeakerCAMPPModel) {
         self.model = model
@@ -938,6 +945,32 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         configLock.unlock()
     }
 
+    func setBackgroundMusicCoexistence(active: Bool, onBuiltInSpeaker: Bool) {
+        configLock.lock()
+        let prevOnSpeaker = self.bgMusicOnSpeaker
+        self.bgMusicActive = active
+        self.bgMusicOnSpeaker = active && onBuiltInSpeaker
+        configLock.unlock()
+
+        if prevOnSpeaker != (active && onBuiltInSpeaker) {
+            stateLock.lock()
+            if !active || !onBuiltInSpeaker {
+                musicNoiseFloorLevel = 0.004
+                if didSignalSpeechDuckInTurn {
+                    didSignalSpeechDuckInTurn = false
+                    let cb = onSpeechCandidateDetected
+                    stateLock.unlock()
+                    cb?(false)
+                    return
+                }
+            } else if state == .blockedOther {
+                sessionGeneration &+= 1
+                resetTurnLocked()
+            }
+            stateLock.unlock()
+        }
+    }
+
     /// 服务端确认用户说完（speech_stopped）或 AI 开始生成/播报（response.created / audio delta）时立刻关闭放行窗
     func closeTurnForAssistantReply() {
         stateLock.lock()
@@ -967,7 +1000,14 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         lastVerifiedTime = 0
         assistantSpeakingStartedAt = 0
         idleNoiseFloorLevel = 0.0022
+        musicNoiseFloorLevel = 0.004
+        let shouldReleaseDuck = didSignalSpeechDuckInTurn
+        didSignalSpeechDuckInTurn = false
+        let duckCb = onSpeechCandidateDetected
         stateLock.unlock()
+        if shouldReleaseDuck {
+            duckCb?(false)
+        }
     }
 
     private func resetTurnLocked() {
@@ -981,6 +1021,11 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         readyBurstChunks.removeAll(keepingCapacity: true)
         trailingSilenceChunks = 0
         chunksSinceLastVerify = 0
+        if didSignalSpeechDuckInTurn {
+            didSignalSpeechDuckInTurn = false
+            let cb = onSpeechCandidateDetected
+            DispatchQueue.main.async { cb?(false) }
+        }
     }
 
     private static func mergeChunks(_ chunks: [Data]) -> [Data] {
@@ -1022,6 +1067,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         let curProfile = self.profile
         let aiSpeaking = self.isAssistantSpeaking
         let playLevel = self.currentPlaybackLevel
+        let musicOnSpeaker = self.bgMusicOnSpeaker
         configLock.unlock()
 
         guard isGateActive, let prof = curProfile, prof.isValid else {
@@ -1092,6 +1138,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 let sorted = recentEnergyWindow.sorted()
                 let p15 = sorted[max(0, (sorted.count * 15) / 100)]
                 let p25 = sorted[max(0, (sorted.count * 25) / 100)]
+                let p30 = sorted[max(0, (sorted.count * 30) / 100)]
                 let p85 = sorted[min(sorted.count - 1, (sorted.count * 85) / 100)]
                 if p85 <= (p15 * 1.28 + 0.0012) && p25 < 0.08 {
                     isStationaryNoise = true
@@ -1100,6 +1147,14 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         idleNoiseFloorLevel = idleNoiseFloorLevel * 0.88 + p25 * 0.12
                     }
                 }
+                // 外放背景音乐存在节奏起伏，无法命中严格平坦稳态窗；用 30 分位独立追踪背景乐漏音基底，避免锁死 .blockedOther
+                if musicOnSpeaker && state != .verifiedPass {
+                    let targetMusicFloor = max(0.003, min(0.085, p30))
+                    let alpha: Float = targetMusicFloor < musicNoiseFloorLevel ? 0.25 : 0.12
+                    musicNoiseFloorLevel = musicNoiseFloorLevel * (1.0 - alpha) + targetMusicFloor * alpha
+                }
+            } else if musicOnSpeaker && state != .verifiedPass && gateLevel < musicNoiseFloorLevel * 1.4 {
+                musicNoiseFloorLevel = max(0.003, min(0.085, musicNoiseFloorLevel * 0.85 + gateLevel * 0.15))
             }
 
             if state == .gatedIdle {
@@ -1113,8 +1168,10 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             idleNoiseFloorLevel = max(0.0015, min(0.05, idleNoiseFloorLevel))
         }
 
-        let adaptiveIdleOnset = min(0.12, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.45 + 0.002))
-        let adaptiveIdleSustain = min(0.09, max(sustainNormThreshold, idleNoiseFloorLevel * 1.15 + 0.001))
+        let musicOnsetFloor: Float = musicOnSpeaker ? min(0.11, musicNoiseFloorLevel * 1.32 + 0.0035) : 0
+        let musicSustainFloor: Float = musicOnSpeaker ? min(0.085, musicNoiseFloorLevel * 1.12 + 0.0018) : 0
+        let adaptiveIdleOnset = min(0.13, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.45 + 0.002, musicOnsetFloor))
+        let adaptiveIdleSustain = min(0.095, max(sustainNormThreshold, idleNoiseFloorLevel * 1.15 + 0.001, musicSustainFloor))
 
         // AI 播报期间按扬声器实时响度适度抬高起振门槛，拦截扬声器回声同时保留清晰机主打断
         let onsetThresh: Float = aiSpeaking
@@ -1148,6 +1205,13 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             readyBurstChunks.removeAll(keepingCapacity: true)
             trailingSilenceChunks = 0
             chunksSinceLastVerify = 0
+
+            // 外放共存态：在人声候选起振第 1 帧(0ms)立即深压背景乐，确保后续 0.30~0.65s 声纹窗几乎无音乐串扰
+            if musicOnSpeaker && !didSignalSpeechDuckInTurn {
+                didSignalSpeechDuckInTurn = true
+                let cb = onSpeechCandidateDetected
+                DispatchQueue.main.async { cb?(true) }
+            }
 
             // 预置前导静音与首字起点
             if !preRollChunks.isEmpty {
@@ -1216,7 +1280,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                                 threshold: effectiveThreshold,
                                 normLevel: normLevel,
                                 reason: .shortUtteranceEnd,
-                                duringPlayback: aiSpeaking
+                                duringPlayback: aiSpeaking,
+                                musicCoexistence: musicOnSpeaker
                             )
                         } else {
                             resetTurnLocked()
@@ -1240,7 +1305,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         threshold: effectiveThreshold,
                         normLevel: normLevel,
                         reason: .stage1Fast,
-                        duringPlayback: aiSpeaking
+                        duringPlayback: aiSpeaking,
+                        musicCoexistence: musicOnSpeaker
                     )
                 } else if pendingStage == 1 && speechWindow16k.count >= stage2Samples16k {
                     pendingStage = 2
@@ -1250,7 +1316,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         threshold: effectiveThreshold,
                         normLevel: normLevel,
                         reason: .stage2Confirm,
-                        duringPlayback: aiSpeaking
+                        duringPlayback: aiSpeaking,
+                        musicCoexistence: musicOnSpeaker
                     )
                 }
             }
@@ -1297,7 +1364,9 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             if preRollChunks.count > maxPreRollChunks {
                 preRollChunks.removeFirst(preRollChunks.count - maxPreRollChunks)
             }
-            if !isSustainedSpeech {
+            // 持续背景音乐下若能量已回落到起振门槛以下（仅剩背景乐而非人声），快速退出 .blockedOther 回到待命态，彻底打破死锁陷阱
+            let blockedQuietNow = !isSustainedSpeech || (musicOnSpeaker && !aiSpeaking && !isOnsetSpeech)
+            if blockedQuietNow {
                 trailingSilenceChunks += 1
                 if trailingSilenceChunks >= blockedSilenceResetLimit {
                     resetTurnLocked()
@@ -1312,20 +1381,32 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 resetTurnLocked()
                 return []
             }
+            if musicOnSpeaker && !aiSpeaking && isOnsetSpeech && !didSignalSpeechDuckInTurn {
+                // 拦截态下检测到机主新开口：立刻深压音乐并截断陈旧的纯音乐前导窗，确保下次复核只吃干净人声
+                didSignalSpeechDuckInTurn = true
+                if speechWindow16k.count > 2400 {
+                    speechWindow16k.removeFirst(speechWindow16k.count - 2400)
+                }
+                let cb = onSpeechCandidateDetected
+                DispatchQueue.main.async { cb?(true) }
+            }
             trailingSilenceChunks = 0
             appendToSpeechWindow(samples16kNow)
             chunksSinceLastVerify += 1
             // 拦截态下每 ~240ms（8 切片）用最新干净尾部窗口快速复核，机主开口可迅速切回
             if chunksSinceLastVerify >= 8 && !isInferenceInFlight && speechWindow16k.count >= stage1Samples16k {
                 chunksSinceLastVerify = 0
-                let winLen = aiSpeaking ? stage1Samples16k : (speechWindow16k.count >= stage2Samples16k ? stage2Samples16k : stage1Samples16k)
+                let winLen = (aiSpeaking || musicOnSpeaker)
+                    ? stage1Samples16k
+                    : (speechWindow16k.count >= stage2Samples16k ? stage2Samples16k : stage1Samples16k)
                 dispatchAsyncVerifyLocked(
                     samples: Array(speechWindow16k.suffix(winLen)),
                     profile: prof,
                     threshold: effectiveThreshold,
                     normLevel: normLevel,
                     reason: .blockedSwitchCheck,
-                    duringPlayback: aiSpeaking
+                    duringPlayback: aiSpeaking,
+                    musicCoexistence: musicOnSpeaker
                 )
             }
             return []
@@ -1338,7 +1419,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         threshold: Float,
         normLevel: Float,
         reason: VerifyReason,
-        duringPlayback: Bool = false
+        duringPlayback: Bool = false,
+        musicCoexistence: Bool = false
     ) {
         isInferenceInFlight = true
         inferenceDispatchedAt = CACurrentMediaTime()
@@ -1384,14 +1466,15 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             self.inferenceDispatchedAt = 0
             let now = CACurrentMediaTime()
 
-            // 补偿实时 VPIO + 短窗的轻微相似度衰减（仅非播报态生效，播报态仍执行严格全额阈值防回声）
+            // 补偿实时 VPIO + 短窗 + 外放音乐残余混响导致的轻微余弦衰减（仅非 AI 播报态生效，播报态仍执行严格全额阈值防回声）
+            let musicBonus: Float = (musicCoexistence && !duringPlayback && reason != .periodicPassRecheck) ? 0.05 : 0.0
             let passThreshold: Float = {
                 if duringPlayback || reason == .periodicPassRecheck {
                     return threshold
                 }
                 switch reason {
-                case .stage1Fast: return max(0.22, threshold - 0.04)
-                case .stage2Confirm, .shortUtteranceEnd, .blockedSwitchCheck: return max(0.22, threshold - 0.03)
+                case .stage1Fast: return max(0.22, threshold - 0.04 - musicBonus)
+                case .stage2Confirm, .shortUtteranceEnd, .blockedSwitchCheck: return max(0.22, threshold - 0.03 - musicBonus)
                 case .periodicPassRecheck: return threshold
                 }
             }()
@@ -1430,7 +1513,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                                     threshold: threshold,
                                     normLevel: normLevel,
                                     reason: .shortUtteranceEnd,
-                                    duringPlayback: duringPlayback
+                                    duringPlayback: duringPlayback,
+                                    musicCoexistence: musicCoexistence
                                 )
                             } else {
                                 self.resetTurnLocked()

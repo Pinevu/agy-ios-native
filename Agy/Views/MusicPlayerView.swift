@@ -139,8 +139,13 @@ struct MusicPlayerView: View {
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showSourcesSheet) {
-            MusicSourcesSheet()
-                .preferredColorScheme(.dark)
+            MusicSourcesSheet(onOpenAddCustomStream: {
+                showSourcesSheet = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    showAddStreamSheet = true
+                }
+            })
+            .preferredColorScheme(.dark)
         }
         .alert("新建歌单", isPresented: $showCreatePlaylistAlert) {
             TextField("歌单名称（例如：晚风歌单）", text: $newPlaylistName)
@@ -211,100 +216,90 @@ struct MusicPlayerView: View {
                         .offset(x: 1)
                 }
                 Text("Music")
-                    .font(.system(size: 21, weight: .bold, design: .rounded))
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
+            .layoutPriority(2)
 
             Spacer(minLength: 8)
 
-            Button {
-                music.allowVoiceCoexistence.toggle()
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                coexistenceNotice = music.allowVoiceCoexistence
-                    ? "已开启语音共存：切换至语音助手时保留低音量背景音乐不断播"
-                    : "已切换为语音避让：语音时自动暂停记录进度，结束或切回播放器自动续播"
-                let currentNotice = coexistenceNotice
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
-                    if coexistenceNotice == currentNotice {
-                        withAnimation(.easeOut(duration: 0.2)) { coexistenceNotice = nil }
+            HStack(spacing: 8) {
+                Button {
+                    music.allowVoiceCoexistence.toggle()
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    coexistenceNotice = music.allowVoiceCoexistence
+                        ? "已开启语音共存：通话保留低音背景乐，开口说话时自动深压防干扰声纹"
+                        : "已切换语音避让：语音期间暂停记录进度，结束或切回播放器自动续播"
+                    let currentNotice = coexistenceNotice
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+                        if coexistenceNotice == currentNotice {
+                            withAnimation(.easeOut(duration: 0.2)) { coexistenceNotice = nil }
+                        }
                     }
-                }
-            } label: {
-                HStack(spacing: 4) {
+                } label: {
                     Image(systemName: music.allowVoiceCoexistence ? "waveform.and.mic" : "mic.slash")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text(music.allowVoiceCoexistence ? "语音共存" : "语音避让")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(music.allowVoiceCoexistence ? Color.green : Color.white.opacity(0.72))
+                        .frame(width: 34, height: 34)
+                        .background(
+                            music.allowVoiceCoexistence ? Color.green.opacity(0.18) : Color.white.opacity(0.08),
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle().stroke(
+                                music.allowVoiceCoexistence ? Color.green.opacity(0.45) : Color.white.opacity(0.12),
+                                lineWidth: 0.6
+                            )
+                        )
                 }
-                .foregroundStyle(music.allowVoiceCoexistence ? Color.green : Color.white.opacity(0.76))
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(
-                    (music.allowVoiceCoexistence ? Color.green.opacity(0.18) : Color.white.opacity(0.08)),
-                    in: Capsule()
-                )
-                .overlay(
-                    Capsule().stroke(
-                        music.allowVoiceCoexistence ? Color.green.opacity(0.45) : Color.white.opacity(0.12),
-                        lineWidth: 0.6
+                .buttonStyle(.plain)
+                .accessibilityLabel(music.allowVoiceCoexistence ? "语音共存已开启，点击切换为语音避让" : "语音避让模式，点击开启语音共存")
+
+                Button {
+                    showSourcesSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "server.rack")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(music.enabledSelfHostedServers.isEmpty ? "音源" : "自建·\(music.enabledSelfHostedServers.count)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundStyle(music.enabledSelfHostedServers.isEmpty ? Color.white.opacity(0.90) : Color.cyan)
+                    .padding(.horizontal, 11)
+                    .frame(height: 34)
+                    .background(
+                        music.enabledSelfHostedServers.isEmpty ? Color.white.opacity(0.09) : Color.cyan.opacity(0.16),
+                        in: Capsule()
                     )
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(music.allowVoiceCoexistence ? "语音共存已开启，点击切换为语音避让自动续播" : "语音避让自动续播，点击开启语音共存")
-
-            Button {
-                showSourcesSheet = true
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "server.rack")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text(music.enabledSelfHostedServers.isEmpty ? "音源" : "自建·\(music.enabledSelfHostedServers.count)")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .foregroundStyle(music.enabledSelfHostedServers.isEmpty ? Color.white.opacity(0.86) : Color.cyan)
-                .padding(.horizontal, 9)
-                .frame(height: 30)
-                .background(
-                    music.enabledSelfHostedServers.isEmpty ? Color.white.opacity(0.08) : Color.cyan.opacity(0.16),
-                    in: Capsule()
-                )
-                .overlay(
-                    Capsule().stroke(
-                        music.enabledSelfHostedServers.isEmpty ? Color.white.opacity(0.12) : Color.cyan.opacity(0.4),
-                        lineWidth: 0.6
+                    .overlay(
+                        Capsule().stroke(
+                            music.enabledSelfHostedServers.isEmpty ? Color.white.opacity(0.14) : Color.cyan.opacity(0.42),
+                            lineWidth: 0.6
+                        )
                     )
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("管理音乐渠道与自建服务器")
-
-            Button {
-                showAddStreamSheet = true
-            } label: {
-                Image(systemName: "link.badge.plus")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .frame(width: 34, height: 34)
-                    .background(Color.white.opacity(0.08), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("播放自定义音频链接")
-
-            Button {
-                selectedTab = .search
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    searchFocused = true
                 }
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 15.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .frame(width: 34, height: 34)
-                    .background(Color.white.opacity(0.08), in: Circle())
+                .buttonStyle(.plain)
+                .accessibilityLabel("管理音乐渠道与自建服务器")
+
+                Button {
+                    selectedTab = .search
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        searchFocused = true
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 34, height: 34)
+                        .background(Color.white.opacity(0.09), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("搜索歌曲")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("搜索歌曲")
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
