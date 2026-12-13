@@ -3489,8 +3489,8 @@ final class RealtimeVoiceManager: ObservableObject {
                     ],
                     "source": [
                         "type": "string",
-                        "enum": ["auto", "self_hosted", "navidrome", "subsonic", "jellyfin", "vps", "m3u", "audius", "itunes", "deezer", "radio"],
-                        "description": "指定渠道；默认 auto（优先自建服务器完整曲目，再按曲风匹配在线曲库与电台）"
+                        "enum": ["auto", "youtube_music", "self_hosted", "navidrome", "subsonic", "jellyfin", "vps", "m3u", "audius", "itunes", "deezer", "radio"],
+                        "description": "指定渠道；默认 auto（优先 YouTube Music 会员完整全曲/播客与自建服务器曲目，再匹配在线曲库与电台）"
                     ],
                     "keep_voice": [
                         "type": "boolean",

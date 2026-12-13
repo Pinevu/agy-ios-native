@@ -1137,4 +1137,55 @@ final class APIClient {
             as: TerminalExecResponse.self
         )
     }
+
+    // MARK: - 通用 JSON 鉴权请求（供备用 OpenAI 模型管理与 YouTube Music 会员曲库使用）
+
+    var authHeaders: [String: String] {
+        guard let t = token, !t.isEmpty else { return [:] }
+        return ["Authorization": "Bearer \(t)"]
+    }
+
+    func ytmStreamURL(videoId: String) -> String {
+        var comp = URLComponents(url: baseURL.appendingPathComponent("api/music/ytm/stream"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [URLQueryItem(name: "video_id", value: videoId)]
+        return comp?.url?.absoluteString ?? "\(baseURLString)/api/music/ytm/stream?video_id=\(videoId)"
+    }
+
+    func requestJSONObject(
+        _ path: String,
+        method: String = "GET",
+        queryItems: [URLQueryItem]? = nil,
+        jsonBody: [String: Any]? = nil,
+        timeout: TimeInterval = 25
+    ) async throws -> [String: Any] {
+        var comp = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)
+        if let queryItems, !queryItems.isEmpty {
+            comp?.queryItems = queryItems
+        }
+        guard let url = comp?.url else {
+            throw APIError.server("无效请求地址")
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = method
+        if let t = token, !t.isEmpty {
+            req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        }
+        if let jsonBody {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
+        }
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw APIError.server("无网络响应")
+        }
+        if http.statusCode == 401 {
+            throw APIError.unauthorized
+        }
+        let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        if http.statusCode >= 400 {
+            let msg = (parsed["error"] as? String) ?? "HTTP \(http.statusCode)"
+            throw APIError.server(msg)
+        }
+        return parsed
+    }
 }

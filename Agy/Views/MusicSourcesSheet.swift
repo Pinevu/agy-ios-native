@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// 多渠道与自建音乐服务器管理面板
 struct MusicSourcesSheet: View {
@@ -9,12 +10,108 @@ struct MusicSourcesSheet: View {
 
     @State private var editingServer: SelfHostedMusicServer? = nil
     @State private var showAddServer = false
+    @State private var showYTMConnect = false
     @State private var testingServerId: String? = nil
     @State private var testResults: [String: (ok: Bool, text: String)] = [:]
 
     var body: some View {
         NavigationStack {
             List {
+                // MARK: YouTube Music 会员账号（完整全曲、播客、个性首页与个人曲库）
+                Section {
+                    if music.ytmStatus.connected {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(red: 0.96, green: 0.13, blue: 0.18))
+                                        .frame(width: 34, height: 34)
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .offset(x: 1)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(music.ytmStatus.accountName.isEmpty ? "YouTube Music 会员" : music.ytmStatus.accountName)
+                                            .font(.system(size: 15.5, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                        Text("已连接")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.green.opacity(0.18), in: Capsule())
+                                    }
+                                    Text(music.ytmStatus.channelHandle.isEmpty ? "完整全曲 · 播客 · 个人歌单与同步歌词已就绪" : "\(music.ytmStatus.channelHandle) · 完整全曲与播客已就绪")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            HStack(spacing: 14) {
+                                Button("重新同步") {
+                                    Task {
+                                        await music.loadYTMHome(moodParams: "")
+                                        await music.loadYTMLibrary(force: true)
+                                    }
+                                }
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.cyan)
+                                .buttonStyle(.plain)
+
+                                Button("更新凭据") {
+                                    showYTMConnect = true
+                                }
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.8))
+                                .buttonStyle(.plain)
+
+                                Spacer()
+
+                                Button("断开连接", role: .destructive) {
+                                    Task { await music.disconnectYTM() }
+                                }
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.red.opacity(0.88))
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    } else {
+                        Button {
+                            showYTMConnect = true
+                        } label: {
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(red: 0.96, green: 0.13, blue: 0.18))
+                                        .frame(width: 34, height: 34)
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .offset(x: 1)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("连接我的 YouTube Music 会员")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text("解锁完整 256k 无广告全曲、播客、个性化首页与你的喜欢/歌单")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                } header: {
+                    Text("YouTube Music 会员（完整全曲与播客）")
+                }
+
                 // MARK: 自建音乐服务器
                 Section {
                     if music.selfHostedServers.isEmpty {
@@ -173,6 +270,13 @@ struct MusicSourcesSheet: View {
             .sheet(item: $editingServer) { srv in
                 MusicServerEditorSheet(existing: srv)
                     .preferredColorScheme(.dark)
+            }
+            .sheet(isPresented: $showYTMConnect) {
+                YTMConnectSheet()
+                    .preferredColorScheme(.dark)
+            }
+            .task {
+                await music.refreshYTMStatus()
             }
         }
     }
@@ -435,5 +539,123 @@ struct MusicServerEditorSheet: View {
         let draft = buildDraft()
         music.upsertSelfHostedServer(draft, secret: secret)
         dismiss()
+    }
+}
+
+// MARK: - YouTube Music 会员凭据连接弹窗（支持导入 cookies.txt 或粘贴浏览器 Cookie / 请求头）
+
+struct YTMConnectSheet: View {
+    @ObservedObject private var music = MusicPlayerManager.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var rawCookies: String = ""
+    @State private var isConnecting: Bool = false
+    @State private var showFileImporter: Bool = false
+    @State private var statusBanner: (ok: Bool, text: String)? = nil
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("如何导出你的 YouTube Music 会员 Cookie") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("1. 在电脑或手机浏览器登录 music.youtube.com（确认右上角是你的会员账号）。")
+                        Text("2. 方式 A：用浏览器扩展（如 Get cookies.txt LOCALLY）导出 youtube.com 的 cookies.txt，点下方「导入 cookies.txt 文件」。")
+                        Text("3. 方式 B：在浏览器开发者工具（F12 → Network）点任意 music.youtube.com 请求，复制 Request Headers 或 Cookie 字符串粘贴到下方。")
+                        Text("凭据仅以 0600 权限加密保存在你自己的 VPS 上，绝不上传任何第三方。")
+                            .foregroundStyle(.green)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+
+                Section("导入方式") {
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("从「文件」导入 cookies.txt", systemImage: "doc.badge.plus")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.cyan)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("或直接粘贴 Cookie / Request Headers")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextEditor(text: $rawCookies)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(minHeight: 130)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                    }
+                }
+
+                Section {
+                    Button {
+                        connect()
+                    } label: {
+                        HStack {
+                            if isConnecting { ProgressView().padding(.trailing, 4) }
+                            Text(isConnecting ? "正在验证 YouTube Music 会员…" : "验证并同步我的 YouTube Music 曲库")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .disabled(isConnecting || rawCookies.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let b = statusBanner {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: b.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(b.ok ? .green : .orange)
+                            Text(b.text)
+                                .font(.footnote)
+                                .foregroundStyle(b.ok ? .green : .orange)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("连接 YouTube Music 会员")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.plainText, .data],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    if let content = try? String(contentsOf: url, encoding: .utf8), !content.isEmpty {
+                        rawCookies = content
+                        statusBanner = (true, "已读取 \(url.lastPathComponent)，点击下方按钮验证连接")
+                    } else {
+                        statusBanner = (false, "读取文件失败，请确认是 UTF-8 文本格式")
+                    }
+                case .failure(let err):
+                    statusBanner = (false, "选择文件失败：\(err.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func connect() {
+        let trimmed = rawCookies.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isConnecting = true
+        statusBanner = nil
+        Task {
+            let res = await music.connectYTM(rawCookies: trimmed)
+            isConnecting = false
+            statusBanner = (res.ok, res.message)
+            if res.ok {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                dismiss()
+            }
+        }
     }
 }

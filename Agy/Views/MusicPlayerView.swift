@@ -23,6 +23,7 @@ struct MusicPlayerView: View {
     }
 
     enum LibrarySection: String, CaseIterable {
+        case ytm = "YTM 会员"
         case history = "播放历史"
         case liked = "我喜欢"
         case playlists = "我的歌单"
@@ -37,6 +38,7 @@ struct MusicPlayerView: View {
     @State private var newPlaylistName = ""
     @State private var showAddStreamSheet = false
     @State private var showSourcesSheet = false
+    @State private var showYTMConnectSheet = false
     @State private var customStreamTitle = ""
     @State private var customStreamArtist = ""
     @State private var customStreamURL = ""
@@ -146,6 +148,10 @@ struct MusicPlayerView: View {
                 }
             })
             .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showYTMConnectSheet) {
+            YTMConnectSheet()
+                .preferredColorScheme(.dark)
         }
         .alert("新建歌单", isPresented: $showCreatePlaylistAlert) {
             TextField("歌单名称（例如：晚风歌单）", text: $newPlaylistName)
@@ -357,31 +363,129 @@ struct MusicPlayerView: View {
     private var exploreContent: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                // 心情/风格过滤胶囊
+                // 顶部心情/频道胶囊：已连 YouTube Music 会员时直接展示真实 YTM 频道（播客/休闲放松/焕活能量/轻松愉悦/派对…）
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(moodChips, id: \.self) { chip in
-                            let selected = selectedMoodChip == chip
+                        if music.ytmStatus.connected {
+                            let isHomeSelected = music.selectedYTMMoodParams.isEmpty
                             Button {
-                                selectedMoodChip = chip
-                                if chip == "华语精选", let pl = music.featuredPlaylists.first(where: { $0.id == "curated-mandopop" }) {
-                                    activePlaylist = pl
-                                }
+                                Task { await music.loadYTMHome(moodParams: "") }
                             } label: {
-                                Text(chip)
-                                    .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
-                                    .foregroundStyle(selected ? Color.black : Color.white.opacity(0.9))
+                                Text("为你推荐")
+                                    .font(.system(size: 13.5, weight: isHomeSelected ? .semibold : .medium))
+                                    .foregroundStyle(isHomeSelected ? Color.black : Color.white.opacity(0.9))
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 7.5)
                                     .background(
-                                        selected ? Color.white : Color.white.opacity(0.10),
+                                        isHomeSelected ? Color.white : Color.white.opacity(0.10),
                                         in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                                     )
                             }
                             .buttonStyle(.plain)
+
+                            ForEach(music.ytmMoods) { mood in
+                                let selected = music.selectedYTMMoodParams == mood.params
+                                Button {
+                                    Task { await music.loadYTMHome(moodParams: mood.params) }
+                                } label: {
+                                    Text(mood.title)
+                                        .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? Color.black : Color.white.opacity(0.9))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7.5)
+                                        .background(
+                                            selected ? Color.white : Color.white.opacity(0.10),
+                                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        } else {
+                            ForEach(moodChips, id: \.self) { chip in
+                                let selected = selectedMoodChip == chip
+                                Button {
+                                    selectedMoodChip = chip
+                                    if chip == "华语精选", let pl = music.featuredPlaylists.first(where: { $0.id == "curated-mandopop" }) {
+                                        activePlaylist = pl
+                                    }
+                                } label: {
+                                    Text(chip)
+                                        .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? Color.black : Color.white.opacity(0.9))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7.5)
+                                        .background(
+                                            selected ? Color.white : Color.white.opacity(0.10),
+                                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
+                }
+
+                // YouTube Music 会员完整首页内容（含 16:9 播客/视频大卡片、时长角标、个人推荐与分类歌单）
+                if music.ytmStatus.connected {
+                    if music.isLoadingYTMMood && music.ytmShelves.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView().tint(.white)
+                            Text("正在加载你的 YouTube Music 会员首页…")
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(.white.opacity(0.7))
+                        }
+                        .padding(.horizontal, 16)
+                    } else {
+                        ForEach(music.ytmShelves) { shelf in
+                            ytmShelfSection(shelf)
+                        }
+                    }
+                } else {
+                    Button {
+                        showYTMConnectSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color(red: 0.96, green: 0.13, blue: 0.18))
+                                    .frame(width: 38, height: 38)
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .offset(x: 1)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("连接我的 YouTube Music 会员")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(.white)
+                                Text("解锁完整版 YouTube Music 首页、播客、256k 全曲与个人歌单")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.68))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(
+                            LinearGradient(
+                                colors: [Color(red: 0.96, green: 0.13, blue: 0.18).opacity(0.24), Color.white.opacity(0.06)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(Color(red: 0.96, green: 0.13, blue: 0.18).opacity(0.42), lineWidth: 0.7)
+                        )
+                        .padding(.horizontal, 16)
+                    }
+                    .buttonStyle(.plain)
                 }
 
                 // 自建音乐服务器曲库与歌单（已配置时置顶展示；未配置时展示精巧接入入口）
@@ -866,32 +970,250 @@ struct MusicPlayerView: View {
 
     private var libraryContent: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 8) {
-                ForEach(LibrarySection.allCases, id: \.self) { sec in
-                    let active = librarySection == sec
-                    Button {
-                        librarySection = sec
-                    } label: {
-                        Text(sec.rawValue)
-                            .font(.system(size: 13.5, weight: active ? .semibold : .medium))
-                            .foregroundStyle(active ? .black : .white.opacity(0.85))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(active ? Color.white : Color.white.opacity(0.10), in: Capsule())
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LibrarySection.allCases, id: \.self) { sec in
+                        let active = librarySection == sec
+                        Button {
+                            librarySection = sec
+                            if sec == .ytm {
+                                Task { await music.loadYTMLibrary() }
+                            }
+                        } label: {
+                            Text(sec.rawValue)
+                                .font(.system(size: 13.5, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? .black : .white.opacity(0.85))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(active ? Color.white : Color.white.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
-                Spacer(minLength: 0)
+                .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 16)
 
             switch librarySection {
+            case .ytm:
+                ytmLibraryView
             case .history:
                 historyListView
             case .liked:
                 likedListView
             case .playlists:
                 customPlaylistsView
+            }
+        }
+    }
+
+    // MARK: - YouTube Music 首页货架与会员媒体库视图
+
+    private func ytmShelfSection(_ shelf: YTMHomeShelf) -> some View {
+        let shelfTracks: [MusicTrack] = shelf.items.compactMap {
+            if case .track(let t) = $0 { return t }
+            return nil
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            sectionHeader(shelf.title)
+            if shelf.style == .video {
+                // 16:9 宽屏视频 / 播客卡片（还原官方 YouTube Music 播客与历史/冥想大卡片风格）
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 14) {
+                        ForEach(shelf.items) { item in
+                            switch item {
+                            case .track(let track):
+                                Button {
+                                    music.play(track: track, inQueue: shelfTracks)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 7) {
+                                        ZStack(alignment: .bottomTrailing) {
+                                            MusicArtworkView(urlString: track.artworkURL, cornerRadius: 11)
+                                                .frame(width: 268, height: 150)
+                                            if track.duration > 0 {
+                                                Text(track.formattedDuration)
+                                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 3)
+                                                    .background(Color.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                                    .padding(8)
+                                            }
+                                        }
+                                        Text(track.title)
+                                            .font(.system(size: 14.5, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        Text(track.metaSubtitle ?? track.artist)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.white.opacity(0.60))
+                                            .lineLimit(1)
+                                    }
+                                    .frame(width: 268, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+                            case .playlist(let pl):
+                                playlistCard(pl, width: 154)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            } else if shelf.style == .playlist {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(shelf.items) { item in
+                            switch item {
+                            case .playlist(let pl):
+                                playlistCard(pl, width: 154)
+                            case .track(let track):
+                                Button {
+                                    music.play(track: track, inQueue: shelfTracks)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 7) {
+                                        MusicArtworkView(urlString: track.artworkURL, cornerRadius: 11)
+                                            .frame(width: 148, height: 148)
+                                        Text(track.title)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        Text(track.artist)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.white.opacity(0.58))
+                                            .lineLimit(1)
+                                    }
+                                    .frame(width: 148, alignment: .leading)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            } else {
+                let cols = chunkTracks(shelfTracks, size: 4)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 14) {
+                        ForEach(Array(cols.enumerated()), id: \.offset) { _, colTracks in
+                            VStack(spacing: 8) {
+                                ForEach(colTracks) { track in
+                                    MusicTrackRow(
+                                        track: track,
+                                        isCurrent: music.currentTrack?.id == track.id,
+                                        isPlaying: music.isPlaying && music.currentTrack?.id == track.id,
+                                        onTap: { music.play(track: track, inQueue: shelfTracks) },
+                                        onAddToPlaylist: { trackForPlaylistPicker = track }
+                                    )
+                                }
+                            }
+                            .frame(width: min(UIScreen.main.bounds.width - 44, 332))
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+        }
+    }
+
+    private var ytmLibraryView: some View {
+        Group {
+            if !music.ytmStatus.connected {
+                VStack(spacing: 14) {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 42))
+                        .foregroundStyle(Color(red: 0.96, green: 0.13, blue: 0.18))
+                    Text("尚未连接 YouTube Music 会员")
+                        .font(.system(size: 16.5, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text("连接后可直接同步你在 YouTube Music 里的「顶过的音乐」、个人歌单与听歌历史，并全曲无广告畅听。")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 34)
+                    Button("立即连接会员账号") {
+                        showYTMConnectSheet = true
+                    }
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .background(Color(red: 0.96, green: 0.13, blue: 0.18), in: Capsule())
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if music.isLoadingYTMLibrary && music.ytmLikedSongs.isEmpty && music.ytmLibraryPlaylists.isEmpty {
+                VStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text("正在同步你的 YouTube Music 会员曲库…")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        if !music.ytmLibraryPlaylists.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                sectionHeader("我的 YTM 歌单", subtitle: music.ytmStatus.accountName)
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 12) {
+                                        ForEach(music.ytmLibraryPlaylists) { pl in
+                                            playlistCard(pl, width: 138)
+                                        }
+                                    }
+                                    .padding(.horizontal, 16)
+                                }
+                            }
+                        }
+
+                        if !music.ytmLikedSongs.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    sectionHeader("顶过的音乐", subtitle: "\(music.ytmLikedSongs.count) 首")
+                                    Spacer()
+                                    Button("播放全部") {
+                                        music.playPlaylist(music.ytmLikedSongs)
+                                    }
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(0.14), in: Capsule())
+                                    .padding(.trailing, 16)
+                                }
+                                ForEach(music.ytmLikedSongs.prefix(30)) { track in
+                                    MusicTrackRow(
+                                        track: track,
+                                        isCurrent: music.currentTrack?.id == track.id,
+                                        isPlaying: music.isPlaying && music.currentTrack?.id == track.id,
+                                        onTap: { music.play(track: track, inQueue: music.ytmLikedSongs) },
+                                        onAddToPlaylist: { trackForPlaylistPicker = track }
+                                    )
+                                    .padding(.horizontal, 16)
+                                }
+                            }
+                        }
+
+                        if !music.ytmHistory.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                sectionHeader("YTM 云端听歌历史")
+                                ForEach(music.ytmHistory.prefix(20)) { track in
+                                    MusicTrackRow(
+                                        track: track,
+                                        isCurrent: music.currentTrack?.id == track.id,
+                                        isPlaying: music.isPlaying && music.currentTrack?.id == track.id,
+                                        onTap: { music.play(track: track, inQueue: music.ytmHistory) },
+                                        onAddToPlaylist: { trackForPlaylistPicker = track }
+                                    )
+                                    .padding(.horizontal, 16)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.bottom, 24)
+                }
+                .refreshable {
+                    await music.loadYTMLibrary(force: true)
+                }
             }
         }
     }
@@ -2221,7 +2543,9 @@ struct MusicTrackRow: View {
                         .lineLimit(1)
 
                     if !track.isPreview {
-                        let badgeColor: Color = track.source.isSelfHosted ? .cyan : (track.isLiveStream ? .pink : .green)
+                        let badgeColor: Color = track.source == .youtubeMusic
+                            ? Color(red: 0.96, green: 0.20, blue: 0.25)
+                            : (track.source.isSelfHosted ? .cyan : (track.isLiveStream ? .pink : .green))
                         Text(track.source.badgeText)
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(badgeColor)

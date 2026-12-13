@@ -4,6 +4,7 @@ import UIKit
 private enum SettingsRoute: Hashable {
     case accounts
     case usage
+    case fallbackModels
     case files
     case terminal
     case skills
@@ -123,6 +124,15 @@ struct SettingsSheet: View {
                             icon: "gauge.with.needle",
                             tint: .green,
                             badge: state.lastQuotaSnapshot?.plan
+                        )
+                    }
+
+                    NavigationLink(value: SettingsRoute.fallbackModels) {
+                        settingsRow(
+                            title: "备用第三方模型 (OpenAI)",
+                            icon: "arrow.triangle.branch",
+                            tint: .orange,
+                            badge: "兜底"
                         )
                     }
                 }
@@ -502,6 +512,8 @@ struct SettingsSheet: View {
                     AccountsSheet(embedded: true)
                 case .usage:
                     QuotaSheet(embedded: true)
+                case .fallbackModels:
+                    FallbackModelsSheet(embedded: true)
                 case .files:
                     FileBrowserSheet(embedded: true)
                 case .terminal:

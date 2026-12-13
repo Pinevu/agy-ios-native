@@ -3,6 +3,7 @@ import Foundation
 // MARK: - 音乐数据源与曲目模型
 
 enum MusicSource: String, Codable, CaseIterable, Hashable {
+    case youtubeMusic
     case subsonic
     case jellyfin
     case vpsFolder
@@ -15,6 +16,7 @@ enum MusicSource: String, Codable, CaseIterable, Hashable {
 
     var displayName: String {
         switch self {
+        case .youtubeMusic: return "YouTube Music"
         case .subsonic: return "Navidrome/Subsonic"
         case .jellyfin: return "Jellyfin/Emby"
         case .vpsFolder: return "VPS 曲库"
@@ -29,6 +31,7 @@ enum MusicSource: String, Codable, CaseIterable, Hashable {
 
     var badgeText: String {
         switch self {
+        case .youtubeMusic: return "YTM"
         case .subsonic, .jellyfin: return "自建"
         case .vpsFolder: return "VPS"
         case .m3uFeed: return "自建源"
@@ -51,6 +54,7 @@ enum MusicSource: String, Codable, CaseIterable, Hashable {
 
 enum MusicSearchFilter: String, CaseIterable, Identifiable {
     case all = "全部"
+    case youtubeMusic = "YouTube Music"
     case selfHosted = "自建曲库"
     case audius = "完整曲目"
     case itunes = "华语/全球"
@@ -58,6 +62,46 @@ enum MusicSearchFilter: String, CaseIterable, Identifiable {
     case radio = "音乐电台"
 
     var id: String { rawValue }
+}
+
+// MARK: - YouTube Music 会员状态与首页数据结构
+
+struct YTMStatusInfo: Equatable {
+    var connected: Bool = false
+    var accountName: String = ""
+    var channelHandle: String = ""
+    var cookieCount: Int = 0
+}
+
+struct YTMHomeMood: Identifiable, Hashable {
+    var id: String { params }
+    let title: String
+    let params: String
+}
+
+enum YTMHomeShelfStyle: String {
+    case video
+    case music
+    case playlist
+}
+
+enum YTMHomeShelfItem: Identifiable, Hashable {
+    case track(MusicTrack)
+    case playlist(MusicPlaylist)
+
+    var id: String {
+        switch self {
+        case .track(let t): return "t-\(t.id)"
+        case .playlist(let p): return "p-\(p.id)"
+        }
+    }
+}
+
+struct YTMHomeShelf: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let style: YTMHomeShelfStyle
+    let items: [YTMHomeShelfItem]
 }
 
 // MARK: - 自建音乐服务器与多渠道配置
@@ -216,6 +260,8 @@ struct MusicTrack: Identifiable, Codable, Hashable {
     let serverSongId: String?
     let customHeaders: [String: String]?
     let isLiveStream: Bool
+    let isWideArtwork: Bool
+    let metaSubtitle: String?
 
     init(
         id: String,
@@ -231,7 +277,9 @@ struct MusicTrack: Identifiable, Codable, Hashable {
         serverId: String? = nil,
         serverSongId: String? = nil,
         customHeaders: [String: String]? = nil,
-        isLiveStream: Bool = false
+        isLiveStream: Bool = false,
+        isWideArtwork: Bool = false,
+        metaSubtitle: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -247,11 +295,13 @@ struct MusicTrack: Identifiable, Codable, Hashable {
         self.serverSongId = serverSongId
         self.customHeaders = customHeaders
         self.isLiveStream = isLiveStream
+        self.isWideArtwork = isWideArtwork
+        self.metaSubtitle = metaSubtitle
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, artist, album, artworkURL, streamURL, duration, source, isPreview, genre
-        case serverId, serverSongId, customHeaders, isLiveStream
+        case serverId, serverSongId, customHeaders, isLiveStream, isWideArtwork, metaSubtitle
     }
 
     init(from decoder: Decoder) throws {
@@ -270,6 +320,8 @@ struct MusicTrack: Identifiable, Codable, Hashable {
         serverSongId = try c.decodeIfPresent(String.self, forKey: .serverSongId)
         customHeaders = try c.decodeIfPresent([String: String].self, forKey: .customHeaders)
         isLiveStream = try c.decodeIfPresent(Bool.self, forKey: .isLiveStream) ?? false
+        isWideArtwork = try c.decodeIfPresent(Bool.self, forKey: .isWideArtwork) ?? false
+        metaSubtitle = try c.decodeIfPresent(String.self, forKey: .metaSubtitle)
     }
 
     var formattedDuration: String {
@@ -301,6 +353,7 @@ enum MusicPlaylistKind: String, Codable, Hashable {
     case jellyfinRemote
     case vpsFolder
     case m3uFeed
+    case youtubeMusicRemote
 }
 
 struct MusicPlaylist: Identifiable, Codable, Hashable {

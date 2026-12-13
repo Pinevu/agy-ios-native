@@ -85,7 +85,17 @@ final class MusicPlayerManager: ObservableObject {
     @Published var lyricsState: MusicLyricsState = .idle
     @Published var activeLyricIndex: Int? = nil
 
-    // MARK: - 发现页、多渠道、自建服务器、搜索、歌单、收藏与历史
+    // MARK: - 发现页、YouTube Music 会员、多渠道、自建服务器、搜索、歌单、收藏与历史
+
+    @Published var ytmStatus = YTMStatusInfo()
+    @Published var ytmMoods: [YTMHomeMood] = []
+    @Published var ytmShelves: [YTMHomeShelf] = []
+    @Published var selectedYTMMoodParams: String = ""
+    @Published var isLoadingYTMMood: Bool = false
+    @Published var ytmLikedSongs: [MusicTrack] = []
+    @Published var ytmLibraryPlaylists: [MusicPlaylist] = []
+    @Published var ytmHistory: [MusicTrack] = []
+    @Published var isLoadingYTMLibrary: Bool = false
 
     @Published var selfHostedServers: [SelfHostedMusicServer] = []
     @Published var onlineChannels: MusicOnlineChannelsConfig = MusicOnlineChannelsConfig()
@@ -301,14 +311,239 @@ final class MusicPlayerManager: ObservableObject {
         await selfHosted.testConnection(server: server, overrideSecret: overrideSecret)
     }
 
-    // MARK: - 首页发现内容加载（并行聚合自建服务器 + 在线渠道 + 电台）
+    // MARK: - YouTube Music 会员曲库接入（走本机 VPS 后端代理，完整全曲/播客/歌单/歌词）
+
+    func refreshYTMStatus() async {
+        do {
+            let obj = try await APIClient.shared.requestJSONObject("api/music/ytm/status", timeout: 10)
+            ytmStatus = YTMStatusInfo(
+                connected: (obj["connected"] as? Bool) ?? false,
+                accountName: (obj["account_name"] as? String) ?? "",
+                channelHandle: (obj["channel_handle"] as? String) ?? "",
+                cookieCount: (obj["cookie_count"] as? Int) ?? 0
+            )
+        } catch {
+            // 兼容旧版尚未重启的服务端，静默降级不报错
+        }
+    }
+
+    func connectYTM(rawCookies: String) async -> (ok: Bool, message: String) {
+        do {
+            let obj = try await APIClient.shared.requestJSONObject(
+                "api/music/ytm/auth",
+                method: "POST",
+                jsonBody: ["cookies": rawCookies],
+                timeout: 25
+            )
+            let ok = (obj["ok"] as? Bool) ?? false
+            if ok {
+                ytmStatus = YTMStatusInfo(
+                    connected: true,
+                    accountName: (obj["account_name"] as? String) ?? "YouTube Music 会员",
+                    channelHandle: (obj["channel_handle"] as? String) ?? "",
+                    cookieCount: (obj["cookie_count"] as? Int) ?? 0
+                )
+                playlistTracksCache.removeAll()
+                await loadYTMHome(moodParams: "")
+                await loadYTMLibrary(force: true)
+                return (true, "已连接会员账号：\(ytmStatus.accountName)")
+            }
+            return (false, (obj["error"] as? String) ?? "连接失败")
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    func disconnectYTM() async {
+        _ = try? await APIClient.shared.requestJSONObject("api/music/ytm/auth", method: "DELETE", timeout: 12)
+        ytmStatus = YTMStatusInfo()
+        ytmMoods = []
+        ytmShelves = []
+        selectedYTMMoodParams = ""
+        ytmLikedSongs = []
+        ytmLibraryPlaylists = []
+        ytmHistory = []
+        playlistTracksCache.removeAll()
+    }
+
+    func loadYTMHome(moodParams: String) async {
+        guard ytmStatus.connected else { return }
+        selectedYTMMoodParams = moodParams
+        isLoadingYTMMood = true
+        defer { isLoadingYTMMood = false }
+
+        do {
+            let qItems = moodParams.isEmpty ? nil : [URLQueryItem(name: "mood", value: moodParams)]
+            let obj = try await APIClient.shared.requestJSONObject("api/music/ytm/home", queryItems: qItems, timeout: 22)
+            if let moodsArr = obj["moods"] as? [[String: Any]], !moodsArr.isEmpty {
+                ytmMoods = moodsArr.compactMap { m in
+                    guard let title = m["title"] as? String, let params = m["params"] as? String else { return nil }
+                    return YTMHomeMood(title: title, params: params)
+                }
+            }
+            if let shelvesArr = obj["shelves"] as? [[String: Any]] {
+                ytmShelves = shelvesArr.enumerated().compactMap { idx, sh in
+                    let title = (sh["title"] as? String) ?? "为你推荐"
+                    let style = YTMHomeShelfStyle(rawValue: (sh["style"] as? String) ?? "music") ?? .music
+                    let rawItems = (sh["items"] as? [[String: Any]]) ?? []
+                    let parsed: [YTMHomeShelfItem] = rawItems.compactMap { parseYTMShelfItem($0) }
+                    guard !parsed.isEmpty else { return nil }
+                    return YTMHomeShelf(id: "ytm-sh-\(idx)-\(title)", title: title, style: style, items: parsed)
+                }
+            }
+        } catch {}
+    }
+
+    func loadYTMLibrary(force: Bool = false) async {
+        guard ytmStatus.connected else { return }
+        if !force && (!ytmLikedSongs.isEmpty || !ytmLibraryPlaylists.isEmpty || !ytmHistory.isEmpty) { return }
+        isLoadingYTMLibrary = true
+        defer { isLoadingYTMLibrary = false }
+
+        do {
+            let obj = try await APIClient.shared.requestJSONObject("api/music/ytm/library", timeout: 22)
+            if let arr = obj["liked_songs"] as? [[String: Any]] {
+                ytmLikedSongs = arr.compactMap(parseYTMTrack)
+            }
+            if let arr = obj["playlists"] as? [[String: Any]] {
+                ytmLibraryPlaylists = arr.compactMap(parseYTMPlaylist)
+            }
+            if let arr = obj["history"] as? [[String: Any]] {
+                ytmHistory = arr.compactMap(parseYTMTrack)
+            }
+        } catch {}
+    }
+
+    func searchYTM(query: String, filter: String = "all", limit: Int = 20) async -> [MusicTrack] {
+        guard ytmStatus.connected else { return [] }
+        do {
+            let obj = try await APIClient.shared.requestJSONObject(
+                "api/music/ytm/search",
+                queryItems: [
+                    URLQueryItem(name: "q", value: query),
+                    URLQueryItem(name: "filter", value: filter),
+                    URLQueryItem(name: "limit", value: "\(limit)")
+                ],
+                timeout: 18
+            )
+            let arr = obj["tracks"] as? [[String: Any]] ?? []
+            return arr.compactMap(parseYTMTrack)
+        } catch {
+            return []
+        }
+    }
+
+    private func fetchYTMPlaylistTracks(playlistId: String) async -> [MusicTrack] {
+        guard ytmStatus.connected else { return [] }
+        do {
+            let obj = try await APIClient.shared.requestJSONObject(
+                "api/music/ytm/playlist",
+                queryItems: [URLQueryItem(name: "id", value: playlistId)],
+                timeout: 22
+            )
+            let arr = obj["tracks"] as? [[String: Any]] ?? []
+            return arr.compactMap(parseYTMTrack)
+        } catch {
+            return []
+        }
+    }
+
+    private func fetchYTMLyrics(videoId: String) async -> MusicLyricsState? {
+        guard ytmStatus.connected, !videoId.isEmpty else { return nil }
+        do {
+            let obj = try await APIClient.shared.requestJSONObject(
+                "api/music/ytm/lyrics",
+                queryItems: [URLQueryItem(name: "video_id", value: videoId)],
+                timeout: 12
+            )
+            guard (obj["has_lyrics"] as? Bool) == true else { return nil }
+            if let syncedArr = obj["synced"] as? [[String: Any]], !syncedArr.isEmpty {
+                let lines: [LyricLine] = syncedArr.enumerated().compactMap { idx, item in
+                    guard let txt = item["text"] as? String else { return nil }
+                    let sec = (item["time"] as? Double) ?? Double(item["time"] as? Int ?? 0)
+                    return LyricLine(id: "ytm-lyr-\(idx)-\(Int(sec * 1000))", time: sec, text: txt.isEmpty ? "♪" : txt)
+                }.sorted { $0.time < $1.time }
+                if !lines.isEmpty { return .synced(lines) }
+            }
+            if let plain = obj["plain"] as? String, !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let lines = plain.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                if !lines.isEmpty { return .plain(lines) }
+            }
+        } catch {}
+        return nil
+    }
+
+    private func parseYTMShelfItem(_ item: [String: Any]) -> YTMHomeShelfItem? {
+        let kind = (item["kind"] as? String) ?? ""
+        if kind == "track", let t = parseYTMTrack(item) {
+            return .track(t)
+        }
+        if kind == "playlist", let p = parseYTMPlaylist(item) {
+            return .playlist(p)
+        }
+        return nil
+    }
+
+    private func parseYTMTrack(_ item: [String: Any]) -> MusicTrack? {
+        guard let vid = item["video_id"] as? String, !vid.isEmpty,
+              let title = item["title"] as? String, !title.isEmpty else { return nil }
+        let artist = (item["artist"] as? String) ?? "YouTube Music"
+        let album = (item["album"] as? String) ?? "YouTube Music"
+        let art = item["artwork_url"] as? String
+        let dur = (item["duration"] as? Double) ?? Double(item["duration"] as? Int ?? 0)
+        let isWide = (item["is_wide"] as? Bool) ?? false
+        let meta = item["meta_subtitle"] as? String
+        return MusicTrack(
+            id: "ytm-\(vid)",
+            title: title,
+            artist: artist,
+            album: album,
+            artworkURL: art,
+            streamURL: APIClient.shared.ytmStreamURL(videoId: vid),
+            duration: dur,
+            source: .youtubeMusic,
+            isPreview: false,
+            serverSongId: vid,
+            customHeaders: APIClient.shared.authHeaders,
+            isLiveStream: false,
+            isWideArtwork: isWide,
+            metaSubtitle: meta
+        )
+    }
+
+    private func parseYTMPlaylist(_ item: [String: Any]) -> MusicPlaylist? {
+        guard let pid = item["playlist_id"] as? String, !pid.isEmpty,
+              let title = item["title"] as? String, !title.isEmpty else { return nil }
+        let sub = (item["subtitle"] as? String) ?? "YouTube Music 歌单"
+        let curator = (item["curator"] as? String) ?? "YouTube Music"
+        let art = item["artwork_url"] as? String
+        let cnt = (item["track_count"] as? Int) ?? 0
+        return MusicPlaylist(
+            id: "ytm-pl-\(pid)",
+            title: title,
+            subtitle: sub,
+            curator: curator,
+            artworkURL: art,
+            kind: .youtubeMusicRemote,
+            remoteId: pid,
+            trackCount: cnt,
+            accentHex: "#E11D48"
+        )
+    }
+
+    // MARK: - 首页发现内容加载（并行聚合 YouTube Music 会员 + 自建服务器 + 在线渠道 + 电台）
 
     func loadHomeIfNeeded(force: Bool = false) async {
-        if !force && (!quickPicks.isEmpty || !selfHostedQuickPicks.isEmpty) { return }
+        if !force && (!ytmShelves.isEmpty || !quickPicks.isEmpty || !selfHostedQuickPicks.isEmpty) { return }
         guard !isLoadingHome else { return }
         isLoadingHome = true
         homeError = nil
         defer { isLoadingHome = false }
+
+        await refreshYTMStatus()
+        if ytmStatus.connected {
+            await loadYTMHome(moodParams: selectedYTMMoodParams)
+        }
 
         let activeServers = enabledSelfHostedServers
         let channels = onlineChannels
@@ -458,6 +693,10 @@ final class MusicPlayerManager: ObservableObject {
             } else {
                 fetched = playlist.tracks
             }
+        case .youtubeMusicRemote:
+            if let rid = playlist.remoteId {
+                fetched = await fetchYTMPlaylistTracks(playlistId: rid)
+            }
         case .userCustom:
             fetched = playlist.tracks
         }
@@ -511,6 +750,9 @@ final class MusicPlayerManager: ObservableObject {
         let channels = onlineChannels
 
         switch filter {
+        case .youtubeMusic:
+            return await searchYTM(query: q, filter: "all", limit: 25)
+
         case .selfHosted:
             var out: [MusicTrack] = []
             for srv in activeServers {
@@ -533,13 +775,14 @@ final class MusicPlayerManager: ObservableObject {
 
         case .all:
             let hasCJK = q.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+            async let ytmRes: [MusicTrack] = ytmStatus.connected ? searchYTM(query: q, filter: "all", limit: 18) : []
             async let selfRes: [MusicTrack] = searchAllSelfHosted(activeServers, query: q, limit: 15)
             async let itunesRes: [MusicTrack] = channels.enableITunes ? catalog.searchITunes(query: q, limit: 14) : []
             async let audiusRes: [MusicTrack] = channels.enableAudius ? catalog.searchAudius(query: q, limit: 12) : []
             async let deezerRes: [MusicTrack] = channels.enableDeezer ? catalog.searchDeezer(query: q, limit: 12) : []
             async let radioRes: [MusicTrack] = channels.enableRadio ? selfHosted.searchRadio(query: q, limit: 6) : []
 
-            let (sh, it, au, dz, rd) = await (selfRes, itunesRes, audiusRes, deezerRes, radioRes)
+            let (yt, sh, it, au, dz, rd) = await (ytmRes, selfRes, itunesRes, audiusRes, deezerRes, radioRes)
 
             var out: [MusicTrack] = []
             var seen = Set<String>()
@@ -551,7 +794,8 @@ final class MusicPlayerManager: ObservableObject {
                     }
                 }
             }
-            // 自建曲库完整无损音轨永远排最前
+            // YouTube Music 会员完整曲库 + 自建曲库永远排最前
+            appendUnique(yt)
             appendUnique(sh)
             if hasCJK {
                 appendUnique(it)
@@ -1151,6 +1395,11 @@ final class MusicPlayerManager: ObservableObject {
                 headers[k] = v
             }
         }
+        if track.source == .youtubeMusic || track.source == .vpsFolder {
+            for (k, v) in APIClient.shared.authHeaders {
+                headers[k] = v
+            }
+        }
         let asset = AVURLAsset(url: url, options: [
             "AVURLAssetHTTPHeaderFieldsKey": headers
         ])
@@ -1301,7 +1550,9 @@ final class MusicPlayerManager: ObservableObject {
         lyricsTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var resolved: MusicLyricsState? = nil
-            if track.source == .subsonic,
+            if track.source == .youtubeMusic, let vid = track.serverSongId {
+                resolved = await self.fetchYTMLyrics(videoId: vid)
+            } else if track.source == .subsonic,
                let sid = track.serverId,
                let srv = self.selfHostedServers.first(where: { $0.id == sid }) {
                 resolved = await self.selfHosted.fetchSubsonicLyrics(
@@ -1715,10 +1966,14 @@ final class MusicPlayerManager: ObservableObject {
             ]
 
         case "play_liked":
-            guard let first = likedTracks.first else {
+            if ytmStatus.connected && ytmLikedSongs.isEmpty {
+                await loadYTMLibrary(force: false)
+            }
+            let likedPool = !ytmLikedSongs.isEmpty ? ytmLikedSongs : likedTracks
+            guard let first = likedPool.first else {
                 return ["ok": false, "error": "你还没有收藏任何喜欢的歌曲"]
             }
-            playInVoiceMode(track: first, inQueue: likedTracks)
+            playInVoiceMode(track: first, inQueue: likedPool)
             return trackPayload(action: "play_liked", keepVoice: keepVoice)
 
         case "play_history":
@@ -1730,10 +1985,13 @@ final class MusicPlayerManager: ObservableObject {
 
         case "play_playlist":
             await loadHomeIfNeeded()
-            let allPlaylists = customPlaylists + selfHostedPlaylists + featuredPlaylists + audiusPlaylists + deezerPlaylists
+            if ytmStatus.connected && ytmLibraryPlaylists.isEmpty {
+                await loadYTMLibrary(force: false)
+            }
+            let allPlaylists = ytmLibraryPlaylists + customPlaylists + selfHostedPlaylists + featuredPlaylists + audiusPlaylists + deezerPlaylists
             let targetPlaylist: MusicPlaylist?
             if q.isEmpty {
-                targetPlaylist = selfHostedPlaylists.first ?? customPlaylists.first ?? featuredPlaylists.first ?? audiusPlaylists.first
+                targetPlaylist = ytmLibraryPlaylists.first ?? selfHostedPlaylists.first ?? customPlaylists.first ?? featuredPlaylists.first ?? audiusPlaylists.first
             } else {
                 let lower = q.lowercased()
                 targetPlaylist = allPlaylists.first(where: {
@@ -1775,14 +2033,21 @@ final class MusicPlayerManager: ObservableObject {
                 }
                 await loadHomeIfNeeded()
                 let resolved = resolveVoiceSearchFilter(rawSource)
+                let ytmHomeTracks: [MusicTrack] = ytmShelves.flatMap { shelf in
+                    shelf.items.compactMap { if case .track(let t) = $0 { return t }; return nil }
+                }
                 let pool: [MusicTrack]
                 switch resolved.filter {
+                case .youtubeMusic:
+                    pool = !ytmHomeTracks.isEmpty ? ytmHomeTracks : ytmLikedSongs
                 case .selfHosted:
                     pool = selfHostedQuickPicks
                 case .radio:
                     pool = radioStations
                 default:
-                    pool = !selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : (!quickPicks.isEmpty ? quickPicks : radioStations)
+                    pool = !ytmHomeTracks.isEmpty
+                        ? ytmHomeTracks
+                        : (!selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : (!quickPicks.isEmpty ? quickPicks : radioStations))
                 }
                 if let first = pool.first {
                     playInVoiceMode(track: first, inQueue: pool)
@@ -1804,6 +2069,8 @@ final class MusicPlayerManager: ObservableObject {
     private func resolveVoiceSearchFilter(_ rawSource: String?) -> (filter: MusicSearchFilter, kindHint: SelfHostedServerKind?) {
         let s = (rawSource ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch s {
+        case "youtube_music", "ytm", "youtube", "油管":
+            return (.youtubeMusic, nil)
         case "navidrome", "subsonic":
             return (.selfHosted, .subsonic)
         case "jellyfin", "emby":
