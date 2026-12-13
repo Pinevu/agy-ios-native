@@ -251,8 +251,8 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             errorMessage = "实时语音通话进行中，请先挂断后再使用语音输入"
             return
         }
-        stopSpeaking()
-        MusicPlayerManager.shared.pauseForVoiceActivity()
+        stopSpeaking(deactivateAudioSession: false)
+        MusicPlayerManager.shared.beginVoiceActivity(.speechRecording)
         errorMessage = nil
         sttUploadTask?.cancel()
         sttUploadTask = nil
@@ -272,8 +272,11 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         onUpdate: @escaping (String) -> Void,
         onFinish: ((String) -> Void)?
     ) async {
-        guard await ensureSystemSpeechPermissions(), !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else { return }
-        stopRecordingInternal(discardCustomFile: true)
+        guard await ensureSystemSpeechPermissions(), !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else {
+            MusicPlayerManager.shared.endVoiceActivity(.speechRecording)
+            return
+        }
+        stopRecordingInternal(discardCustomFile: true, notifyMusicResume: false)
         recognitionEpoch &+= 1
         let myEpoch = recognitionEpoch
 
@@ -285,9 +288,10 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
         do {
             let session = AVAudioSession.sharedInstance()
-            // 改用 .default 模式（禁用原 .measurement 模式，因 .measurement 会关闭硬件 AGC 与前置增益导致收音极小）
-            try session.setCategory(.playAndRecord, mode: .default, options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
+            // 改用 .default 模式（禁用原 .measurement 模式，因 .measurement 会关闭硬件 AGC 与前置增益导致收音极小）；附加 .mixWithOthers 避免杀断音乐流
+            try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .duckOthers, .defaultToSpeaker, .allowBluetooth])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.speechRecording)
             if session.isInputGainSettable {
                 try? session.setInputGain(1.0)
             }
@@ -365,15 +369,20 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     ) async {
         guard sttConfig.resolvedEndpointURL != nil else {
             errorMessage = "自定义 STT 地址格式无效，请在「语音设置」中检查"
+            MusicPlayerManager.shared.endVoiceActivity(.speechRecording)
             return
         }
-        guard await ensureMicPermission(), !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else { return }
-        stopRecordingInternal(discardCustomFile: true)
+        guard await ensureMicPermission(), !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else {
+            MusicPlayerManager.shared.endVoiceActivity(.speechRecording)
+            return
+        }
+        stopRecordingInternal(discardCustomFile: true, notifyMusicResume: false)
 
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
+            try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .duckOthers, .defaultToSpeaker, .allowBluetooth])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.speechRecording)
             if session.isInputGainSettable {
                 try? session.setInputGain(1.0)
             }
@@ -554,14 +563,19 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             errorMessage = "实时语音通话进行中，请先挂断后再进行录音测试"
             return false
         }
-        stopSpeaking()
+        stopSpeaking(deactivateAudioSession: false)
+        MusicPlayerManager.shared.beginVoiceActivity(.speechRecording)
         errorMessage = nil
-        guard await ensureMicPermission(), !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else { return false }
-        stopRecordingInternal(discardCustomFile: true)
+        guard await ensureMicPermission(), !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else {
+            MusicPlayerManager.shared.endVoiceActivity(.speechRecording)
+            return false
+        }
+        stopRecordingInternal(discardCustomFile: true, notifyMusicResume: false)
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
+            try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .duckOthers, .defaultToSpeaker, .allowBluetooth])
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.speechRecording)
             if session.isInputGainSettable {
                 try? session.setInputGain(1.0)
             }
@@ -658,7 +672,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         return ""
     }
 
-    private func stopRecordingInternal(discardCustomFile: Bool) {
+    private func stopRecordingInternal(discardCustomFile: Bool, notifyMusicResume: Bool = true) {
         recognitionEpoch &+= 1
         systemFinalizeTask?.cancel()
         systemFinalizeTask = nil
@@ -687,9 +701,19 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         isRecording = false
         onLiveUpdate = nil
         onFinishCallback = nil
-        if !RealtimeVoiceManager.shared.phase.isActiveSession {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if notifyMusicResume {
+            deactivateAudioSessionIfIdle()
+            MusicPlayerManager.shared.endVoiceActivity(.speechRecording)
         }
+    }
+
+    private func deactivateAudioSessionIfIdle() {
+        guard !isRecording,
+              speakingItemId == nil,
+              loadingTTSItemId == nil,
+              !RealtimeVoiceManager.shared.phase.isActiveSession,
+              !MusicPlayerManager.shared.isAudioSessionNeeded else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private nonisolated static func boostQuietSpeechBufferIfNeeded(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
@@ -778,11 +802,14 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     }
 
     func speak(text: String, itemId: UUID) {
-        stopSpeaking()
-        MusicPlayerManager.shared.pauseForVoiceActivity()
+        stopSpeaking(deactivateAudioSession: false)
+        MusicPlayerManager.shared.beginVoiceActivity(.speechTTS)
         errorMessage = nil
         let cleaned = Self.stripMarkdown(text)
-        guard !cleaned.isEmpty else { return }
+        guard !cleaned.isEmpty else {
+            MusicPlayerManager.shared.endVoiceActivity(.speechTTS)
+            return
+        }
 
         if isCustomTTSEnabled {
             speakWithCustomTTS(cleanedText: cleaned, itemId: itemId, config: ttsConfig, apiKey: ttsAPIKey)
@@ -794,9 +821,10 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     private func speakWithSystemTTS(cleanedText: String, itemId: UUID) {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.duckOthers])
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
             try? session.overrideOutputAudioPort(.none)
             try session.setActive(true)
+            MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.speechTTS)
         } catch {}
 
         let utterance = AVSpeechUtterance(string: cleanedText)
@@ -857,9 +885,8 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 if self.ttsEpoch == myEpoch {
                     self.loadingTTSItemId = nil
                     self.speakingItemId = nil
-                    if !RealtimeVoiceManager.shared.phase.isActiveSession {
-                        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-                    }
+                    self.deactivateAudioSessionIfIdle()
+                    MusicPlayerManager.shared.endVoiceActivity(.speechTTS)
                 }
             } catch {
                 guard !Task.isCancelled, self.ttsEpoch == myEpoch else { return }
@@ -870,6 +897,8 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                     self.speakWithSystemTTS(cleanedText: cleanedText, itemId: itemId)
                 } else {
                     self.errorMessage = "自定义 TTS 失败：\(error.localizedDescription)"
+                    self.deactivateAudioSessionIfIdle()
+                    MusicPlayerManager.shared.endVoiceActivity(.speechTTS)
                 }
             }
         }
@@ -880,17 +909,20 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         if RealtimeVoiceManager.shared.isCallOngoing {
             return (false, 0, "实时语音通话进行中，请先挂断后再试听")
         }
-        stopSpeaking()
+        stopSpeaking(deactivateAudioSession: false)
+        MusicPlayerManager.shared.beginVoiceActivity(.speechTTS)
         ttsEpoch &+= 1
         let myEpoch = ttsEpoch
         let t0 = Date()
         do {
             let data = try await fetchTTSAudio(text: sampleText, config: config, apiKey: apiKey)
             guard !RealtimeVoiceManager.shared.isCallOngoing else {
+                MusicPlayerManager.shared.endVoiceActivity(.speechTTS)
                 return (false, Int(Date().timeIntervalSince(t0) * 1000), "实时语音通话已开启，已中止试听")
             }
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             try Self.activatePlaybackSession()
+            MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.speechTTS)
             let testId = UUID()
             speakingItemId = testId
             ttsTask = Task { [weak self] in
@@ -898,13 +930,13 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 try? await self.playAudioData(data, epoch: myEpoch)
                 if self.ttsEpoch == myEpoch {
                     self.speakingItemId = nil
-                    if !self.isRecording && !RealtimeVoiceManager.shared.phase.isActiveSession {
-                        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-                    }
+                    self.deactivateAudioSessionIfIdle()
+                    MusicPlayerManager.shared.endVoiceActivity(.speechTTS)
                 }
             }
             return (true, ms, nil)
         } catch {
+            MusicPlayerManager.shared.endVoiceActivity(.speechTTS)
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             return (false, ms, error.localizedDescription)
         }
@@ -981,12 +1013,13 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     private static func activatePlaybackSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .default, options: [.duckOthers])
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
         try? session.overrideOutputAudioPort(.none)
         try session.setActive(true)
     }
 
-    func stopSpeaking() {
+    func stopSpeaking(deactivateAudioSession: Bool = true) {
+        let wasSpeaking = (speakingItemId != nil || loadingTTSItemId != nil || audioPlayer != nil || synthesizer.isSpeaking)
         ttsEpoch &+= 1
         ttsTask?.cancel()
         ttsTask = nil
@@ -1004,8 +1037,9 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
         loadingTTSItemId = nil
         speakingItemId = nil
-        if !isRecording && !RealtimeVoiceManager.shared.phase.isActiveSession {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateAudioSession && wasSpeaking {
+            deactivateAudioSessionIfIdle()
+            MusicPlayerManager.shared.endVoiceActivity(.speechTTS)
         }
     }
 
@@ -1034,18 +1068,16 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
             self.speakingItemId = nil
-            if !self.isRecording && !RealtimeVoiceManager.shared.phase.isActiveSession {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            }
+            self.deactivateAudioSessionIfIdle()
+            MusicPlayerManager.shared.endVoiceActivity(.speechTTS)
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in
             self.speakingItemId = nil
-            if !self.isRecording && !RealtimeVoiceManager.shared.phase.isActiveSession {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            }
+            self.deactivateAudioSessionIfIdle()
+            MusicPlayerManager.shared.endVoiceActivity(.speechTTS)
         }
     }
 

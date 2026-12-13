@@ -3,6 +3,22 @@ import AVFoundation
 import MediaPlayer
 import UIKit
 
+enum VoiceAudioSource: String, Hashable {
+    case realtimeVoice
+    case speechRecording
+    case speechTTS
+    case voiceprintGate
+
+    var usesMicrophone: Bool {
+        switch self {
+        case .realtimeVoice, .speechRecording, .voiceprintGate:
+            return true
+        case .speechTTS:
+            return false
+        }
+    }
+}
+
 /// YouTube Music 风格内置音乐播放管理器
 /// 底层采用原生 AVFoundation (AVPlayer) + MediaPlayer (锁屏/控制中心/灵动岛/耳机线控)，零第三方音频库依赖
 @MainActor
@@ -23,6 +39,32 @@ final class MusicPlayerManager: ObservableObject {
     @Published var isShuffled: Bool = false
     @Published var playbackError: String?
     @Published var isFullPlayerPresented: Bool = false
+
+    /// 语音共存模式：开启后切换至实时语音/听写时保留低音量背景音乐不断播；关闭时语音期间暂避并在结束或切回播放器时自动从原进度续播
+    @Published var allowVoiceCoexistence: Bool = false {
+        didSet {
+            UserDefaults.standard.set(allowVoiceCoexistence, forKey: kVoiceCoexistenceKey)
+            if !activeVoiceSources.isEmpty {
+                if allowVoiceCoexistence {
+                    resumeInCoexistenceIfNeeded(targetVolume: Self.duckedCoexistenceVolume)
+                } else if activeVoiceSources.contains(where: \.usesMicrophone), (isPlaying || isBuffering) {
+                    suspendForVoiceKeepingSnapshot()
+                }
+            }
+        }
+    }
+    /// 当前是否正处于语音暂避（结束或切回播放器会自动续播）
+    @Published private(set) var isSuspendedByVoice: Bool = false
+    /// 当前是否正处于与语音低音量共存混音态
+    @Published private(set) var isDuckedForVoice: Bool = false
+    /// 供外部语音组件判断当前是否需要保留 AVAudioSession 激活态
+    var hasPendingVoiceResume: Bool {
+        voiceSuspensionSnapshot?.wasPlaying == true
+    }
+
+    var isAudioSessionNeeded: Bool {
+        isPlaying || isBuffering || isDuckedForVoice || hasPendingVoiceResume
+    }
 
     // MARK: - 歌词状态
 
@@ -68,6 +110,17 @@ final class MusicPlayerManager: ObservableObject {
     private var playlistTracksCache: [String: [MusicTrack]] = [:]
     private var currentNowPlayingArtwork: MPMediaItemArtwork?
 
+    private struct VoiceSuspensionSnapshot {
+        let trackId: String
+        let position: Double
+        let wasPlaying: Bool
+    }
+    private var activeVoiceSources: Set<VoiceAudioSource> = []
+    private var voiceSuspensionSnapshot: VoiceSuspensionSnapshot?
+    private var coexistenceNudgeTask: Task<Void, Never>?
+    private static let duckedCoexistenceVolume: Float = 0.18
+    private static let foregroundCoexistenceVolume: Float = 0.45
+
     private let catalog = MusicCatalogService()
 
     // 持久化键
@@ -77,6 +130,7 @@ final class MusicPlayerManager: ObservableObject {
     private let kRecentSearchKey = "agy.music.recentSearches.v1"
     private let kRepeatModeKey = "agy.music.repeatMode.v1"
     private let kShuffleKey = "agy.music.shuffle.v1"
+    private let kVoiceCoexistenceKey = "agy.music.allowVoiceCoexistence.v1"
 
     private init() {
         loadPersistedState()
@@ -264,10 +318,7 @@ final class MusicPlayerManager: ObservableObject {
     // MARK: - 核心播放控制
 
     func play(track: MusicTrack, inQueue newQueue: [MusicTrack]? = nil) {
-        if RealtimeVoiceManager.shared.isCallOngoing {
-            playbackError = "实时语音通话进行中，请先挂断后再播放音乐"
-            return
-        }
+        clearVoiceSuspensionState()
 
         if let newQueue, !newQueue.isEmpty {
             if let idx = newQueue.firstIndex(where: { $0.id == track.id }) {
@@ -339,6 +390,7 @@ final class MusicPlayerManager: ObservableObject {
     }
 
     func pause() {
+        clearVoiceSuspensionState()
         player?.pause()
         isPlaying = false
         updateNowPlayingPlaybackState()
@@ -346,25 +398,34 @@ final class MusicPlayerManager: ObservableObject {
 
     func resume() {
         guard currentTrack != nil else { return }
-        if RealtimeVoiceManager.shared.isCallOngoing {
-            playbackError = "实时语音通话进行中，请先挂断后再播放音乐"
-            return
-        }
+        clearVoiceSuspensionState()
         if player == nil {
             startPlayingCurrentTrack()
             return
         }
-        configurePlaybackAudioSession()
-        SpeechManager.shared.stopSpeaking()
+        let voiceMicActive = isAnyMicVoiceActive()
+        if !voiceMicActive {
+            // 先停掉可能残留的朗读再激活音乐会话，避免 stopSpeaking() 反向 deactivate 刚开启的 .playback 会话
+            SpeechManager.shared.stopSpeaking(deactivateAudioSession: false)
+            configurePlaybackAudioSession()
+            player?.volume = 1.0
+            isDuckedForVoice = false
+        } else {
+            // 实时语音或录音进行中：不覆盖 .playAndRecord 会话，直接以共存音量混音播放
+            player?.volume = Self.foregroundCoexistenceVolume
+            isDuckedForVoice = true
+        }
         if duration > 0 && currentTime >= max(0, duration - 0.5) {
             seek(to: 0)
         }
         player?.play()
         isPlaying = true
+        playbackError = nil
         updateNowPlayingPlaybackState()
     }
 
     func stop() {
+        clearVoiceSuspensionState()
         cleanupPlayer()
         currentTrack = nil
         isPlaying = false
@@ -379,13 +440,218 @@ final class MusicPlayerManager: ObservableObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
-    /// 供实时语音 / 听写 / 朗读启动时自动让出音频会话，避免 AVAudioSession 抢占冲突
+    // MARK: - 语音会话音频共存与自动续播协同
+
+    /// 兼容旧调用入口（默认视为实时语音活动）
     func pauseForVoiceActivity() {
-        guard isPlaying || isBuffering else { return }
+        beginVoiceActivity(.realtimeVoice)
+    }
+
+    /// 语音会话（实时语音 / 听写 / TTS / 声纹验证）启动时调用：
+    /// - TTS 朗读或已开启「语音共存」时：不中断播放，平滑压低背景音乐音量与语音混音共存；
+    /// - 默认麦克风通话/录音态：精准记录曲目 ID、播放状态与当前进度后暂避，待语音结束或切回播放器时无缝续播。
+    func beginVoiceActivity(_ source: VoiceAudioSource) {
+        activeVoiceSources.insert(source)
+        guard let track = currentTrack else { return }
+        let currentlyActive = isPlaying || isBuffering
+
+        if !source.usesMicrophone || allowVoiceCoexistence {
+            guard currentlyActive || isDuckedForVoice else { return }
+            if voiceSuspensionSnapshot == nil {
+                voiceSuspensionSnapshot = VoiceSuspensionSnapshot(
+                    trackId: track.id,
+                    position: currentTime,
+                    wasPlaying: true
+                )
+            }
+            isSuspendedByVoice = false
+            isDuckedForVoice = true
+            player?.volume = Self.duckedCoexistenceVolume
+            if player != nil, !isPlaying {
+                player?.play()
+                isPlaying = true
+                updateNowPlayingPlaybackState()
+            }
+            return
+        }
+
+        // 需要独占清晰收音的麦克风会话：记录原进度并暂停，待结束或切回播放器时自动续播
+        if currentlyActive || isDuckedForVoice {
+            suspendForVoiceKeepingSnapshot()
+        }
+    }
+
+    /// 语音方刚完成 AVAudioSession.setCategory(.playAndRecord, options: .mixWithOthers) 与 setActive(true) 后回调：
+    /// 若处于共存模式且系统在切换音频类别瞬间暂停了 AVPlayer，自动以低音量轻推恢复，杜绝静默卡住。
+    func notifyVoiceAudioSessionActivated(_ source: VoiceAudioSource) {
+        guard activeVoiceSources.contains(source) else { return }
+        guard !source.usesMicrophone || allowVoiceCoexistence || isDuckedForVoice else { return }
+        guard currentTrack != nil, let p = player else { return }
+        coexistenceNudgeTask?.cancel()
+        coexistenceNudgeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard !self.activeVoiceSources.isEmpty, self.isDuckedForVoice, self.currentTrack != nil else { return }
+            p.volume = Self.duckedCoexistenceVolume
+            if p.timeControlStatus == .paused {
+                p.play()
+                self.isPlaying = true
+                self.updateNowPlayingPlaybackState()
+            }
+        }
+    }
+
+    /// 语音会话彻底结束并完成底层引擎释放后调用：恢复 Hi-Fi .playback 会话，按原进度自动续播或恢复满音量
+    func endVoiceActivity(_ source: VoiceAudioSource) {
+        activeVoiceSources.remove(source)
+        coexistenceNudgeTask?.cancel()
+        coexistenceNudgeTask = nil
+
+        // 若仍有其他语音源（例如实时语音仍在进行），维持对应共存/暂避策略
+        if !activeVoiceSources.isEmpty {
+            if !activeVoiceSources.contains(where: \.usesMicrophone) && isSuspendedByVoice {
+                resumeInCoexistenceIfNeeded(targetVolume: Self.duckedCoexistenceVolume)
+            }
+            return
+        }
+        // 双重保险：若实时语音实例已开启新一轮通话，不抢占音频会话
+        if RealtimeVoiceManager.shared.isCallOngoing || SpeechManager.shared.isRecording {
+            return
+        }
+
+        if isDuckedForVoice {
+            isDuckedForVoice = false
+            voiceSuspensionSnapshot = nil
+            isSuspendedByVoice = false
+            configurePlaybackAudioSession()
+            player?.volume = 1.0
+            if currentTrack != nil, let p = player, p.timeControlStatus == .paused, isPlaying {
+                p.play()
+            }
+            updateNowPlayingPlaybackState()
+            return
+        }
+
+        guard let snapshot = voiceSuspensionSnapshot, snapshot.wasPlaying else {
+            clearVoiceSuspensionState()
+            return
+        }
+        resumeFromSnapshot(snapshot, upgradeToHiFiPlayback: true)
+    }
+
+    /// 用户切回音乐播放器界面（MusicPlayerView / MusicFullPlayerSheet onAppear）时调用：
+    /// 1) 语音已结束但因系统打断未续播 -> 立刻切回 .playback 并从原进度续播；
+    /// 2) 实时语音仍在后台悬浮最小化 -> 不报错拦截，直接在共享 .playAndRecord(.mixWithOthers) 会话中以柔和音量自动续播，语音挂断后自动恢复满音量高音质！
+    func handleReturnedToPlayerView() {
+        guard currentTrack != nil else { return }
+        let micActive = isAnyMicVoiceActive()
+
+        if !micActive {
+            // 清理可能残留的陈旧语音标记
+            activeVoiceSources = activeVoiceSources.filter { !$0.usesMicrophone }
+            if let snapshot = voiceSuspensionSnapshot, snapshot.wasPlaying {
+                resumeFromSnapshot(snapshot, upgradeToHiFiPlayback: true)
+            } else if isDuckedForVoice {
+                isDuckedForVoice = false
+                configurePlaybackAudioSession()
+                player?.volume = 1.0
+                if let p = player, p.timeControlStatus == .paused, isPlaying {
+                    p.play()
+                }
+                updateNowPlayingPlaybackState()
+            }
+            return
+        }
+
+        // 实时语音仍在最小化运行：切回播放器直接以共存模式恢复进度播放，不再阻断或要求手动点击
+        if isSuspendedByVoice, let snapshot = voiceSuspensionSnapshot, snapshot.wasPlaying {
+            resumeInCoexistenceIfNeeded(targetVolume: Self.foregroundCoexistenceVolume, preferredPosition: snapshot.position)
+        } else if isDuckedForVoice {
+            player?.volume = Self.foregroundCoexistenceVolume
+        }
+    }
+
+    private func isAnyMicVoiceActive() -> Bool {
+        RealtimeVoiceManager.shared.isCallOngoing
+            || SpeechManager.shared.isRecording
+            || activeVoiceSources.contains(where: \.usesMicrophone)
+    }
+
+    private func suspendForVoiceKeepingSnapshot() {
+        guard let track = currentTrack else { return }
+        let savedPos = max(0, currentTime)
+        voiceSuspensionSnapshot = VoiceSuspensionSnapshot(
+            trackId: track.id,
+            position: savedPos,
+            wasPlaying: true
+        )
+        isSuspendedByVoice = true
+        isDuckedForVoice = false
         player?.pause()
         isPlaying = false
         isBuffering = false
         updateNowPlayingPlaybackState()
+    }
+
+    private func resumeFromSnapshot(_ snapshot: VoiceSuspensionSnapshot, upgradeToHiFiPlayback: Bool) {
+        guard let track = currentTrack, track.id == snapshot.trackId else {
+            clearVoiceSuspensionState()
+            return
+        }
+        voiceSuspensionSnapshot = nil
+        isSuspendedByVoice = false
+        isDuckedForVoice = false
+
+        if upgradeToHiFiPlayback {
+            configurePlaybackAudioSession()
+        }
+        if player == nil {
+            startPlayingCurrentTrack()
+            if snapshot.position > 0.5 {
+                seek(to: snapshot.position)
+            }
+            return
+        }
+        player?.volume = 1.0
+        if snapshot.position > 0.5 && abs(currentTime - snapshot.position) > 0.5 {
+            seek(to: snapshot.position)
+        }
+        player?.play()
+        isPlaying = true
+        playbackError = nil
+        updateNowPlayingPlaybackState()
+    }
+
+    private func resumeInCoexistenceIfNeeded(targetVolume: Float, preferredPosition: Double? = nil) {
+        guard let track = currentTrack else { return }
+        let targetPos = preferredPosition ?? voiceSuspensionSnapshot?.position ?? currentTime
+        isSuspendedByVoice = false
+        isDuckedForVoice = true
+        if voiceSuspensionSnapshot == nil {
+            voiceSuspensionSnapshot = VoiceSuspensionSnapshot(trackId: track.id, position: targetPos, wasPlaying: true)
+        }
+        if player == nil {
+            startPlayingCurrentTrack()
+        }
+        player?.volume = targetVolume
+        if targetPos > 0.5 && abs(currentTime - targetPos) > 0.5 {
+            seek(to: targetPos)
+        }
+        player?.play()
+        isPlaying = true
+        playbackError = nil
+        updateNowPlayingPlaybackState()
+    }
+
+    private func clearVoiceSuspensionState() {
+        coexistenceNudgeTask?.cancel()
+        coexistenceNudgeTask = nil
+        voiceSuspensionSnapshot = nil
+        isSuspendedByVoice = false
+        if activeVoiceSources.isEmpty {
+            isDuckedForVoice = false
+            player?.volume = 1.0
+        }
     }
 
     func nextTrack(userInitiated: Bool = true) {
@@ -574,8 +840,14 @@ final class MusicPlayerManager: ObservableObject {
         }
 
         cleanupPlayer()
-        SpeechManager.shared.stopSpeaking()
-        configurePlaybackAudioSession()
+        let micActive = isAnyMicVoiceActive()
+        if !micActive {
+            SpeechManager.shared.stopSpeaking(deactivateAudioSession: false)
+            configurePlaybackAudioSession()
+            isDuckedForVoice = false
+        } else {
+            isDuckedForVoice = true
+        }
 
         currentTrack = track
         playbackError = nil
@@ -598,6 +870,7 @@ final class MusicPlayerManager: ObservableObject {
 
         let avPlayer = AVPlayer(playerItem: item)
         avPlayer.automaticallyWaitsToMinimizeStalling = true
+        avPlayer.volume = micActive ? Self.foregroundCoexistenceVolume : 1.0
         self.player = avPlayer
 
         itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
@@ -757,6 +1030,8 @@ final class MusicPlayerManager: ObservableObject {
     // MARK: - AVAudioSession 与系统锁屏控制中心
 
     private func configurePlaybackAudioSession() {
+        // 若实时语音或听写正在占用麦克风，绝不强行切回 .playback 导致通话断麦
+        guard !RealtimeVoiceManager.shared.isCallOngoing && !SpeechManager.shared.isRecording else { return }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [])
@@ -779,12 +1054,23 @@ final class MusicPlayerManager: ObservableObject {
                 guard let self else { return }
                 switch type {
                 case .began:
-                    if self.isPlaying {
-                        self.pause()
+                    if self.isPlaying, let track = self.currentTrack {
+                        self.voiceSuspensionSnapshot = VoiceSuspensionSnapshot(
+                            trackId: track.id,
+                            position: self.currentTime,
+                            wasPlaying: true
+                        )
+                        self.isSuspendedByVoice = true
+                        self.player?.pause()
+                        self.isPlaying = false
+                        self.updateNowPlayingPlaybackState()
                     }
                 case .ended:
-                    if opts.contains(.shouldResume) && !RealtimeVoiceManager.shared.isCallOngoing {
-                        self.resume()
+                    if !self.isAnyMicVoiceActive(),
+                       let snap = self.voiceSuspensionSnapshot,
+                       snap.wasPlaying,
+                       (opts.contains(.shouldResume) || self.isSuspendedByVoice) {
+                        self.resumeFromSnapshot(snap, upgradeToHiFiPlayback: true)
                     }
                 @unknown default:
                     break
@@ -928,6 +1214,7 @@ final class MusicPlayerManager: ObservableObject {
             repeatMode = mode
         }
         isShuffled = ud.bool(forKey: kShuffleKey)
+        allowVoiceCoexistence = ud.bool(forKey: kVoiceCoexistenceKey)
     }
 
     private func savePersistedState() {

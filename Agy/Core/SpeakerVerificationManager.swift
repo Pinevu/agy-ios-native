@@ -2320,12 +2320,14 @@ final class SpeakerVerificationManager: ObservableObject {
         recordingStartedAt = Date()
         activeRecordingAutoStopSeconds = autoStopSeconds
 
+        MusicPlayerManager.shared.beginVoiceActivity(.voiceprintGate)
         do {
             let session = AVAudioSession.sharedInstance()
-            // 使用 .videoChat 模式对齐实时语音外放免提远场麦克风频响，同时不开启无输出节点的 VPIO 避免 iOS 18 静默丢帧
-            try session.setCategory(.playAndRecord, mode: .videoChat, options: [.allowBluetooth, .defaultToSpeaker])
+            // 使用 .videoChat 模式对齐实时语音外放免提远场麦克风频响，同时不开启无输出节点的 VPIO 避免 iOS 18 静默丢帧；附加 .mixWithOthers 防止杀断音乐流
+            try session.setCategory(.playAndRecord, mode: .videoChat, options: [.allowBluetooth, .defaultToSpeaker, .mixWithOthers, .duckOthers])
             try? session.setPreferredSampleRate(48000)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.voiceprintGate)
             // 清理可能残留的内置麦强制绑定，确保注册/门禁验证顺畅适配蓝牙耳机与系统默认路由
             try? session.setPreferredInput(nil)
             if session.isInputGainSettable {
@@ -2442,10 +2444,12 @@ final class SpeakerVerificationManager: ObservableObject {
                 engine.stop()
             }
             captureEngine = nil
-            if !RealtimeVoiceManager.shared.phase.isActiveSession {
+            if !RealtimeVoiceManager.shared.phase.isActiveSession
+                && !MusicPlayerManager.shared.isAudioSessionNeeded {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
+        MusicPlayerManager.shared.endVoiceActivity(.voiceprintGate)
 
         return captureBuffer.drain()
     }

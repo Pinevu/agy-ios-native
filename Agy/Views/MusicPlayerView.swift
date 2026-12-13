@@ -39,6 +39,7 @@ struct MusicPlayerView: View {
     @State private var customStreamTitle = ""
     @State private var customStreamArtist = ""
     @State private var customStreamURL = ""
+    @State private var coexistenceNotice: String?
     @FocusState private var searchFocused: Bool
 
     private let moodChips = ["全部", "完整曲目", "华语精选", "Lo-Fi 专注", "电子律动"]
@@ -73,6 +74,8 @@ struct MusicPlayerView: View {
 
                 if let err = music.playbackError {
                     errorBanner(err)
+                } else if let notice = coexistenceNotice {
+                    infoBanner(notice)
                 }
 
                 Group {
@@ -96,6 +99,9 @@ struct MusicPlayerView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onAppear {
+            music.handleReturnedToPlayerView()
+        }
         .task {
             await music.loadHomeIfNeeded()
         }
@@ -207,6 +213,42 @@ struct MusicPlayerView: View {
             Spacer(minLength: 8)
 
             Button {
+                music.allowVoiceCoexistence.toggle()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                coexistenceNotice = music.allowVoiceCoexistence
+                    ? "已开启语音共存：切换至语音助手时保留低音量背景音乐不断播"
+                    : "已切换为语音避让：语音时自动暂停记录进度，结束或切回播放器自动续播"
+                let currentNotice = coexistenceNotice
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+                    if coexistenceNotice == currentNotice {
+                        withAnimation(.easeOut(duration: 0.2)) { coexistenceNotice = nil }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: music.allowVoiceCoexistence ? "waveform.and.mic" : "mic.slash")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(music.allowVoiceCoexistence ? "语音共存" : "语音避让")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundStyle(music.allowVoiceCoexistence ? Color.green : Color.white.opacity(0.76))
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(
+                    (music.allowVoiceCoexistence ? Color.green.opacity(0.18) : Color.white.opacity(0.08)),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(
+                        music.allowVoiceCoexistence ? Color.green.opacity(0.45) : Color.white.opacity(0.12),
+                        lineWidth: 0.6
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(music.allowVoiceCoexistence ? "语音共存已开启，点击切换为语音避让自动续播" : "语音避让自动续播，点击开启语音共存")
+
+            Button {
                 showAddStreamSheet = true
             } label: {
                 Image(systemName: "link.badge.plus")
@@ -261,6 +303,25 @@ struct MusicPlayerView: View {
         .padding(.vertical, 8)
         .background(Color.orange.opacity(0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.orange.opacity(0.35), lineWidth: 0.6))
+        .padding(.horizontal, 16)
+        .padding(.bottom, 6)
+    }
+
+    private func infoBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: music.allowVoiceCoexistence ? "waveform.and.mic" : "play.circle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(.green)
+            Text(message)
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(2)
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7.5)
+        .background(Color.green.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.green.opacity(0.32), lineWidth: 0.6))
         .padding(.horizontal, 16)
         .padding(.bottom, 6)
     }
@@ -914,9 +975,11 @@ struct MusicPlayerView: View {
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    Text(track.artist)
+                    Text(music.isSuspendedByVoice
+                         ? "语音中已暂避 · 结束自动续播"
+                         : (music.isDuckedForVoice ? "\(track.artist) · 语音共存低音" : track.artist))
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(music.isSuspendedByVoice || music.isDuckedForVoice ? Color.green.opacity(0.9) : Color.white.opacity(0.65))
                         .lineLimit(1)
                 }
 
@@ -1178,9 +1241,11 @@ struct ChatMusicMiniBar: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text(track.artist)
+                        Text(music.isSuspendedByVoice
+                             ? "语音暂避 · 结束自动续播"
+                             : (music.isDuckedForVoice ? "\(track.artist) · 语音共存" : track.artist))
                             .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(music.isSuspendedByVoice || music.isDuckedForVoice ? .green : .secondary)
                             .lineLimit(1)
                     }
 
@@ -1303,6 +1368,7 @@ struct MusicFullPlayerSheet: View {
         }
         .onAppear {
             sliderValue = music.currentTime
+            music.handleReturnedToPlayerView()
         }
         .onChange(of: music.currentTime) { val in
             if !isDraggingSlider {

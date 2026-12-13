@@ -765,7 +765,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         }
     }
 
-    func stop(completion: (() -> Void)? = nil) {
+    func stop(deactivateSession: Bool = true, completion: (() -> Void)? = nil) {
         setPlaybackAcceptingInput(false)
         queue.async { [weak self] in
             guard let self else {
@@ -776,7 +776,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.startGeneration &+= 1
             self.isInterrupted = false
             self.removeAllObservers()
-            self.stopEngineLocked(deactivateSession: true)
+            self.stopEngineLocked(deactivateSession: deactivateSession)
             self.speakerGate?.onAsyncWakeup = nil
             self.speakerGate?.resetSession()
             self.speakerGate = nil
@@ -998,14 +998,18 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             // 外放免提启用 .videoChat（Apple 原生远场/前置麦阵列 + 扬声器回声消除），
             // 彻底避免 .voiceChat 锁定尾部近场听筒麦克风导致稍微远离就收不到声；听筒与耳机沿用 .voiceChat
             let initialMode: AVAudioSession.Mode = initialSpeakerHandsFree ? .videoChat : .voiceChat
+            // 追加 .mixWithOthers + .duckOthers：允许与内置音乐播放器共享 AVAudioSession 而不强制抢占杀死音乐流
             let initialOpts: AVAudioSession.CategoryOptions = initialSpeakerHandsFree
-                ? [.allowBluetooth, .defaultToSpeaker]
-                : [.allowBluetooth]
+                ? [.allowBluetooth, .defaultToSpeaker, .mixWithOthers, .duckOthers]
+                : [.allowBluetooth, .mixWithOthers, .duckOthers]
             try session.setCategory(.playAndRecord, mode: initialMode, options: initialOpts)
             // 内置免提请求 48kHz 原生宽带采样，避免硬件被降级为窄带近场通话通路
             try? session.setPreferredSampleRate(hadExtBeforeActivate ? targetSampleRate : 48000)
             try? session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            Task { @MainActor in
+                MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.realtimeVoice)
+            }
 
             // 激活 AVAudioSession 后按真实路由复检蓝牙/有线外设：
             // 防止未激活前尚未挂载 HFP 的 AirPods 等蓝牙耳机被误判为内置外放并错报路由名为 nil，同时校正听筒模式挂载蓝牙后的采样率
@@ -1015,8 +1019,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             if actualSpeakerHandsFree != initialSpeakerHandsFree {
                 let correctedMode: AVAudioSession.Mode = actualSpeakerHandsFree ? .videoChat : .voiceChat
                 let correctedOpts: AVAudioSession.CategoryOptions = actualSpeakerHandsFree
-                    ? [.allowBluetooth, .defaultToSpeaker]
-                    : [.allowBluetooth]
+                    ? [.allowBluetooth, .defaultToSpeaker, .mixWithOthers, .duckOthers]
+                    : [.allowBluetooth, .mixWithOthers, .duckOthers]
                 try? session.setCategory(.playAndRecord, mode: correctedMode, options: correctedOpts)
             }
             if actualSpeakerHandsFree != initialSpeakerHandsFree || actualHasExt != hadExtBeforeActivate {
@@ -1592,10 +1596,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         playerNode = nil
         engine = nil
 
+        let session = AVAudioSession.sharedInstance()
+        try? session.setPreferredInput(nil)
+        try? session.overrideOutputAudioPort(.none)
         if deactivateSession {
-            let session = AVAudioSession.sharedInstance()
-            try? session.setPreferredInput(nil)
-            try? session.overrideOutputAudioPort(.none)
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
@@ -2080,10 +2084,10 @@ final class RealtimeVoiceManager: ObservableObject {
         boundSessionTitle = context?.sessionTitle ?? appState.currentSession.map { appState.title(of: $0) }
         phase = .connecting
 
-        // 先停止普通听写/朗读与内置音乐播放，避免音频会话冲突；同时并行预热声纹 Core ML 与刷新服务端长期记忆（与权限/载入完全重叠）
-        SpeechManager.shared.stopSpeaking()
+        // 先停止普通听写/朗读并通知内置音乐播放器按共存/避让策略处理，避免音频会话冲突；同时并行预热声纹 Core ML 与刷新服务端长期记忆（与权限/载入完全重叠）
+        SpeechManager.shared.stopSpeaking(deactivateAudioSession: false)
         SpeechManager.shared.cancelRecording()
-        MusicPlayerManager.shared.pauseForVoiceActivity()
+        MusicPlayerManager.shared.beginVoiceActivity(.realtimeVoice)
         if SpeakerVerificationManager.shared.isEffectivelyActive {
             SpeakerVerificationManager.shared.preloadModelInBackground(priority: .userInitiated)
         }
@@ -2095,6 +2099,7 @@ final class RealtimeVoiceManager: ObservableObject {
         guard connectionEpoch == epoch, !Task.isCancelled else { return }
         guard micGranted else {
             phase = .error("请在系统设置中开启 Antigravity 的麦克风权限")
+            MusicPlayerManager.shared.endVoiceActivity(.realtimeVoice)
             return
         }
 
@@ -2507,8 +2512,16 @@ final class RealtimeVoiceManager: ObservableObject {
         wsSession = nil
         wsDelegate = nil
         if !keepAudioRunning {
-            audioPipeline.stop()
+            let stoppedEpoch = connectionEpoch
             audioStartedForCurrentConnection = false
+            // 若音乐正在共存混音中，跳过 setActive(false) 避免音频咔哒卡顿；等引擎彻底停稳后再通知音乐恢复高音质 .playback 或自动续播
+            let shouldDeactivate = !MusicPlayerManager.shared.isPlaying
+            audioPipeline.stop(deactivateSession: shouldDeactivate) { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionEpoch == stoppedEpoch, !self.isCallOngoing else { return }
+                    MusicPlayerManager.shared.endVoiceActivity(.realtimeVoice)
+                }
+            }
         }
     }
 
