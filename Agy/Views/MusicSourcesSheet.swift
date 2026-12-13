@@ -542,68 +542,158 @@ struct MusicServerEditorSheet: View {
     }
 }
 
-// MARK: - YouTube Music 会员凭据连接弹窗（支持导入 cookies.txt 或粘贴浏览器 Cookie / 请求头）
+// MARK: - YouTube Music 会员连接弹窗（电脑端 30 秒绑定 + 手机端一键同步）
 
 struct YTMConnectSheet: View {
     @ObservedObject private var music = MusicPlayerManager.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
+    @State private var copiedLink: Bool = false
+    @State private var isSyncing: Bool = false
+    @State private var wasInitiallyConnected: Bool = false
+    @State private var showMobileManual: Bool = false
     @State private var rawCookies: String = ""
     @State private var isConnecting: Bool = false
     @State private var showFileImporter: Bool = false
     @State private var statusBanner: (ok: Bool, text: String)? = nil
 
+    private var desktopSetupURLString: String {
+        let base = APIClient.shared.baseURLString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        return (base.isEmpty ? "https://agy.nooh.cc" : base) + "/ytm-setup"
+    }
+
+    private var desktopSetupURL: URL {
+        URL(string: desktopSetupURLString) ?? URL(string: "https://agy.nooh.cc/ytm-setup")!
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("如何导出你的 YouTube Music 会员 Cookie") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("1. 在电脑或手机浏览器登录 music.youtube.com（确认右上角是你的会员账号）。")
-                        Text("2. 方式 A：用浏览器扩展（如 Get cookies.txt LOCALLY）导出 youtube.com 的 cookies.txt，点下方「导入 cookies.txt 文件」。")
-                        Text("3. 方式 B：在浏览器开发者工具（F12 → Network）点任意 music.youtube.com 请求，复制 Request Headers 或 Cookie 字符串粘贴到下方。")
-                        Text("凭据仅以 0600 权限加密保存在你自己的 VPS 上，绝不上传任何第三方。")
-                            .foregroundStyle(.green)
+                // MARK: 推荐方案 — 电脑端 30 秒一次性绑定
+                Section {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color(red: 0.96, green: 0.13, blue: 0.18))
+                                    .frame(width: 40, height: 40)
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .offset(x: 1)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("电脑端 30 秒一次性绑定")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white)
+                                Text("手机不用折腾 F12，电脑绑一次 iPhone 自动同步")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        // 动态电脑端绑定网址卡片
+                        HStack(spacing: 8) {
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.cyan)
+                            Text(desktopSetupURLString)
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .textSelection(.enabled)
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        // 一键复制 + 一键转发到电脑（微信 / AirDrop / 备忘录）
+                        HStack(spacing: 10) {
+                            Button {
+                                UIPasteboard.general.string = desktopSetupURLString
+                                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                                copiedLink = true
+                                Task {
+                                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                                    copiedLink = false
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: copiedLink ? "checkmark.circle.fill" : "doc.on.doc")
+                                    Text(copiedLink ? "已复制链接" : "复制电脑端绑定链接")
+                                }
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(copiedLink ? .green : .white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(
+                                    (copiedLink ? Color.green.opacity(0.18) : Color.white.opacity(0.11)),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            ShareLink(item: desktopSetupURL) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "square.and.arrow.up")
+                                    Text("转发到电脑")
+                                }
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.cyan)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.cyan.opacity(0.15), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("1. 把上面链接发到电脑浏览器打开（用你的 Antigravity 密码登录）")
+                            Text("2. 照页面提示粘贴一次 music.youtube.com 请求或拖入 cookies.txt")
+                            Text("3. 回到手机点下方红色按钮，立刻解锁完整版曲库与播客")
+                            Text("凭据仅以 0600 权限保存在你自己的 VPS，绝不上传任何第三方。")
+                                .foregroundStyle(.green.opacity(0.9))
+                                .padding(.top, 2)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("推荐方式（最省事）")
                 }
 
-                Section("导入方式") {
-                    Button {
-                        showFileImporter = true
-                    } label: {
-                        Label("从「文件」导入 cookies.txt", systemImage: "doc.badge.plus")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.cyan)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("或直接粘贴 Cookie / Request Headers")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextEditor(text: $rawCookies)
-                            .font(.system(size: 12, design: .monospaced))
-                            .frame(minHeight: 130)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                    }
-                }
-
+                // MARK: 一键同步按钮 & 状态反馈
                 Section {
                     Button {
-                        connect()
+                        Task { await syncFromServer(silent: false) }
                     } label: {
-                        HStack {
-                            if isConnecting { ProgressView().padding(.trailing, 4) }
-                            Text(isConnecting ? "正在验证 YouTube Music 会员…" : "验证并同步我的 YouTube Music 曲库")
-                                .fontWeight(.semibold)
+                        HStack(spacing: 8) {
+                            if isSyncing {
+                                ProgressView()
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                            }
+                            Text(isSyncing ? "正在同步 YouTube Music 曲库…" : "我已在电脑绑好，立即同步")
+                                .font(.system(size: 15, weight: .bold))
                         }
+                        .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(Color(red: 0.96, green: 0.13, blue: 0.18), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
-                    .disabled(isConnecting || rawCookies.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .buttonStyle(.plain)
+                    .disabled(isSyncing || isConnecting)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
 
                     if let b = statusBanner {
-                        HStack(alignment: .top, spacing: 6) {
+                        HStack(alignment: .top, spacing: 8) {
                             Image(systemName: b.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                 .foregroundStyle(b.ok ? .green : .orange)
                             Text(b.text)
@@ -612,12 +702,59 @@ struct YTMConnectSheet: View {
                         }
                     }
                 }
+
+                // MARK: 备用折叠区 — 手机端手动导入
+                Section {
+                    DisclosureGroup("或者在手机端手动导入", isExpanded: $showMobileManual) {
+                        Button {
+                            showFileImporter = true
+                        } label: {
+                            Label("从「文件」导入 cookies.txt / JSON", systemImage: "doc.badge.plus")
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(.cyan)
+                        }
+                        .padding(.top, 6)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("粘贴 Copy as cURL / Fetch / Request Headers / Cookie")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextEditor(text: $rawCookies)
+                                .font(.system(size: 12, design: .monospaced))
+                                .frame(minHeight: 110)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                        }
+
+                        Button {
+                            connectManual()
+                        } label: {
+                            HStack {
+                                if isConnecting { ProgressView().padding(.trailing, 4) }
+                                Text(isConnecting ? "正在验证 YouTube Music 会员…" : "验证并同步")
+                                    .fontWeight(.semibold)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .disabled(isConnecting || isSyncing || rawCookies.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                } footer: {
+                    Text("从电脑端切回本页时会自动检测绑定状态，无需手动重输。")
+                }
             }
             .navigationTitle("连接 YouTube Music 会员")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                }
+            }
+            .onAppear {
+                wasInitiallyConnected = music.ytmStatus.connected
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active && !wasInitiallyConnected {
+                    Task { await syncFromServer(silent: true) }
                 }
             }
             .fileImporter(
@@ -632,7 +769,8 @@ struct YTMConnectSheet: View {
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                     if let content = try? String(contentsOf: url, encoding: .utf8), !content.isEmpty {
                         rawCookies = content
-                        statusBanner = (true, "已读取 \(url.lastPathComponent)，点击下方按钮验证连接")
+                        showMobileManual = true
+                        statusBanner = (true, "已读取 \(url.lastPathComponent)，点击「验证并同步」即可")
                     } else {
                         statusBanner = (false, "读取文件失败，请确认是 UTF-8 文本格式")
                     }
@@ -643,7 +781,30 @@ struct YTMConnectSheet: View {
         }
     }
 
-    private func connect() {
+    private func syncFromServer(silent: Bool) async {
+        guard !isSyncing else { return }
+        isSyncing = true
+        if !silent { statusBanner = nil }
+        await music.refreshYTMStatus()
+        if music.ytmStatus.connected {
+            let acct = music.ytmStatus.accountName.isEmpty ? "YouTube Music 会员" : music.ytmStatus.accountName
+            statusBanner = (true, "已同步：\(acct)，正在加载你的首页与个人曲库…")
+            async let homeTask: Void = music.loadYTMHome(moodParams: "")
+            async let libTask: Void = music.loadYTMLibrary(force: true)
+            _ = await (homeTask, libTask)
+            isSyncing = false
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            dismiss()
+        } else {
+            isSyncing = false
+            if !silent {
+                statusBanner = (false, "暂未检测到电脑端绑定，请先在电脑打开上方链接完成验证后再点此按钮。")
+            }
+        }
+    }
+
+    private func connectManual() {
         let trimmed = rawCookies.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         isConnecting = true
@@ -653,6 +814,7 @@ struct YTMConnectSheet: View {
             isConnecting = false
             statusBanner = (res.ok, res.message)
             if res.ok {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
                 try? await Task.sleep(nanoseconds: 700_000_000)
                 dismiss()
             }
