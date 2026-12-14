@@ -237,10 +237,40 @@ struct SelfHostedMusicServer: Identifiable, Codable, Hashable {
 }
 
 struct MusicOnlineChannelsConfig: Codable, Equatable {
+    /// 仅播放完整版曲目：默认开启，禁用 30 秒试听源并在点播旧试听曲目时自动升级至 YouTube Music / 自建曲库 / Audius 完整版
+    var fullTracksOnly: Bool = true
     var enableAudius: Bool = true
-    var enableITunes: Bool = true
-    var enableDeezer: Bool = true
+    var enableITunes: Bool = false
+    var enableDeezer: Bool = false
     var enableRadio: Bool = true
+
+    init(
+        fullTracksOnly: Bool = true,
+        enableAudius: Bool = true,
+        enableITunes: Bool = false,
+        enableDeezer: Bool = false,
+        enableRadio: Bool = true
+    ) {
+        self.fullTracksOnly = fullTracksOnly
+        self.enableAudius = enableAudius
+        self.enableITunes = enableITunes
+        self.enableDeezer = enableDeezer
+        self.enableRadio = enableRadio
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case fullTracksOnly, enableAudius, enableITunes, enableDeezer, enableRadio
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // 旧版本配置迁移后默认开启「仅播放完整版」
+        fullTracksOnly = try c.decodeIfPresent(Bool.self, forKey: .fullTracksOnly) ?? true
+        enableAudius = try c.decodeIfPresent(Bool.self, forKey: .enableAudius) ?? true
+        enableITunes = try c.decodeIfPresent(Bool.self, forKey: .enableITunes) ?? false
+        enableDeezer = try c.decodeIfPresent(Bool.self, forKey: .enableDeezer) ?? false
+        enableRadio = try c.decodeIfPresent(Bool.self, forKey: .enableRadio) ?? true
+    }
 }
 
 // MARK: - 曲目模型

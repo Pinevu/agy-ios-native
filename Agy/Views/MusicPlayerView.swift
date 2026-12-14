@@ -808,10 +808,13 @@ struct MusicPlayerView: View {
             .background(Color.white.opacity(0.11), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             .padding(.horizontal, 16)
 
-            // 音源筛选胶囊
+            // 音源筛选胶囊（开启「仅播放完整版」时隐藏 30 秒试听筛选页签）
+            let visibleFilters = MusicSearchFilter.allCases.filter {
+                !music.onlineChannels.fullTracksOnly || ($0 != .itunes && $0 != .deezer)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(MusicSearchFilter.allCases) { f in
+                    ForEach(visibleFilters) { f in
                         let selected = music.searchFilter == f
                         Button {
                             music.searchFilter = f

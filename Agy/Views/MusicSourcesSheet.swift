@@ -159,8 +159,30 @@ struct MusicSourcesSheet: View {
                     Text("自建音乐服务器（优先匹配完整曲目）")
                 }
 
-                // MARK: 在线公开渠道
+                // MARK: 在线公开渠道与完整版策略
                 Section {
+                    Toggle(isOn: Binding(
+                        get: { music.onlineChannels.fullTracksOnly },
+                        set: { val in
+                            var c = music.onlineChannels
+                            c.fullTracksOnly = val
+                            if val {
+                                c.enableITunes = false
+                                c.enableDeezer = false
+                            }
+                            music.updateOnlineChannels(c)
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("仅播放完整版（禁用 30 秒试听）")
+                                .fontWeight(.semibold)
+                            Text("优先 YouTube Music 会员与自建/Audius 完整曲目，点播旧试听记录自动升级完整版")
+                                .font(.caption)
+                                .foregroundStyle(.green.opacity(0.9))
+                        }
+                    }
+                    .tint(.green)
+
                     Toggle(isOn: Binding(
                         get: { music.onlineChannels.enableAudius },
                         set: { val in
@@ -178,36 +200,40 @@ struct MusicSourcesSheet: View {
                     }
 
                     Toggle(isOn: Binding(
-                        get: { music.onlineChannels.enableITunes },
+                        get: { !music.onlineChannels.fullTracksOnly && music.onlineChannels.enableITunes },
                         set: { val in
                             var c = music.onlineChannels
                             c.enableITunes = val
+                            if val { c.fullTracksOnly = false }
                             music.updateOnlineChannels(c)
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Apple 华语与全球曲库")
-                            Text("华语流行检索最全（30 秒官方试听流）")
+                            Text("Apple 华语与全球曲库（仅 30 秒试听）")
+                            Text("公开接口仅提供 30 秒试听流；开启「仅播放完整版」时自动停用")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .disabled(music.onlineChannels.fullTracksOnly)
 
                     Toggle(isOn: Binding(
-                        get: { music.onlineChannels.enableDeezer },
+                        get: { !music.onlineChannels.fullTracksOnly && music.onlineChannels.enableDeezer },
                         set: { val in
                             var c = music.onlineChannels
                             c.enableDeezer = val
+                            if val { c.fullTracksOnly = false }
                             music.updateOnlineChannels(c)
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Deezer 全球榜单")
-                            Text("每日全球热歌与精选歌单（30 秒试听流）")
+                            Text("Deezer 全球榜单（仅 30 秒试听）")
+                            Text("公开接口仅提供 30 秒试听流；开启「仅播放完整版」时自动停用")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .disabled(music.onlineChannels.fullTracksOnly)
 
                     Toggle(isOn: Binding(
                         get: { music.onlineChannels.enableRadio },

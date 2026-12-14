@@ -140,6 +140,9 @@ final class MusicPlayerManager: ObservableObject {
     private var lyricsTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
+    private var previewUpgradeTask: Task<Void, Never>?
+    private var lastYTMStatusCheckAt: Date = .distantPast
+    private var lastYTMStatusBaseURL: String = ""
     private var lyricsCache: [String: MusicLyricsState] = [:]
     private var playlistTracksCache: [String: [MusicTrack]] = [:]
     private var currentNowPlayingArtwork: MPMediaItemArtwork?
@@ -265,6 +268,11 @@ final class MusicPlayerManager: ObservableObject {
         setupRemoteCommandCenter()
         setupAudioSessionObservers()
         seedCuratedPlaylists()
+        // 启动即后台预检 YouTube Music 会员状态，确保不打开播放器、直接在实时语音里点歌也能秒命中完整版
+        Task { @MainActor [weak self] in
+            guard let self, APIClient.shared.token != nil else { return }
+            await self.ensureYTMStatusChecked(force: true)
+        }
     }
 
     // MARK: - 自建服务器与多渠道配置管理
@@ -313,9 +321,32 @@ final class MusicPlayerManager: ObservableObject {
 
     // MARK: - YouTube Music 会员曲库接入（走本机 VPS 后端代理，完整全曲/播客/歌单/歌词）
 
+    /// 按需刷新 YouTube Music 会员状态（切实例或冷启动后自动刷新，防止实时语音未进播放器前漏掉 YTM 完整源）
+    @discardableResult
+    func ensureYTMStatusChecked(force: Bool = false) async -> Bool {
+        let currentBase = APIClient.shared.baseURLString
+        let baseChanged = !lastYTMStatusBaseURL.isEmpty && lastYTMStatusBaseURL != currentBase
+        if baseChanged {
+            ytmStatus = YTMStatusInfo()
+            ytmShelves = []
+            playlistTracksCache.removeAll()
+        }
+        let elapsed = Date().timeIntervalSince(lastYTMStatusCheckAt)
+        if !force && !baseChanged {
+            if ytmStatus.connected && elapsed < 120 { return true }
+            if !ytmStatus.connected && elapsed < 6 { return false }
+        }
+        lastYTMStatusBaseURL = currentBase
+        lastYTMStatusCheckAt = Date()
+        await refreshYTMStatus()
+        return ytmStatus.connected
+    }
+
     func refreshYTMStatus() async {
         do {
             let obj = try await APIClient.shared.requestJSONObject("api/music/ytm/status", timeout: 10)
+            lastYTMStatusBaseURL = APIClient.shared.baseURLString
+            lastYTMStatusCheckAt = Date()
             ytmStatus = YTMStatusInfo(
                 connected: (obj["connected"] as? Bool) ?? false,
                 accountName: (obj["account_name"] as? String) ?? "",
@@ -555,20 +586,21 @@ final class MusicPlayerManager: ObservableObject {
         homeError = nil
         defer { isLoadingHome = false }
 
-        await refreshYTMStatus()
+        await ensureYTMStatusChecked(force: true)
         if ytmStatus.connected {
             await loadYTMHome(moodParams: selectedYTMMoodParams)
         }
 
         let activeServers = enabledSelfHostedServers
         let channels = onlineChannels
+        let allowPreviewChannels = !channels.fullTracksOnly
 
         async let selfTracksTask: [MusicTrack] = fetchAllSelfHostedHomeTracks(activeServers, limit: 14)
         async let selfPlaylistsTask: [MusicPlaylist] = fetchAllSelfHostedPlaylists(activeServers)
         async let audiusTracksTask: [MusicTrack] = channels.enableAudius ? catalog.fetchAudiusTrendingTracks(limit: 16) : []
-        async let deezerTracksTask: [MusicTrack] = channels.enableDeezer ? catalog.fetchDeezerChartTracks(limit: 12) : []
+        async let deezerTracksTask: [MusicTrack] = (allowPreviewChannels && channels.enableDeezer) ? catalog.fetchDeezerChartTracks(limit: 12) : []
         async let audiusPlTask: [MusicPlaylist] = channels.enableAudius ? catalog.fetchAudiusTrendingPlaylists(limit: 8) : []
-        async let deezerPlTask: [MusicPlaylist] = channels.enableDeezer ? catalog.fetchDeezerChartPlaylists(limit: 8) : []
+        async let deezerPlTask: [MusicPlaylist] = (allowPreviewChannels && channels.enableDeezer) ? catalog.fetchDeezerChartPlaylists(limit: 8) : []
         async let radioTask: [MusicTrack] = channels.enableRadio ? selfHosted.fetchTrendingRadio(limit: 12) : []
 
         let (sTracks, sPls, aTracks, dTracks, aPls, dPls, rTracks) = await (
@@ -686,17 +718,27 @@ final class MusicPlayerManager: ObservableObject {
                 fetched = await catalog.fetchDeezerPlaylistTracks(playlistId: rid)
             }
         case .curatedSearch:
+            await ensureYTMStatusChecked()
             let queries = playlist.searchQueries ?? [playlist.title]
             var seen = Set<String>()
             for q in queries {
-                let batch: [MusicTrack]
+                var batch: [MusicTrack] = []
                 if q.hasPrefix("audius:") {
                     let kw = String(q.dropFirst("audius:".count))
                     batch = await catalog.searchAudius(query: kw, limit: 12)
                 } else {
-                    batch = await catalog.searchITunes(query: q, limit: 4)
+                    if ytmStatus.connected {
+                        batch = await searchYTM(query: q, filter: "songs", limit: 3)
+                    }
+                    if batch.isEmpty && !enabledSelfHostedServers.isEmpty {
+                        batch = await searchAllSelfHosted(enabledSelfHostedServers, query: q, limit: 3)
+                    }
+                    if batch.isEmpty && !onlineChannels.fullTracksOnly && onlineChannels.enableITunes {
+                        batch = await catalog.searchITunes(query: q, limit: 4)
+                    }
                 }
                 for item in batch where !seen.contains(item.id) {
+                    if onlineChannels.fullTracksOnly && item.isPreview { continue }
                     seen.insert(item.id)
                     fetched.append(item)
                 }
@@ -709,6 +751,7 @@ final class MusicPlayerManager: ObservableObject {
                 fetched = playlist.tracks
             }
         case .youtubeMusicRemote:
+            await ensureYTMStatusChecked()
             if let rid = playlist.remoteId {
                 fetched = await fetchYTMPlaylistTracks(playlistId: rid)
             }
@@ -753,16 +796,21 @@ final class MusicPlayerManager: ObservableObject {
         }
     }
 
-    /// 跨多渠道统一搜索（自建音乐服务器完整曲目始终优先排在最前）
+    /// 跨多渠道统一搜索（YouTube Music 会员完整全曲 + 自建服务器完整曲目始终优先，fullTracksOnly 开启时严格剔除 30 秒试听）
     func searchAcrossChannels(query: String, filter: MusicSearchFilter, serverKindHint: SelfHostedServerKind? = nil) async -> [MusicTrack] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
+
+        if filter == .all || filter == .youtubeMusic {
+            await ensureYTMStatusChecked()
+        }
 
         let activeServers = enabledSelfHostedServers.filter { srv in
             if let hint = serverKindHint { return srv.kind == hint }
             return true
         }
         let channels = onlineChannels
+        let allowPreview = !channels.fullTracksOnly
 
         switch filter {
         case .youtubeMusic:
@@ -789,45 +837,77 @@ final class MusicPlayerManager: ObservableObject {
             return await selfHosted.searchRadio(query: q, limit: 20)
 
         case .all:
-            let hasCJK = q.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
-            async let ytmRes: [MusicTrack] = ytmStatus.connected ? searchYTM(query: q, filter: "all", limit: 18) : []
+            async let ytmRes: [MusicTrack] = ytmStatus.connected ? searchYTM(query: q, filter: "all", limit: 20) : []
             async let selfRes: [MusicTrack] = searchAllSelfHosted(activeServers, query: q, limit: 15)
-            async let itunesRes: [MusicTrack] = channels.enableITunes ? catalog.searchITunes(query: q, limit: 14) : []
             async let audiusRes: [MusicTrack] = channels.enableAudius ? catalog.searchAudius(query: q, limit: 12) : []
-            async let deezerRes: [MusicTrack] = channels.enableDeezer ? catalog.searchDeezer(query: q, limit: 12) : []
             async let radioRes: [MusicTrack] = channels.enableRadio ? selfHosted.searchRadio(query: q, limit: 6) : []
+            async let itunesRes: [MusicTrack] = (allowPreview && channels.enableITunes) ? catalog.searchITunes(query: q, limit: 14) : []
+            async let deezerRes: [MusicTrack] = (allowPreview && channels.enableDeezer) ? catalog.searchDeezer(query: q, limit: 12) : []
 
-            let (yt, sh, it, au, dz, rd) = await (ytmRes, selfRes, itunesRes, audiusRes, deezerRes, radioRes)
+            let (yt, sh, au, rd, it, dz) = await (ytmRes, selfRes, audiusRes, radioRes, itunesRes, deezerRes)
 
             var out: [MusicTrack] = []
             var seen = Set<String>()
             func appendUnique(_ list: [MusicTrack]) {
                 for t in list {
+                    if channels.fullTracksOnly && t.isPreview { continue }
                     let sig = "\(t.source.rawValue)-\(t.id)"
                     if seen.insert(sig).inserted {
                         out.append(t)
                     }
                 }
             }
-            // YouTube Music 会员完整曲库 + 自建曲库永远排最前
+            // 完整版音源绝对优先：YouTube Music 会员完整全曲 -> 自建曲库 -> Audius 完整曲库 -> 24/7 电台
             appendUnique(yt)
             appendUnique(sh)
-            if hasCJK {
+            appendUnique(au)
+            appendUnique(rd)
+            // 仅在用户显式关闭「仅播完整版」时，才将 30 秒试听源排在最后兜底
+            if allowPreview {
                 appendUnique(it)
                 appendUnique(dz)
-                appendUnique(au)
-                appendUnique(rd)
-            } else {
-                let maxN = max(au.count, max(it.count, dz.count))
-                for i in 0..<maxN {
-                    if i < au.count { appendUnique([au[i]]) }
-                    if i < it.count { appendUnique([it[i]]) }
-                    if i < dz.count { appendUnique([dz[i]]) }
-                }
-                appendUnique(rd)
             }
             return out
         }
+    }
+
+    /// 播放前自动将 30 秒试听曲目（Apple iTunes / Deezer 等）透明升级为完整版（YouTube Music 会员 -> 自建曲库 -> Audius）
+    func resolveFullTrackIfPreview(_ track: MusicTrack) async -> MusicTrack? {
+        if !track.isPreview {
+            return track
+        }
+        await ensureYTMStatusChecked()
+        let artistClean = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleClean = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q: String = (artistClean.isEmpty || artistClean.caseInsensitiveCompare("Unknown Artist") == .orderedSame)
+            ? titleClean
+            : "\(titleClean) \(artistClean)"
+        guard !q.isEmpty else { return nil }
+
+        if ytmStatus.connected {
+            let ytmSongs = await searchYTM(query: q, filter: "songs", limit: 6)
+            if let hit = ytmSongs.first(where: { !$0.isPreview && ($0.duration == 0 || $0.duration >= 45) }) ?? ytmSongs.first(where: { !$0.isPreview }) {
+                return hit
+            }
+            let ytmAll = await searchYTM(query: q, filter: "all", limit: 6)
+            if let hit = ytmAll.first(where: { !$0.isPreview && ($0.duration == 0 || $0.duration >= 45) }) ?? ytmAll.first(where: { !$0.isPreview }) {
+                return hit
+            }
+        }
+        if !enabledSelfHostedServers.isEmpty {
+            let sh = await searchAllSelfHosted(enabledSelfHostedServers, query: q, limit: 6)
+            if let hit = sh.first(where: { !$0.isPreview }) {
+                return hit
+            }
+        }
+        if onlineChannels.enableAudius {
+            let au = await catalog.searchAudius(query: q, limit: 6)
+            let normT = titleClean.lowercased()
+            if let hit = au.first(where: { !$0.isPreview && ($0.title.lowercased().contains(normT) || normT.contains($0.title.lowercased())) }) {
+                return hit
+            }
+        }
+        return nil
     }
 
     func removeRecentSearch(_ q: String) {
@@ -1373,9 +1453,46 @@ final class MusicPlayerManager: ObservableObject {
 
     // MARK: - 内部播放启动与观察
 
-    private func startPlayingCurrentTrack() {
+    private func startPlayingCurrentTrack(allowPreviewBypass: Bool = false) {
+        previewUpgradeTask?.cancel()
+        previewUpgradeTask = nil
         guard queue.indices.contains(currentIndex) else { return }
         let track = queue[currentIndex]
+
+        // 播放前自动检测 30 秒试听片段，自动升级为 YouTube Music 会员 / 自建曲库 / Audius 完整版
+        if track.isPreview && !allowPreviewBypass {
+            cleanupPlayer()
+            currentTrack = track
+            playbackError = nil
+            currentTime = 0
+            duration = track.duration
+            bufferedTime = 0
+            isBuffering = true
+            isPlaying = true
+            let idxSnapshot = currentIndex
+            let trackIdSnapshot = track.id
+            previewUpgradeTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let upgraded = await self.resolveFullTrackIfPreview(track)
+                guard !Task.isCancelled,
+                      self.queue.indices.contains(idxSnapshot),
+                      self.currentIndex == idxSnapshot,
+                      self.queue[idxSnapshot].id == trackIdSnapshot else { return }
+                if let full = upgraded {
+                    self.queue[idxSnapshot] = full
+                    self.startPlayingCurrentTrack(allowPreviewBypass: true)
+                } else if self.onlineChannels.fullTracksOnly {
+                    self.isBuffering = false
+                    self.isPlaying = false
+                    self.playbackError = "未找到「\(track.title)」的完整版音源（已开启仅播完整版，已拦截 30 秒试听）"
+                    self.updateNowPlayingPlaybackState()
+                } else {
+                    self.startPlayingCurrentTrack(allowPreviewBypass: true)
+                }
+            }
+            return
+        }
+
         guard let url = URL(string: track.streamURL) else {
             playbackError = "无效的音频播放地址"
             return
@@ -1522,6 +1639,8 @@ final class MusicPlayerManager: ObservableObject {
     }
 
     private func cleanupPlayer() {
+        previewUpgradeTask?.cancel()
+        previewUpgradeTask = nil
         if let obs = timeObserver, let p = player {
             p.removeTimeObserver(obs)
         }
@@ -1834,6 +1953,9 @@ final class MusicPlayerManager: ObservableObject {
         let action = rawAction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let q = query?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
+        // 每次语音音乐指令前确保 YTM 会员状态已同步，避免未打开播放器时漏走 YTM 完整曲库
+        await ensureYTMStatusChecked()
+
         if let v = bgmVolume {
             let clamped = Float(max(0.05, min(0.85, v)))
             voiceBGMVolume = clamped
@@ -1853,18 +1975,33 @@ final class MusicPlayerManager: ObservableObject {
             DeepLinkRouter.shared.enqueue(.music)
         }
 
-        func playInVoiceMode(track: MusicTrack, inQueue list: [MusicTrack]) {
+        func playInVoiceMode(track: MusicTrack, inQueue list: [MusicTrack]) async -> Bool {
+            var targetTrack = track
+            var targetQueue = list
+            if targetTrack.isPreview {
+                if let upgraded = await resolveFullTrackIfPreview(targetTrack) {
+                    targetTrack = upgraded
+                    if let idx = targetQueue.firstIndex(where: { $0.id == track.id }) {
+                        targetQueue[idx] = upgraded
+                    } else {
+                        targetQueue.insert(upgraded, at: 0)
+                    }
+                } else if onlineChannels.fullTracksOnly {
+                    return false
+                }
+            }
             if keepVoice {
                 if !allowVoiceCoexistence { allowVoiceCoexistence = true }
                 activeVoiceSources.insert(.realtimeVoice)
             }
-            play(track: track, inQueue: list)
+            play(track: targetTrack, inQueue: targetQueue)
             if keepVoice {
                 isDuckedForVoice = true
                 applyCoexistenceVolume(immediate: true)
                 syncSpeakerGateMusicState()
                 notifyVoiceAudioSessionActivated(.realtimeVoice)
             }
+            return true
         }
 
         switch action {
@@ -1887,17 +2024,20 @@ final class MusicPlayerManager: ObservableObject {
                 }
                 return trackPayload(action: "resume", keepVoice: keepVoice)
             }
-            if let recent = history.first {
-                playInVoiceMode(track: recent.track, inQueue: history.map(\.track))
-                return trackPayload(action: "resume_history", keepVoice: keepVoice)
+            if let recent = history.first(where: { !onlineChannels.fullTracksOnly || !$0.track.isPreview }) ?? history.first {
+                let played = await playInVoiceMode(track: recent.track, inQueue: history.map(\.track))
+                if played { return trackPayload(action: "resume_history", keepVoice: keepVoice) }
             }
             await loadHomeIfNeeded()
-            let pool = !selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : quickPicks
-            if let first = pool.first {
-                playInVoiceMode(track: first, inQueue: pool)
-                return trackPayload(action: "play_recommended", keepVoice: keepVoice)
+            let ytmHomeTracks: [MusicTrack] = ytmShelves.flatMap { sh in
+                sh.items.compactMap { if case .track(let t) = $0 { return t }; return nil }
             }
-            return ["ok": false, "error": "当前没有待继续播放的歌曲"]
+            let pool = !ytmHomeTracks.isEmpty ? ytmHomeTracks : (!selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : quickPicks.filter { !$0.isPreview })
+            if let first = pool.first {
+                let played = await playInVoiceMode(track: first, inQueue: pool)
+                if played { return trackPayload(action: "play_recommended", keepVoice: keepVoice) }
+            }
+            return ["ok": false, "error": "当前没有待继续播放的完整版歌曲"]
 
         case "stop":
             stop()
@@ -1906,12 +2046,16 @@ final class MusicPlayerManager: ObservableObject {
         case "next":
             if queue.isEmpty {
                 await loadHomeIfNeeded()
-                let pool = !selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : quickPicks
+                let ytmHomeTracks: [MusicTrack] = ytmShelves.flatMap { sh in
+                    sh.items.compactMap { if case .track(let t) = $0 { return t }; return nil }
+                }
+                let pool = !ytmHomeTracks.isEmpty ? ytmHomeTracks : (!selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : quickPicks.filter { !$0.isPreview })
                 guard let first = pool.first else {
                     return ["ok": false, "error": "当前播放队列为空"]
                 }
-                playInVoiceMode(track: first, inQueue: pool)
-                return trackPayload(action: "next", keepVoice: keepVoice)
+                let played = await playInVoiceMode(track: first, inQueue: pool)
+                if played { return trackPayload(action: "next", keepVoice: keepVoice) }
+                return ["ok": false, "error": "未找到可播放的完整版曲目"]
             }
             nextTrack(userInitiated: true)
             if keepVoice {
@@ -1969,13 +2113,16 @@ final class MusicPlayerManager: ObservableObject {
         case "list_sources":
             let srvSummary = selfHostedServers.map { "\($0.name)(\($0.kind.shortTag), \($0.isEnabled ? "已启用" : "已停用"))" }
             var onlineList: [String] = []
+            if ytmStatus.connected { onlineList.append("YouTube Music 会员完整曲库（\(ytmStatus.accountName)）") }
             if onlineChannels.enableAudius { onlineList.append("Audius 完整曲库") }
-            if onlineChannels.enableITunes { onlineList.append("Apple 华语/全球") }
-            if onlineChannels.enableDeezer { onlineList.append("Deezer 榜单") }
+            if !onlineChannels.fullTracksOnly && onlineChannels.enableITunes { onlineList.append("Apple 试听") }
+            if !onlineChannels.fullTracksOnly && onlineChannels.enableDeezer { onlineList.append("Deezer 试听") }
             if onlineChannels.enableRadio { onlineList.append("24/7 在线电台") }
             return [
                 "ok": true,
                 "action": "list_sources",
+                "full_tracks_only": onlineChannels.fullTracksOnly,
+                "ytm_connected": ytmStatus.connected,
                 "self_hosted_servers": srvSummary,
                 "online_channels": onlineList
             ]
@@ -1988,22 +2135,24 @@ final class MusicPlayerManager: ObservableObject {
             guard let first = likedPool.first else {
                 return ["ok": false, "error": "你还没有收藏任何喜欢的歌曲"]
             }
-            playInVoiceMode(track: first, inQueue: likedPool)
-            return trackPayload(action: "play_liked", keepVoice: keepVoice)
+            let played = await playInVoiceMode(track: first, inQueue: likedPool)
+            if played { return trackPayload(action: "play_liked", keepVoice: keepVoice) }
+            return ["ok": false, "error": "未找到该喜欢歌曲的完整版音源（已拦截 30 秒试听）"]
 
         case "play_history":
             guard let first = history.first else {
                 return ["ok": false, "error": "最近还没有播放历史"]
             }
-            playInVoiceMode(track: first.track, inQueue: history.map(\.track))
-            return trackPayload(action: "play_history", keepVoice: keepVoice)
+            let played = await playInVoiceMode(track: first.track, inQueue: history.map(\.track))
+            if played { return trackPayload(action: "play_history", keepVoice: keepVoice) }
+            return ["ok": false, "error": "未找到最近播放曲目的完整版音源（已拦截 30 秒试听）"]
 
         case "play_playlist":
             await loadHomeIfNeeded()
             if ytmStatus.connected && ytmLibraryPlaylists.isEmpty {
                 await loadYTMLibrary(force: false)
             }
-            let allPlaylists = ytmLibraryPlaylists + customPlaylists + selfHostedPlaylists + featuredPlaylists + audiusPlaylists + deezerPlaylists
+            let allPlaylists = ytmLibraryPlaylists + customPlaylists + selfHostedPlaylists + featuredPlaylists + audiusPlaylists + (onlineChannels.fullTracksOnly ? [] : deezerPlaylists)
             let targetPlaylist: MusicPlaylist?
             if q.isEmpty {
                 targetPlaylist = ytmLibraryPlaylists.first ?? selfHostedPlaylists.first ?? customPlaylists.first ?? featuredPlaylists.first ?? audiusPlaylists.first
@@ -2015,23 +2164,25 @@ final class MusicPlayerManager: ObservableObject {
             }
             if let pl = targetPlaylist {
                 let tracks = await fetchTracks(for: pl)
-                if let first = tracks.first {
-                    playInVoiceMode(track: first, inQueue: tracks)
-                    var res = trackPayload(action: "play_playlist", keepVoice: keepVoice)
-                    res["playlist"] = pl.title
-                    res["queue_count"] = tracks.count
-                    return res
+                if let first = tracks.first(where: { !$0.isPreview }) ?? tracks.first {
+                    let played = await playInVoiceMode(track: first, inQueue: tracks)
+                    if played {
+                        var res = trackPayload(action: "play_playlist", keepVoice: keepVoice)
+                        res["playlist"] = pl.title
+                        res["queue_count"] = tracks.count
+                        return res
+                    }
                 }
             }
             // 若没匹配到同名歌单，自动按关键词搜歌播放
             if !q.isEmpty {
                 let results = await searchAcrossChannels(query: q, filter: resolveVoiceSearchFilter(rawSource).filter, serverKindHint: resolveVoiceSearchFilter(rawSource).kindHint)
-                if let first = results.first {
-                    playInVoiceMode(track: first, inQueue: results)
-                    return trackPayload(action: "play", keepVoice: keepVoice)
+                if let first = results.first(where: { !$0.isPreview }) ?? results.first {
+                    let played = await playInVoiceMode(track: first, inQueue: results)
+                    if played { return trackPayload(action: "play", keepVoice: keepVoice) }
                 }
             }
-            return ["ok": false, "error": "没有找到匹配「\(q)」的可播放歌单"]
+            return ["ok": false, "error": "没有找到匹配「\(q)」的可播放完整版歌单或歌曲"]
 
         default:
             // "play" 或默认点播
@@ -2062,22 +2213,23 @@ final class MusicPlayerManager: ObservableObject {
                 default:
                     pool = !ytmHomeTracks.isEmpty
                         ? ytmHomeTracks
-                        : (!selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : (!quickPicks.isEmpty ? quickPicks : radioStations))
+                        : (!selfHostedQuickPicks.isEmpty ? selfHostedQuickPicks : (!quickPicks.isEmpty ? quickPicks.filter { !$0.isPreview } : radioStations))
                 }
                 if let first = pool.first {
-                    playInVoiceMode(track: first, inQueue: pool)
-                    return trackPayload(action: "play_recommended", keepVoice: keepVoice)
+                    let played = await playInVoiceMode(track: first, inQueue: pool)
+                    if played { return trackPayload(action: "play_recommended", keepVoice: keepVoice) }
                 }
-                return ["ok": false, "error": "暂时没有拉取到推荐曲目，请检查网络或音源配置"]
+                return ["ok": false, "error": "暂时没有拉取到完整版推荐曲目，请检查 YouTube Music 会员或音源配置"]
             }
 
             let resolved = resolveVoiceSearchFilter(rawSource)
             let results = await searchAcrossChannels(query: q, filter: resolved.filter, serverKindHint: resolved.kindHint)
-            if let first = results.first {
-                playInVoiceMode(track: first, inQueue: results)
-                return trackPayload(action: "play", keepVoice: keepVoice)
+            if let first = results.first(where: { !$0.isPreview }) ?? results.first {
+                let played = await playInVoiceMode(track: first, inQueue: results)
+                if played { return trackPayload(action: "play", keepVoice: keepVoice) }
+                return ["ok": false, "error": "仅找到「\(q)」的 30 秒试听片段，当前已开启仅播完整版；请确认 YouTube Music 会员已连接"]
             }
-            return ["ok": false, "error": "在当前已启用的音乐渠道中没有搜到「\(q)」"]
+            return ["ok": false, "error": "在当前完整版音源中没有搜到「\(q)」"]
         }
     }
 
@@ -2099,9 +2251,10 @@ final class MusicPlayerManager: ObservableObject {
         case "audius":
             return (.audius, nil)
         case "itunes", "apple":
-            return (.itunes, nil)
+            // 开启「仅播完整版」时自动重定向至综合完整版源（YTM 会员 / 自建 / Audius），绝不落入 30 秒试听
+            return (onlineChannels.fullTracksOnly ? .all : .itunes, nil)
         case "deezer":
-            return (.deezer, nil)
+            return (onlineChannels.fullTracksOnly ? .all : .deezer, nil)
         case "radio", "电台":
             return (.radio, nil)
         default:
@@ -2119,13 +2272,14 @@ final class MusicPlayerManager: ObservableObject {
             "title": t.title,
             "artist": t.artist,
             "source": t.source.displayName,
+            "duration": t.formattedDuration,
             "is_preview": t.isPreview,
             "is_live": t.isLiveStream,
             "keep_voice": keepVoice,
             "bgm_volume_percent": Int((voiceBGMVolume * 100).rounded()),
             "note": keepVoice
-                ? "已以低音量背景音乐开始播放，通话保持不断。请简短自然地告诉用户正在播放哪首歌（若为 30 秒试听源可轻轻提一句），不要念 URL。"
-                : "已开始播放并将在你说完简短确认后自动挂断语音、恢复全音量高音质播放。"
+                ? "已以低音量背景音乐开始播放完整版曲目，通话保持不断。请简短自然地告诉用户正在播放哪首歌，不要念 URL。"
+                : "已开始播放完整版曲目，将在你说完简短确认后自动挂断语音、恢复全音量高音质播放。"
         ]
     }
 }

@@ -3474,7 +3474,7 @@ final class RealtimeVoiceManager: ObservableObject {
         let musicToolDef: [String: Any] = [
             "type": "function",
             "name": "control_music",
-            "description": "在实时语音通话中直接唤醒并控制内置多渠道音乐播放器（支持用户自建 Navidrome/Subsonic、Jellyfin/Emby、VPS 本地目录曲库、M3U 歌单源，以及 Audius 完整曲库、Apple 华语/全球、Deezer 榜单和 24/7 音乐电台）。本地直连执行，无需确认卡、绝不要派发给 ask_antigravity。默认采用边聊边听模式（keep_voice=true）：保持实时语音不断开，音乐以柔和背景音混音播放；仅当用户明确说“放完歌就挂断/退出语音专心听”时才传 keep_voice=false。",
+            "description": "在实时语音通话中直接唤醒并控制内置多渠道音乐播放器（优先播放 YouTube Music 会员 256k 完整全曲/播客、用户自建 Navidrome/Subsonic/Jellyfin/VPS/M3U 曲库、Audius 完整曲库和 24/7 音乐电台；默认仅播放完整版曲目，严禁降级为 30 秒试听）。本地直连执行，无需确认卡、绝不要派发给 ask_antigravity。默认采用边聊边听模式（keep_voice=true）：保持实时语音不断开，音乐以柔和背景音混音播放；仅当用户明确说“放完歌就挂断/退出语音专心听”时才传 keep_voice=false。",
             "parameters": [
                 "type": "object",
                 "properties": [
@@ -3489,8 +3489,8 @@ final class RealtimeVoiceManager: ObservableObject {
                     ],
                     "source": [
                         "type": "string",
-                        "enum": ["auto", "youtube_music", "self_hosted", "navidrome", "subsonic", "jellyfin", "vps", "m3u", "audius", "itunes", "deezer", "radio"],
-                        "description": "指定渠道；默认 auto（优先 YouTube Music 会员完整全曲/播客与自建服务器曲目，再匹配在线曲库与电台）"
+                        "enum": ["auto", "youtube_music", "self_hosted", "navidrome", "subsonic", "jellyfin", "vps", "m3u", "audius", "radio"],
+                        "description": "指定完整版音源；默认 auto（优先 YouTube Music 会员完整全曲/播客，其次自建服务器曲目、Audius 完整曲库与 24/7 电台）"
                     ],
                     "keep_voice": [
                         "type": "boolean",
