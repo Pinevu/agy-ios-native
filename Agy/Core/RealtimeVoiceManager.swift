@@ -358,9 +358,72 @@ private final class RealtimeWSDelegate: NSObject, URLSessionWebSocketDelegate, @
     }
 }
 
+// MARK: - 实时语音音频输出设备模型
+
+enum LiveAudioOutputKind: String, Equatable, Sendable {
+    case speaker
+    case receiver
+    case bluetooth
+    case headphones
+    case usb
+    case carAudio
+    case airPlay
+}
+
+struct LiveAudioRouteOption: Identifiable, Equatable, Sendable {
+    static let speakerID = "builtin:speaker"
+    static let receiverID = "builtin:receiver"
+
+    let id: String
+    let kind: LiveAudioOutputKind
+    let name: String
+    let subtitle: String
+    let systemImage: String
+    let inputPortUID: String?
+    let isOutputOnlyExternal: Bool
+
+    static let builtInSpeaker = LiveAudioRouteOption(
+        id: speakerID,
+        kind: .speaker,
+        name: "扬声器",
+        subtitle: "免提外放 · 远场拾音",
+        systemImage: "speaker.wave.2.fill",
+        inputPortUID: nil,
+        isOutputOnlyExternal: false
+    )
+
+    static let builtInReceiver = LiveAudioRouteOption(
+        id: receiverID,
+        kind: .receiver,
+        name: "听筒",
+        subtitle: "贴耳通话 · 近场拾音",
+        systemImage: "iphone.gen3",
+        inputPortUID: nil,
+        isOutputOnlyExternal: false
+    )
+
+    var isExternal: Bool {
+        kind != .speaker && kind != .receiver
+    }
+}
+
+struct LiveAudioRouteSnapshot: Equatable, Sendable {
+    let activeRoute: LiveAudioRouteOption
+    let availableRoutes: [LiveAudioRouteOption]
+    let externalRouteName: String?
+    let isBuiltInSpeaker: Bool
+}
+
 // MARK: - 全双工 PCM16 音频引擎（防自我重启死循环 + VPIO 硬件 AEC 自愈降级 + 单声道提取 + 奇数字节安全）
 
 private final class RealtimeAudioPipeline: @unchecked Sendable {
+    private enum PreferredRouteTarget: Equatable {
+        case auto
+        case speaker
+        case receiver
+        case external(uid: String?, kind: LiveAudioOutputKind, name: String)
+    }
+
     /// 麦克风采集与音频引擎生命周期队列（绝不执行 Core ML 推理）
     private let queue = DispatchQueue(label: "cc.nooh.agy.realtime.audio", qos: .userInteractive)
     /// 独立下行 TTS 播放调度队列（与采集/声纹推理彻底隔离，消除播放卡顿与串行等待）
@@ -375,11 +438,14 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var playbackSpeakerGate: SpeakerVerificationGate?
     private var playbackIsBuiltInSpeaker: Bool = true
     private var playbackCurrentGain: Float = 2.4
-    private var lastSpeakerOverrideEnforceAt: CFTimeInterval = 0
 
     private var targetSampleRate: Double = 24000
     private var preferSpeaker: Bool = true
+    private var hasEarpiece: Bool = true
+    private var routeTarget: PreferredRouteTarget = .auto
+    private var suppressA2DPForReceiver: Bool = false
     private var isUsingBuiltInSpeaker: Bool = true
+    private var lastConfiguredHardwareSampleRate: Double = 0
     private var useVoiceProcessing: Bool = true
     private var isRunning = false
     private var isConfiguringEngine = false
@@ -439,7 +505,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var onMicLevel: ((Float) -> Void)?
     private var onPlaybackLevel: ((Float) -> Void)?
     private var onPlaybackFinished: ((Bool) -> Void)?
-    private var onRouteChanged: ((String?) -> Void)?
+    private var onRouteStateChanged: ((LiveAudioRouteSnapshot) -> Void)?
     private var onAudioError: ((String) -> Void)?
     private var speakerGate: SpeakerVerificationGate?
 
@@ -450,12 +516,13 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     func start(
         sampleRate: Int,
         preferSpeaker: Bool,
+        hasEarpiece: Bool,
         speakerGate: SpeakerVerificationGate? = nil,
         onMicChunk: @escaping (Data, Float) -> Void,
         onMicLevel: ((Float) -> Void)? = nil,
         onPlaybackLevel: @escaping (Float) -> Void,
         onPlaybackFinished: @escaping (Bool) -> Void,
-        onRouteChanged: @escaping (String?) -> Void,
+        onRouteStateChanged: @escaping (LiveAudioRouteSnapshot) -> Void,
         onAudioError: @escaping (String) -> Void
     ) {
         queue.async { [weak self] in
@@ -466,7 +533,11 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.useVoiceProcessing = true
             self.isInterrupted = false
             self.targetSampleRate = Double(max(8000, min(48000, sampleRate)))
-            self.preferSpeaker = preferSpeaker
+            self.hasEarpiece = hasEarpiece
+            self.preferSpeaker = hasEarpiece ? preferSpeaker : true
+            self.routeTarget = .auto
+            self.suppressA2DPForReceiver = false
+            self.lastConfiguredHardwareSampleRate = 0
             self.chunkByteThreshold = max(960, Int(self.targetSampleRate * 0.03) * 2)
             let prebufFrames = max(480, Int(self.targetSampleRate * 0.04))
             self.speakerGate?.onAsyncWakeup = nil
@@ -488,7 +559,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             }
             self.onMicChunk = onMicChunk
             self.onMicLevel = onMicLevel
-            self.onRouteChanged = onRouteChanged
+            self.onRouteStateChanged = onRouteStateChanged
             self.onAudioError = onAudioError
             self.playbackQueue.sync {
                 self.prebufferThresholdFrames = prebufFrames
@@ -537,14 +608,88 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     func setPreferSpeaker(_ speaker: Bool) {
         queue.async { [weak self] in
             guard let self else { return }
-            let changed = (self.preferSpeaker != speaker)
-            self.preferSpeaker = speaker
-            if self.isRunning && changed && self.externalRouteDisplayNameLocked() == nil {
-                // 外放(.videoChat 远场免提阵) <-> 听筒(.voiceChat 近场听筒) 切换需同步切 AVAudioSession.Mode
-                self.scheduleCoalescedRestartLocked(after: 0.05)
-            } else {
-                self.applyOutputPortLocked()
+            let targetSpeaker = self.hasEarpiece ? speaker : true
+            let prefChanged = (self.preferSpeaker != targetSpeaker)
+            self.preferSpeaker = targetSpeaker
+            // 仅当用户在设置页真实修改了默认外放偏好时才切路由；避免调整 VAD/字幕等其他配置时把正在用的蓝牙/耳机抢回扬声器
+            guard prefChanged else { return }
+            let newTarget: PreferredRouteTarget = targetSpeaker ? .speaker : .receiver
+            let changed = (self.routeTarget != newTarget)
+            self.routeTarget = newTarget
+            self.suppressA2DPForReceiver = false
+            if self.isRunning && changed {
+                self.scheduleCoalescedRestartLocked(after: 0.03)
+            } else if self.isRunning {
+                self.emitRouteSnapshotLocked(session: AVAudioSession.sharedInstance())
             }
+        }
+    }
+
+    func selectRoute(_ option: LiveAudioRouteOption) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let newTarget: PreferredRouteTarget
+            switch option.kind {
+            case .speaker:
+                self.preferSpeaker = true
+                newTarget = .speaker
+            case .receiver:
+                guard self.hasEarpiece else { return }
+                self.preferSpeaker = false
+                newTarget = .receiver
+            case .bluetooth, .headphones, .usb, .carAudio, .airPlay:
+                newTarget = .external(uid: option.inputPortUID, kind: option.kind, name: option.name)
+            }
+            self.routeTarget = newTarget
+            self.suppressA2DPForReceiver = false
+            if self.isRunning {
+                // 统一走合并重启：同步切换 .videoChat/.voiceChat、采样率、VPIO 硬件回声消除与目标端口，保证切设备不断声、不失真
+                self.scheduleCoalescedRestartLocked(after: 0.03)
+            } else {
+                self.emitRouteSnapshotLocked(session: AVAudioSession.sharedInstance())
+            }
+        }
+    }
+
+    /// 打开系统 AVRoutePickerView 前恢复 A2DP 与 AirPlay 路由可见性（避免之前选听筒临时屏蔽了纯输出蓝牙/AirPlay）
+    func prepareForSystemRoutePicker() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let session = AVAudioSession.sharedInstance()
+            if self.suppressA2DPForReceiver {
+                self.suppressA2DPForReceiver = false
+                if self.isRunning {
+                    let speakerHandsFree = self.isUsingBuiltInSpeaker
+                    try? self.applyAudioSessionCategoryLocked(
+                        session: session,
+                        mode: speakerHandsFree ? .videoChat : .voiceChat,
+                        includeDefaultToSpeaker: speakerHandsFree,
+                        allowA2DPAndAirPlay: true
+                    )
+                }
+            }
+            self.emitRouteSnapshotLocked(session: session)
+        }
+    }
+
+    func refreshRouteSnapshot(hasEarpiece: Bool? = nil, completion: ((LiveAudioRouteSnapshot) -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let hasEarpiece {
+                self.hasEarpiece = hasEarpiece
+            }
+            let session = AVAudioSession.sharedInstance()
+            let snapshot = self.buildRouteSnapshotLocked(session: session)
+            if self.isRunning {
+                let speakerHandsFree = snapshot.isBuiltInSpeaker
+                self.isUsingBuiltInSpeaker = speakerHandsFree
+                self.playbackQueue.async { [weak self] in
+                    self?.playbackIsBuiltInSpeaker = speakerHandsFree
+                    self?.playbackCurrentGain = speakerHandsFree ? 2.4 : 1.35
+                }
+                self.onRouteStateChanged?(snapshot)
+            }
+            completion?(snapshot)
         }
     }
 
@@ -782,8 +927,11 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.speakerGate = nil
             self.onMicChunk = nil
             self.onMicLevel = nil
-            self.onRouteChanged = nil
+            self.onRouteStateChanged = nil
             self.onAudioError = nil
+            self.routeTarget = .auto
+            self.suppressA2DPForReceiver = false
+            self.lastConfiguredHardwareSampleRate = 0
             self.playbackQueue.sync {
                 self.playbackSpeakerGate = nil
                 self.onPlaybackLevel = nil
@@ -912,61 +1060,224 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         }
     }
 
-    private func externalRouteDisplayNameLocked() -> String? {
-        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
-        for out in outputs {
-            switch out.portType {
-            case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE:
-                return out.portName.isEmpty ? "蓝牙耳机" : out.portName
-            case .headphones:
-                return "有线耳机"
-            case .usbAudio:
-                return out.portName.isEmpty ? "USB 音频" : out.portName
-            case .carAudio:
-                return "车载音频"
-            default:
-                continue
-            }
+    private static func isExternalPortType(_ portType: AVAudioSession.Port) -> Bool {
+        switch portType {
+        case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .headphones, .headsetMic, .usbAudio, .carAudio, .airPlay:
+            return true
+        default:
+            return false
         }
-        return nil
     }
 
-    private func applyOutputPortLocked() {
-        let session = AVAudioSession.sharedInstance()
-        let extName = externalRouteDisplayNameLocked()
-        let speakerHandsFree = (extName == nil && preferSpeaker)
+    private static func isCarLikeBluetoothName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        let hints = ["car", "carplay", "handsfree", "hands-free", "bmw", "tesla", "byd", "audi", "benz", "mercedes", "honda", "toyota", "vw", "volkswagen", "nio", "xpeng", "lixiang", "geely", "车载", "汽车", "车机", "比亚迪", "蔚来", "小鹏", "理想", "问界", "吉利", "大众", "奔驰", "宝马", "奥迪", "本田", "丰田"]
+        return hints.contains { lower.contains($0) }
+    }
+
+    private static func classifyExternalPort(_ portType: AVAudioSession.Port, name: String) -> (kind: LiveAudioOutputKind, displayName: String, subtitle: String, icon: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch portType {
+        case .bluetoothHFP, .bluetoothLE:
+            let display = trimmed.isEmpty ? "蓝牙耳机" : trimmed
+            let car = isCarLikeBluetoothName(display)
+            return (.bluetooth, display, car ? "车载蓝牙通话" : "蓝牙通话", car ? "car.fill" : "airpodspro")
+        case .bluetoothA2DP:
+            let display = trimmed.isEmpty ? "蓝牙音频" : trimmed
+            let car = isCarLikeBluetoothName(display)
+            return (.bluetooth, display, car ? "车载蓝牙音频" : "蓝牙音频输出", car ? "car.fill" : "hifispeaker.fill")
+        case .carAudio:
+            let display = trimmed.isEmpty ? "车载音频" : trimmed
+            return (.carAudio, display, "车载音频", "car.fill")
+        case .headphones, .headsetMic:
+            let display = trimmed.isEmpty ? "有线耳机" : trimmed
+            return (.headphones, display, "有线耳机", "headphones")
+        case .usbAudio:
+            let display = trimmed.isEmpty ? "USB 音频" : trimmed
+            return (.usb, display, "USB 外接音频", "cable.connector")
+        case .airPlay:
+            let display = trimmed.isEmpty ? "AirPlay" : trimmed
+            return (.airPlay, display, "隔空播放输出", "airplayaudio")
+        default:
+            let display = trimmed.isEmpty ? "外接音频" : trimmed
+            return (.bluetooth, display, "外接音频", "headphones")
+        }
+    }
+
+    private func externalInputsLocked(session: AVAudioSession) -> [AVAudioSessionPortDescription] {
+        (session.availableInputs ?? []).filter { Self.isExternalPortType($0.portType) }
+    }
+
+    private func primaryExternalOutputLocked(session: AVAudioSession) -> AVAudioSessionPortDescription? {
+        session.currentRoute.outputs.first(where: { Self.isExternalPortType($0.portType) })
+    }
+
+    private func buildRouteSnapshotLocked(session: AVAudioSession) -> LiveAudioRouteSnapshot {
+        let extInputs = externalInputsLocked(session: session)
+        let currentOutputs = session.currentRoute.outputs
+        var options: [LiveAudioRouteOption] = []
+        var seenUIDs = Set<String>()
+        var seenNames = Set<String>()
+
+        // 1. 优先列出所有支持双向/输入的外接设备（蓝牙耳机 HFP / 车载蓝牙 / 有线麦 / USB）
+        for inp in extInputs {
+            guard !seenUIDs.contains(inp.uid) else { continue }
+            seenUIDs.insert(inp.uid)
+            let info = Self.classifyExternalPort(inp.portType, name: inp.portName)
+            let normName = info.displayName.lowercased()
+            seenNames.insert(normName)
+            options.append(LiveAudioRouteOption(
+                id: inp.uid,
+                kind: info.kind,
+                name: info.displayName,
+                subtitle: info.subtitle,
+                systemImage: info.icon,
+                inputPortUID: inp.uid,
+                isOutputOnlyExternal: false
+            ))
+        }
+
+        // 2. 补充当前输出路由中的纯输出外设（A2DP 音箱 / AirPlay / 无麦有线耳机等），去重避免同一蓝牙设备重复显示
+        for out in currentOutputs where Self.isExternalPortType(out.portType) {
+            let info = Self.classifyExternalPort(out.portType, name: out.portName)
+            let normName = info.displayName.lowercased()
+            let alreadyMatchedByInput = seenUIDs.contains(out.uid)
+                || seenNames.contains(normName)
+                || (out.portType == .headphones && extInputs.contains(where: { $0.portType == .headsetMic }))
+                || ((out.portType == .bluetoothHFP || out.portType == .bluetoothA2DP || out.portType == .bluetoothLE)
+                    && extInputs.contains(where: {
+                        ($0.portType == .bluetoothHFP || $0.portType == .bluetoothLE)
+                        && $0.portName.caseInsensitiveCompare(out.portName) == .orderedSame
+                    }))
+            if !alreadyMatchedByInput {
+                let optID = "output:\(out.portType.rawValue):\(out.uid)"
+                options.append(LiveAudioRouteOption(
+                    id: optID,
+                    kind: info.kind,
+                    name: info.displayName,
+                    subtitle: info.subtitle,
+                    systemImage: info.icon,
+                    inputPortUID: nil,
+                    isOutputOnlyExternal: true
+                ))
+            }
+        }
+
+        // 3. 始终提供内置扬声器，iPhone 额外提供本机听筒
+        options.append(.builtInSpeaker)
+        if hasEarpiece {
+            options.append(.builtInReceiver)
+        }
+
+        // 4. 按真实 currentRoute.outputs 判定当前激活设备
+        let activeRoute: LiveAudioRouteOption = {
+            if let extOut = primaryExternalOutputLocked(session: session) {
+                if let matched = options.first(where: {
+                    $0.isExternal && (
+                        $0.inputPortUID == extOut.uid
+                        || $0.id == "output:\(extOut.portType.rawValue):\(extOut.uid)"
+                        || (!extOut.portName.isEmpty && $0.name.caseInsensitiveCompare(extOut.portName) == .orderedSame)
+                        || (extOut.portType == .headphones && $0.kind == .headphones)
+                    )
+                }) {
+                    return matched
+                }
+                let info = Self.classifyExternalPort(extOut.portType, name: extOut.portName)
+                return LiveAudioRouteOption(
+                    id: "output:\(extOut.portType.rawValue):\(extOut.uid)",
+                    kind: info.kind,
+                    name: info.displayName,
+                    subtitle: info.subtitle,
+                    systemImage: info.icon,
+                    inputPortUID: nil,
+                    isOutputOnlyExternal: true
+                )
+            }
+            if let firstOut = currentOutputs.first {
+                if firstOut.portType == .builtInSpeaker {
+                    return .builtInSpeaker
+                }
+                if firstOut.portType == .builtInReceiver && hasEarpiece {
+                    return .builtInReceiver
+                }
+            }
+            return (preferSpeaker || !hasEarpiece) ? .builtInSpeaker : .builtInReceiver
+        }()
+
+        return LiveAudioRouteSnapshot(
+            activeRoute: activeRoute,
+            availableRoutes: options,
+            externalRouteName: activeRoute.isExternal ? activeRoute.name : nil,
+            isBuiltInSpeaker: activeRoute.kind == .speaker
+        )
+    }
+
+    private func emitRouteSnapshotLocked(session: AVAudioSession) {
+        let snapshot = buildRouteSnapshotLocked(session: session)
+        let speakerHandsFree = snapshot.isBuiltInSpeaker
         isUsingBuiltInSpeaker = speakerHandsFree
         playbackQueue.async { [weak self] in
             self?.playbackIsBuiltInSpeaker = speakerHandsFree
+            self?.playbackCurrentGain = speakerHandsFree ? 2.4 : 1.35
         }
-        onRouteChanged?(extName)
-        if extName == nil {
-            try? session.overrideOutputAudioPort(preferSpeaker ? .speaker : .none)
-            configureBuiltInMicDataSourceLocked(session: session, isHandsFree: preferSpeaker)
-        } else {
-            // 检测到外接蓝牙/有线音频设备，立即解除内置麦绑定并恢复系统默认路由
-            try? session.setPreferredInput(nil)
-            try? session.overrideOutputAudioPort(.none)
+        onRouteStateChanged?(snapshot)
+    }
+
+    /// 兼容各版本 iOS 的安全 setCategory：优先同时开放 HFP 蓝牙 + A2DP 蓝牙 + AirPlay + 音乐共存混音，若个别系统版本/模式拒绝再平滑降级
+    private func applyAudioSessionCategoryLocked(
+        session: AVAudioSession,
+        mode: AVAudioSession.Mode,
+        includeDefaultToSpeaker: Bool,
+        allowA2DPAndAirPlay: Bool
+    ) throws {
+        var candidates: [AVAudioSession.CategoryOptions] = []
+        var full: AVAudioSession.CategoryOptions = [.allowBluetooth, .mixWithOthers, .duckOthers]
+        if includeDefaultToSpeaker { full.insert(.defaultToSpeaker) }
+        if allowA2DPAndAirPlay {
+            full.insert(.allowBluetoothA2DP)
+            full.insert(.allowAirPlay)
+            candidates.append(full)
+
+            var noAirPlay = full
+            noAirPlay.remove(.allowAirPlay)
+            candidates.append(noAirPlay)
         }
-        if session.isInputGainSettable {
-            try? session.setInputGain(1.0)
+        var minimal: AVAudioSession.CategoryOptions = [.allowBluetooth, .mixWithOthers, .duckOthers]
+        if includeDefaultToSpeaker { minimal.insert(.defaultToSpeaker) }
+        candidates.append(minimal)
+
+        var lastError: Error?
+        for opts in candidates {
+            do {
+                try session.setCategory(.playAndRecord, mode: mode, options: opts)
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        if let lastError {
+            throw lastError
         }
     }
 
-    /// 为内置麦克风选择最优拾音阵列与指向性（外放免提优先前置心形拾音抑制背面/底噪，听筒模式优先底部近场麦并复位全向指向；
-    /// 若检测到外接音频设备则主动解除 preferredInput 绑定，恢复系统默认外设路由）
-    private func configureBuiltInMicDataSourceLocked(session: AVAudioSession, isHandsFree: Bool, hasExternalDevice: Bool = false) {
-        if hasExternalDevice || externalRouteDisplayNameLocked() != nil {
-            try? session.setPreferredInput(nil)
-            return
-        }
+    /// 配置内置麦克风指向性（外放免提优先前置心形远场麦，听筒优先底部近场全向麦）：
+    /// - 仅当存在外接输入设备且用户显式切回本机扬声器/听筒时，才 pin `setPreferredInput(builtInMic)` 摆脱蓝牙 HFP 占线；
+    /// - 未连接外接输入时保持 `setPreferredInput(nil)`，避免阻挡后续蓝牙耳机自动接入或系统控制中心切换。
+    private func configureBuiltInMicDataSourceLocked(session: AVAudioSession, isHandsFree: Bool, pinBuiltInInput: Bool) {
         if session.maximumInputNumberOfChannels >= 1 {
             try? session.setPreferredInputNumberOfChannels(1)
         }
         guard let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) else {
+            if !pinBuiltInInput {
+                try? session.setPreferredInput(nil)
+            }
             return
         }
-        try? session.setPreferredInput(builtInMic)
+        if pinBuiltInInput {
+            try? session.setPreferredInput(builtInMic)
+        } else {
+            try? session.setPreferredInput(nil)
+        }
         guard let sources = builtInMic.dataSources, !sources.isEmpty else { return }
         let preferredOrientation: AVAudioSession.Orientation = isHandsFree ? .front : .bottom
         let fallbackOrientation: AVAudioSession.Orientation = isHandsFree ? .bottom : .front
@@ -985,6 +1296,39 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         }
     }
 
+    private func resolveEffectiveTargetLocked(session: AVAudioSession) -> PreferredRouteTarget {
+        switch routeTarget {
+        case .speaker:
+            return .speaker
+        case .receiver:
+            return hasEarpiece ? .receiver : .speaker
+        case .external(let uid, let kind, let name):
+            let extInputs = externalInputsLocked(session: session)
+            let extOut = primaryExternalOutputLocked(session: session)
+            let uidAlive = uid.map { u in extInputs.contains(where: { $0.uid == u }) } ?? false
+            let outputAlive = (extOut != nil)
+            if uidAlive || outputAlive || !extInputs.isEmpty {
+                return .external(uid: uidAlive ? uid : extInputs.first?.uid, kind: kind, name: name)
+            }
+            // 目标外设已物理断开，安全回落至自动策略
+            routeTarget = .auto
+            return (preferSpeaker || !hasEarpiece) ? .speaker : .receiver
+        case .auto:
+            if let extOut = primaryExternalOutputLocked(session: session) {
+                let info = Self.classifyExternalPort(extOut.portType, name: extOut.portName)
+                let matchedInput = externalInputsLocked(session: session).first(where: {
+                    $0.uid == extOut.uid || (!extOut.portName.isEmpty && $0.portName.caseInsensitiveCompare(extOut.portName) == .orderedSame)
+                })
+                return .external(uid: matchedInput?.uid, kind: info.kind, name: info.displayName)
+            }
+            if let extIn = externalInputsLocked(session: session).first {
+                let info = Self.classifyExternalPort(extIn.portType, name: extIn.portName)
+                return .external(uid: extIn.uid, kind: info.kind, name: info.displayName)
+            }
+            return (preferSpeaker || !hasEarpiece) ? .speaker : .receiver
+        }
+    }
+
     private func startEngineLocked(gen: Int) {
         guard gen == startGeneration, !isInterrupted else { return }
         isConfiguringEngine = true
@@ -993,57 +1337,90 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         stopEngineLocked(deactivateSession: false)
         do {
             let session = AVAudioSession.sharedInstance()
-            let hadExtBeforeActivate = externalRouteDisplayNameLocked() != nil
-            let initialSpeakerHandsFree = preferSpeaker && !hadExtBeforeActivate
-            // 外放免提启用 .videoChat（Apple 原生远场/前置麦阵列 + 扬声器回声消除），
-            // 彻底避免 .voiceChat 锁定尾部近场听筒麦克风导致稍微远离就收不到声；听筒与耳机沿用 .voiceChat
+            let initialTarget = resolveEffectiveTargetLocked(session: session)
+            let initialSpeakerHandsFree = (initialTarget == .speaker)
+            let initialWantsReceiver = (initialTarget == .receiver)
+            let initialIsExternal: Bool = {
+                if case .external = initialTarget { return true }
+                return false
+            }()
+
+            // 外放免提启用 .videoChat（远场前置麦阵列 + 扬声器回声消除），听筒与蓝牙/耳机采用 .voiceChat
             let initialMode: AVAudioSession.Mode = initialSpeakerHandsFree ? .videoChat : .voiceChat
-            // 追加 .mixWithOthers + .duckOthers：允许与内置音乐播放器共享 AVAudioSession 而不强制抢占杀死音乐流
-            let initialOpts: AVAudioSession.CategoryOptions = initialSpeakerHandsFree
-                ? [.allowBluetooth, .defaultToSpeaker, .mixWithOthers, .duckOthers]
-                : [.allowBluetooth, .mixWithOthers, .duckOthers]
-            try session.setCategory(.playAndRecord, mode: initialMode, options: initialOpts)
-            // 内置免提请求 48kHz 原生宽带采样，避免硬件被降级为窄带近场通话通路
-            try? session.setPreferredSampleRate(hadExtBeforeActivate ? targetSampleRate : 48000)
+            try applyAudioSessionCategoryLocked(
+                session: session,
+                mode: initialMode,
+                includeDefaultToSpeaker: initialSpeakerHandsFree,
+                allowA2DPAndAirPlay: !(initialWantsReceiver && suppressA2DPForReceiver)
+            )
+            try? session.setPreferredSampleRate(initialIsExternal ? targetSampleRate : 48000)
             try? session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
             Task { @MainActor in
                 MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.realtimeVoice)
             }
 
-            // 激活 AVAudioSession 后按真实路由复检蓝牙/有线外设：
-            // 防止未激活前尚未挂载 HFP 的 AirPods 等蓝牙耳机被误判为内置外放并错报路由名为 nil，同时校正听筒模式挂载蓝牙后的采样率
-            let actualExtName = externalRouteDisplayNameLocked()
-            let actualHasExt = (actualExtName != nil)
-            let actualSpeakerHandsFree = preferSpeaker && !actualHasExt
-            if actualSpeakerHandsFree != initialSpeakerHandsFree {
-                let correctedMode: AVAudioSession.Mode = actualSpeakerHandsFree ? .videoChat : .voiceChat
-                let correctedOpts: AVAudioSession.CategoryOptions = actualSpeakerHandsFree
-                    ? [.allowBluetooth, .defaultToSpeaker, .mixWithOthers, .duckOthers]
-                    : [.allowBluetooth, .mixWithOthers, .duckOthers]
-                try? session.setCategory(.playAndRecord, mode: correctedMode, options: correctedOpts)
+            // 激活 AVAudioSession 后复检路由（防止未激活前尚未挂载 HFP 的蓝牙耳机在激活后才出现）
+            let finalTarget = resolveEffectiveTargetLocked(session: session)
+            let finalSpeakerHandsFree = (finalTarget == .speaker)
+            let finalWantsReceiver = (finalTarget == .receiver)
+            let finalIsExternal: Bool = {
+                if case .external = finalTarget { return true }
+                return false
+            }()
+
+            if finalSpeakerHandsFree != initialSpeakerHandsFree || finalIsExternal != initialIsExternal {
+                let correctedMode: AVAudioSession.Mode = finalSpeakerHandsFree ? .videoChat : .voiceChat
+                try? applyAudioSessionCategoryLocked(
+                    session: session,
+                    mode: correctedMode,
+                    includeDefaultToSpeaker: finalSpeakerHandsFree,
+                    allowA2DPAndAirPlay: !(finalWantsReceiver && suppressA2DPForReceiver)
+                )
+                try? session.setPreferredSampleRate(finalIsExternal ? targetSampleRate : 48000)
             }
-            if actualSpeakerHandsFree != initialSpeakerHandsFree || actualHasExt != hadExtBeforeActivate {
-                try? session.setPreferredSampleRate(actualHasExt ? targetSampleRate : 48000)
-            }
-            if actualHasExt {
-                // 外接蓝牙/有线耳机已连接：显式解除内置麦 preferredInput 绑定，防止锁死在内置麦
-                configureBuiltInMicDataSourceLocked(session: session, isHandsFree: false, hasExternalDevice: true)
+
+            let hasAnyExternalInput = !externalInputsLocked(session: session).isEmpty
+            switch finalTarget {
+            case .external(let uid, _, _):
                 try? session.overrideOutputAudioPort(.none)
-            } else if actualSpeakerHandsFree {
-                // 先强制路由至内置扬声器再选前置麦数据源，避免 overrideOutputAudioPort(.speaker) 覆盖刚选好的 .front 麦源
+                if let uid, let targetPort = session.availableInputs?.first(where: { $0.uid == uid }) {
+                    try? session.setPreferredInput(targetPort)
+                } else {
+                    try? session.setPreferredInput(nil)
+                }
+            case .speaker:
+                // 先强制路由至内置扬声器再设置内置麦源，避免 override 覆盖 .front 心形指向；
+                // 若此时连着蓝牙/有线麦，pin builtInMic 确保通话真正切到本机扬声器+本机麦
                 try? session.overrideOutputAudioPort(.speaker)
-                configureBuiltInMicDataSourceLocked(session: session, isHandsFree: true, hasExternalDevice: false)
-            } else {
+                configureBuiltInMicDataSourceLocked(session: session, isHandsFree: true, pinBuiltInInput: hasAnyExternalInput)
+            case .receiver:
                 try? session.overrideOutputAudioPort(.none)
-                configureBuiltInMicDataSourceLocked(session: session, isHandsFree: false, hasExternalDevice: false)
+                configureBuiltInMicDataSourceLocked(session: session, isHandsFree: false, pinBuiltInInput: hasAnyExternalInput)
+                // 若用户显式选择本机听筒但当前输出仍停留在纯输出型 A2DP 蓝牙音箱/AirPlay，则临时关闭 A2DP/AirPlay 选项以立即释放回听筒
+                if routeTarget == .receiver,
+                   let outType = session.currentRoute.outputs.first?.portType,
+                   (outType == .bluetoothA2DP || outType == .airPlay),
+                   !suppressA2DPForReceiver {
+                    suppressA2DPForReceiver = true
+                    try? applyAudioSessionCategoryLocked(
+                        session: session,
+                        mode: .voiceChat,
+                        includeDefaultToSpeaker: false,
+                        allowA2DPAndAirPlay: false
+                    )
+                    try? session.overrideOutputAudioPort(.none)
+                    configureBuiltInMicDataSourceLocked(session: session, isHandsFree: false, pinBuiltInInput: hasAnyExternalInput)
+                }
+            case .auto:
+                break
             }
-            // 将硬件麦克风前置增益拉满至 1.0，防止音频模式切换后遗留低硬件输入增益
+
             if session.isInputGainSettable {
                 try? session.setInputGain(1.0)
             }
-            isUsingBuiltInSpeaker = actualSpeakerHandsFree
-            onRouteChanged?(actualExtName)
+            emitRouteSnapshotLocked(session: session)
+            let actualSpeakerHandsFree = isUsingBuiltInSpeaker
 
             guard let pcmFmt = AVAudioFormat(
                 commonFormat: .pcmFormatInt16,
@@ -1139,13 +1516,13 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 onAudioError?("音频引擎未能进入运行态")
                 return
             }
-            // 关键修复：iOS 17/18 上开启双节点 VPIO 并 start() 后，系统可能同步或延迟 100~350ms 将输出偷偷切回听筒，
-            // 启动后立即复检并安排 +0.35s 延迟防劫持复检，确保外放路由与满额硬件输入增益稳定不掉回听筒
+            // 关键修复：iOS 17/18 上开启双节点 VPIO 并 start() 后，系统可能同步或延迟 100~350ms 将外放输出滑回听筒；
+            // 仅当目标确实为扬声器且当前滑落到内置听筒时复检恢复（绝不劫持用户已切走的外接蓝牙/AirPlay/显式听筒路由）
             if actualSpeakerHandsFree {
                 let currentOut = session.currentRoute.outputs.first?.portType
-                if currentOut != .builtInSpeaker {
+                if currentOut == .builtInReceiver {
                     try? session.overrideOutputAudioPort(.speaker)
-                    configureBuiltInMicDataSourceLocked(session: session, isHandsFree: true, hasExternalDevice: false)
+                    configureBuiltInMicDataSourceLocked(session: session, isHandsFree: true, pinBuiltInInput: hasAnyExternalInput)
                 }
             }
             if session.isInputGainSettable {
@@ -1155,15 +1532,20 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             if actualSpeakerHandsFree {
                 let routeCheck = DispatchWorkItem { [weak self] in
                     guard let self, self.startGeneration == gen, self.isRunning, !self.isInterrupted,
-                          self.isUsingBuiltInSpeaker, self.externalRouteDisplayNameLocked() == nil else { return }
+                          self.isUsingBuiltInSpeaker else { return }
                     let s = AVAudioSession.sharedInstance()
-                    if s.currentRoute.outputs.first?.portType != .builtInSpeaker {
+                    let stillWantsSpeaker = (self.routeTarget == .speaker)
+                        || (self.routeTarget == .auto && self.preferSpeaker && self.primaryExternalOutputLocked(session: s) == nil)
+                    guard stillWantsSpeaker else { return }
+                    if s.currentRoute.outputs.first?.portType == .builtInReceiver {
                         try? s.overrideOutputAudioPort(.speaker)
-                        self.configureBuiltInMicDataSourceLocked(session: s, isHandsFree: true, hasExternalDevice: false)
+                        let hasExtIn = !self.externalInputsLocked(session: s).isEmpty
+                        self.configureBuiltInMicDataSourceLocked(session: s, isHandsFree: true, pinBuiltInInput: hasExtIn)
                     }
                     if s.isInputGainSettable {
                         try? s.setInputGain(1.0)
                     }
+                    self.emitRouteSnapshotLocked(session: s)
                 }
                 speakerRouteVerifyWorkItem = routeCheck
                 queue.asyncAfter(deadline: .now() + 0.35, execute: routeCheck)
@@ -1172,6 +1554,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             engine = eng
             playerNode = player
             isRunning = true
+            lastConfiguredHardwareSampleRate = hwFormat.sampleRate
             playbackQueue.sync {
                 self.playbackEngine = eng
                 self.playbackPlayerNode = player
@@ -1183,6 +1566,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             setPlaybackAcceptingInput(true)
             lastEngineStartTime = CACurrentMediaTime()
             installEngineConfigObserver(for: eng)
+            emitRouteSnapshotLocked(session: session)
 
             // 自愈看门狗：若开启 VoiceProcessingIO 后 2.5s 内零麦克风回调，再平滑降级，避免冷启动略慢误关硬件 AEC
             vpioWatchdogWorkItem?.cancel()
@@ -1616,10 +2000,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         ) { [weak self] _ in
             guard let self else { return }
             self.queue.async {
-                // 关键防死循环：忽略启动冷却期(1.5s)内及引擎仍在运行时的自发配置通知，仅在外部硬件变化真实停掉引擎时合并重启
+                // 仅忽略启动瞬间(0.35s)与引擎仍在运行时的配置通知；设备切换导致引擎真正停止时合并重启恢复
                 guard self.isRunning, !self.isConfiguringEngine, !self.isInterrupted else { return }
                 guard self.engine === eng else { return }
-                guard CACurrentMediaTime() - self.lastEngineStartTime >= 1.5 else { return }
+                guard CACurrentMediaTime() - self.lastEngineStartTime >= 0.35 else { return }
                 guard !eng.isRunning else { return }
                 self.scheduleCoalescedRestartLocked(after: 0.2)
             }
@@ -1638,31 +2022,69 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                       let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
                 self.queue.async {
                     guard self.isRunning, !self.isConfiguringEngine, !self.isInterrupted else { return }
-                    let extName = self.externalRouteDisplayNameLocked()
-                    let speakerHandsFree = (extName == nil && self.preferSpeaker)
-                    self.isUsingBuiltInSpeaker = speakerHandsFree
-                    self.playbackQueue.async { [weak self] in
-                        self?.playbackIsBuiltInSpeaker = speakerHandsFree
-                    }
-                    self.onRouteChanged?(extName)
-                    // 若外接蓝牙/有线耳机刚接入，立刻解除内置麦绑定；若偏好外放且路由滑回听筒，温和重申外放路由（0.6s 冷却）
                     let session = AVAudioSession.sharedInstance()
-                    if extName != nil {
-                        try? session.setPreferredInput(nil)
-                    } else if speakerHandsFree && session.currentRoute.outputs.first?.portType != .builtInSpeaker {
-                        let now = CACurrentMediaTime()
-                        if now - self.lastSpeakerOverrideEnforceAt >= 0.6 {
-                            self.lastSpeakerOverrideEnforceAt = now
-                            try? session.overrideOutputAudioPort(.speaker)
-                            self.configureBuiltInMicDataSourceLocked(session: session, isHandsFree: true, hasExternalDevice: false)
+                    let prevBuiltInSpeaker = self.isUsingBuiltInSpeaker
+
+                    switch reason {
+                    case .newDeviceAvailable:
+                        // 新外设接入（戴上蓝牙耳机/连接车载/插上有线耳机）：立即解除本机路由锁定并跟进新设备
+                        self.routeTarget = .auto
+                        self.suppressA2DPForReceiver = false
+                        if self.primaryExternalOutputLocked(session: session) != nil || !self.externalInputsLocked(session: session).isEmpty {
+                            try? session.setPreferredInput(nil)
+                            try? session.overrideOutputAudioPort(.none)
                         }
-                    }
-                    if session.isInputGainSettable {
-                        try? session.setInputGain(1.0)
-                    }
-                    // 仅在真实物理外设插拔时合并重启，绝不监听 .categoryChange（否则 setCategory 会自我触发 150ms 死循环）
-                    if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
+                        self.emitRouteSnapshotLocked(session: session)
                         self.scheduleCoalescedRestartLocked(after: 0.2)
+
+                    case .oldDeviceUnavailable:
+                        // 外设断开：回落到用户偏好的本机扬声器/听筒并平滑重启音频引擎
+                        self.routeTarget = .auto
+                        self.suppressA2DPForReceiver = false
+                        self.emitRouteSnapshotLocked(session: session)
+                        self.scheduleCoalescedRestartLocked(after: 0.2)
+
+                    case .override, .routeConfigurationChange, .categoryChange:
+                        // 尊重用户在控制中心或系统 AVRoutePickerView 中主动切换的输出设备，绝不强行抢回扬声器
+                        let snapshot = self.buildRouteSnapshotLocked(session: session)
+                        let active = snapshot.activeRoute
+                        let withinVPIOStartupBounce = (reason == .categoryChange)
+                            && (CACurrentMediaTime() - self.lastEngineStartTime < 0.7)
+                            && (self.routeTarget == .speaker || (self.routeTarget == .auto && self.preferSpeaker))
+
+                        if active.isExternal {
+                            self.routeTarget = .external(uid: active.inputPortUID, kind: active.kind, name: active.name)
+                            self.suppressA2DPForReceiver = false
+                        } else if active.kind == .speaker {
+                            self.routeTarget = .speaker
+                            self.preferSpeaker = true
+                            self.suppressA2DPForReceiver = false
+                        } else if active.kind == .receiver && !withinVPIOStartupBounce {
+                            self.routeTarget = .receiver
+                            self.preferSpeaker = false
+                        }
+
+                        self.emitRouteSnapshotLocked(session: session)
+                        if session.isInputGainSettable {
+                            try? session.setInputGain(1.0)
+                        }
+
+                        // 若切路由导致硬件采样率变化、引擎暂停，或在免提/耳机间切换模式，则按新目标合并重启引擎（不改写用户刚选的设备）
+                        let engineStopped = (self.engine?.isRunning == false)
+                        let sampleRateShifted = self.lastConfiguredHardwareSampleRate > 0
+                            && abs(session.sampleRate - self.lastConfiguredHardwareSampleRate) > 100
+                        let acousticModeChanged = (prevBuiltInSpeaker != self.isUsingBuiltInSpeaker) && !withinVPIOStartupBounce
+                        if (reason == .override || reason == .routeConfigurationChange) && (engineStopped || sampleRateShifted || acousticModeChanged) {
+                            self.scheduleCoalescedRestartLocked(after: 0.18)
+                        } else if engineStopped {
+                            self.scheduleCoalescedRestartLocked(after: 0.2)
+                        }
+                        Task { @MainActor in
+                            MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.realtimeVoice)
+                        }
+
+                    default:
+                        self.emitRouteSnapshotLocked(session: session)
                     }
                 }
             }
@@ -1758,6 +2180,11 @@ final class RealtimeVoiceManager: ObservableObject {
     @Published var isMuted: Bool = false
     @Published var preferSpeaker: Bool = true
     @Published var externalAudioRouteName: String? = nil
+    @Published var activeAudioRoute: LiveAudioRouteOption = .builtInSpeaker
+    @Published var availableAudioRoutes: [LiveAudioRouteOption] = [.builtInSpeaker]
+    /// 标识用户刚在通话内主动切换输出设备（短窗保护共存音乐不被误判为耳机拔出而暂停）
+    private(set) var isSwitchingAudioRoute: Bool = false
+    private var audioRouteSwitchGuardTask: Task<Void, Never>?
     @Published var showCaptions: Bool = true
     @Published var audioLevel: CGFloat = 0
     @Published var captions: [LiveCaptionEntry] = []
@@ -1893,6 +2320,9 @@ final class RealtimeVoiceManager: ObservableObject {
             UserDefaults.standard.set(true, forKey: Self.vadThresholdMigratedV61014Key)
             self.config = RealtimeVoiceConfig()
         }
+        let hasEarpiece = UIDevice.current.userInterfaceIdiom != .pad
+        self.activeAudioRoute = (self.preferSpeaker || !hasEarpiece) ? .builtInSpeaker : .builtInReceiver
+        self.availableAudioRoutes = hasEarpiece ? [.builtInSpeaker, .builtInReceiver] : [.builtInSpeaker]
     }
 
     var isConfigured: Bool { config.isConfigured }
@@ -2319,10 +2749,12 @@ final class RealtimeVoiceManager: ObservableObject {
                 MusicPlayerManager.shared.setVoiceSpeechDeepDuck(active)
             }
         }
-        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: externalAudioRouteName == nil && preferSpeaker)
+        let hasEarpiece = UIDevice.current.userInterfaceIdiom != .pad
+        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: externalAudioRouteName == nil && (preferSpeaker || !hasEarpiece))
         audioPipeline.start(
             sampleRate: config.effectiveSampleRate,
             preferSpeaker: preferSpeaker,
+            hasEarpiece: hasEarpiece,
             speakerGate: gate,
             onMicChunk: { [weak self] pcmData, _ in
                 // P1-4: 麦克风 Base64 编码与 WS 发送完全在音频串行队列完成，零 MainActor 阻塞
@@ -2377,11 +2809,10 @@ final class RealtimeVoiceManager: ObservableObject {
                     }
                 }
             },
-            onRouteChanged: { [weak self] extName in
+            onRouteStateChanged: { [weak self] snapshot in
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionEpoch == epoch else { return }
-                    self.externalAudioRouteName = extName
-                    MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: extName == nil && self.preferSpeaker)
+                    self.applyRouteSnapshot(snapshot)
                 }
             },
             onAudioError: { [weak self] msg in
@@ -2501,6 +2932,11 @@ final class RealtimeVoiceManager: ObservableObject {
         boundSessionTitle = nil
         callStartedAt = nil
         externalAudioRouteName = nil
+        activeAudioRoute = (preferSpeaker || UIDevice.current.userInterfaceIdiom == .pad) ? .builtInSpeaker : .builtInReceiver
+        availableAudioRoutes = UIDevice.current.userInterfaceIdiom == .pad ? [.builtInSpeaker] : [.builtInSpeaker, .builtInReceiver]
+        audioRouteSwitchGuardTask?.cancel()
+        audioRouteSwitchGuardTask = nil
+        isSwitchingAudioRoute = false
         phase = .idle
     }
 
@@ -2591,11 +3027,61 @@ final class RealtimeVoiceManager: ObservableObject {
         }
     }
 
+    private func applyRouteSnapshot(_ snapshot: LiveAudioRouteSnapshot) {
+        activeAudioRoute = snapshot.activeRoute
+        availableAudioRoutes = snapshot.availableRoutes
+        externalAudioRouteName = snapshot.externalRouteName
+        if snapshot.activeRoute.kind == .speaker {
+            preferSpeaker = true
+        } else if snapshot.activeRoute.kind == .receiver {
+            preferSpeaker = false
+        }
+        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: snapshot.isBuiltInSpeaker)
+    }
+
+    private func markAudioRouteSwitchWindow() {
+        isSwitchingAudioRoute = true
+        audioRouteSwitchGuardTask?.cancel()
+        audioRouteSwitchGuardTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.isSwitchingAudioRoute = false
+        }
+    }
+
     func toggleSpeaker() {
-        preferSpeaker.toggle()
-        config.preferSpeaker = preferSpeaker
-        audioPipeline.setPreferSpeaker(preferSpeaker)
-        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: externalAudioRouteName == nil && preferSpeaker)
+        let hasEarpiece = UIDevice.current.userInterfaceIdiom != .pad
+        let target: LiveAudioRouteOption = (preferSpeaker && hasEarpiece) ? .builtInReceiver : .builtInSpeaker
+        selectAudioRoute(target)
+    }
+
+    func selectAudioRoute(_ option: LiveAudioRouteOption) {
+        markAudioRouteSwitchWindow()
+        if option.kind == .speaker {
+            preferSpeaker = true
+            config.preferSpeaker = true
+        } else if option.kind == .receiver {
+            preferSpeaker = false
+            config.preferSpeaker = false
+        }
+        activeAudioRoute = option
+        externalAudioRouteName = option.isExternal ? option.name : nil
+        audioPipeline.selectRoute(option)
+        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: option.kind == .speaker)
+    }
+
+    func refreshAvailableAudioRoutes() {
+        let hasEarpiece = UIDevice.current.userInterfaceIdiom != .pad
+        audioPipeline.refreshRouteSnapshot(hasEarpiece: hasEarpiece) { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                self?.applyRouteSnapshot(snapshot)
+            }
+        }
+    }
+
+    func prepareForSystemRoutePicker() {
+        markAudioRouteSwitchWindow()
+        audioPipeline.prepareForSystemRoutePicker()
     }
 
     func toggleCaptions() {

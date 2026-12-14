@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 import UIKit
 
@@ -21,6 +22,7 @@ struct LiveVoiceOverlayView: View {
     @State private var showSettings = false
     @State private var settingsInitialTab = 0
     @State private var showQuickModelSheet = false
+    @State private var showAudioRouteSheet = false
     @State private var didAutoStart = false
     @State private var resumeAfterSettings = false
     @State private var settingsConnectionSnapshot: LiveConnectionSnapshot? = nil
@@ -353,6 +355,17 @@ struct LiveVoiceOverlayView: View {
         }) {
             VoiceSettingsSheet(initialTab: settingsInitialTab)
                 .environmentObject(state)
+        }
+        .sheet(isPresented: $showAudioRouteSheet) {
+            LiveAudioRouteSheet(
+                live: live,
+                isPadDevice: isPadDevice,
+                onSelect: { option in
+                    live.selectAudioRoute(option)
+                    showAudioRouteSheet = false
+                }
+            )
+            .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showQuickModelSheet) {
             QuickLiveModelSheet(onApplyAndReconnect: {
@@ -1519,46 +1532,44 @@ struct LiveVoiceOverlayView: View {
     }
 
     private var audioOutputLabel: String {
-        if let ext = live.externalAudioRouteName {
-            return String(ext.prefix(6))
+        let active = live.activeAudioRoute
+        if active.isExternal {
+            return String(active.name.prefix(6))
         }
         if isPadDevice {
             return "扬声器"
         }
-        return live.preferSpeaker ? "扬声器" : "听筒"
+        return active.kind == .receiver ? "听筒" : "扬声器"
     }
 
     private var audioOutputIcon: String {
-        if live.externalAudioRouteName != nil {
-            return "airpodspro"
+        let active = live.activeAudioRoute
+        if active.isExternal {
+            return active.systemImage
         }
         if isPadDevice {
             return "speaker.wave.2.fill"
         }
-        return live.preferSpeaker ? "speaker.wave.2.fill" : "iphone.gen3"
+        return active.kind == .receiver ? "iphone.gen3" : "speaker.wave.2.fill"
     }
 
     @ViewBuilder
     private func bottomControlDock(isWide: Bool) -> some View {
         let btnSize: CGFloat = isWide ? 58 : 56
+        let activeRoute = live.activeAudioRoute
         let controls = HStack(spacing: isWide ? 24 : 0) {
-            // 扬声器 / 听筒 / 外接耳机显示（iPad 无听筒，保持扬声器或外接音频显示）
+            // 音频输出设备切换（扬声器 / 听筒 / 蓝牙耳机 / 车载蓝牙 / 有线耳机 / AirPlay）
             dockButton(
                 icon: audioOutputIcon,
                 label: audioOutputLabel,
-                active: live.externalAudioRouteName != nil || live.preferSpeaker || isPadDevice,
-                activeBg: live.externalAudioRouteName != nil ? Color.cyan.opacity(0.30) : .white.opacity(0.16),
+                active: activeRoute.isExternal || activeRoute.kind == .speaker || isPadDevice,
+                activeBg: activeRoute.isExternal ? Color.cyan.opacity(0.30) : .white.opacity(0.16),
                 fg: .white,
                 size: btnSize
             ) {
-                if let ext = live.externalAudioRouteName {
-                    state.showToast("当前音频由「\(ext)」接管")
-                } else if isPadDevice {
-                    state.showToast("当前使用 iPad 扬声器输出，连接耳机将自动切换")
-                } else {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    live.toggleSpeaker()
-                }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                live.refreshAvailableAudioRoutes()
+                showAudioRouteSheet = true
             }
             .frame(maxWidth: isWide ? nil : .infinity)
 
@@ -1892,6 +1903,215 @@ private struct QuickLiveModelSheet: View {
             fetchError = err
         } else {
             live.config.cachedModels = res.models
+        }
+    }
+}
+
+// MARK: - 通话音频输出设备切换面板（扬声器 / 听筒 / 蓝牙 / 车载 / AirPlay）
+
+private struct LiveAudioRouteSheet: View {
+    @ObservedObject var live: RealtimeVoiceManager
+    let isPadDevice: Bool
+    let onSelect: (LiveAudioRouteOption) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var systemPickerTriggerSeq: Int = 0
+
+    private var displayedRoutes: [LiveAudioRouteOption] {
+        if !live.availableAudioRoutes.isEmpty {
+            return live.availableAudioRoutes
+        }
+        return isPadDevice ? [.builtInSpeaker] : [.builtInSpeaker, .builtInReceiver]
+    }
+
+    private var sheetHeight: CGFloat {
+        // 标题区 + 每行设备约 62pt + 底部系统 AirPlay/蓝牙行 + 底部留白
+        let rows = CGFloat(max(2, displayedRoutes.count))
+        return min(520, max(270, 152 + rows * 62))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("选择音频输出")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .frame(width: 30, height: 30)
+                        .background(.white.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 8) {
+                    ForEach(displayedRoutes) { option in
+                        let isActive = (live.activeAudioRoute.id == option.id)
+                            || (!option.isExternal && live.activeAudioRoute.kind == option.kind)
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onSelect(option)
+                        } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: option.systemImage)
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(isActive ? Color.cyan : .white.opacity(0.88))
+                                    .frame(width: 38, height: 38)
+                                    .background(
+                                        (isActive ? Color.cyan.opacity(0.20) : Color.white.opacity(0.09)),
+                                        in: Circle()
+                                    )
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(option.name)
+                                        .font(.system(size: 15.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Text(isActive ? "当前输出 · \(option.subtitle)" : option.subtitle)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(isActive ? Color.cyan.opacity(0.92) : .white.opacity(0.56))
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                if isActive {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 20))
+                                        .foregroundStyle(Color.cyan)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(isActive ? Color.cyan.opacity(0.12) : Color.white.opacity(0.06))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(isActive ? Color.cyan.opacity(0.45) : Color.white.opacity(0.08), lineWidth: 0.8)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // 呼出系统级 AirPlay / A2DP 蓝牙音箱路由选择器（发现未在 availableInputs 中的纯输出外设）
+                    HStack(spacing: 14) {
+                        Image(systemName: "airplayaudio")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .frame(width: 38, height: 38)
+                            .background(Color.white.opacity(0.09), in: Circle())
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("更多蓝牙 / AirPlay 设备")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(.white)
+                            Text("打开系统音频路由选择纯蓝牙音箱或隔空播放")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.54))
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        LiveSystemRoutePickerView(
+                            triggerSeq: systemPickerTriggerSeq,
+                            onWillPresent: {
+                                live.prepareForSystemRoutePicker()
+                            },
+                            onDidDismiss: {
+                                live.refreshAvailableAudioRoutes()
+                            }
+                        )
+                        .frame(width: 36, height: 36)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.white.opacity(0.05))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.white.opacity(0.08), lineWidth: 0.8)
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        live.prepareForSystemRoutePicker()
+                        systemPickerTriggerSeq &+= 1
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 18)
+            }
+        }
+        .background(Color(red: 0.08, green: 0.09, blue: 0.12).ignoresSafeArea())
+        .presentationDetents([.height(sheetHeight), .medium])
+        .presentationDragIndicator(.visible)
+        .onAppear {
+            live.refreshAvailableAudioRoutes()
+        }
+    }
+}
+
+private struct LiveSystemRoutePickerView: UIViewRepresentable {
+    let triggerSeq: Int
+    let onWillPresent: () -> Void
+    let onDidDismiss: () -> Void
+
+    final class Coordinator: NSObject, AVRoutePickerViewDelegate {
+        var lastTriggerSeq: Int = 0
+        let onWillPresent: () -> Void
+        let onDidDismiss: () -> Void
+
+        init(onWillPresent: @escaping () -> Void, onDidDismiss: @escaping () -> Void) {
+            self.onWillPresent = onWillPresent
+            self.onDidDismiss = onDidDismiss
+        }
+
+        func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+            onWillPresent()
+        }
+
+        func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+            onDidDismiss()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onWillPresent: onWillPresent, onDidDismiss: onDidDismiss)
+    }
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.tintColor = UIColor.white.withAlphaComponent(0.9)
+        picker.activeTintColor = UIColor.systemCyan
+        picker.prioritizesVideoDevices = false
+        picker.delegate = context.coordinator
+        context.coordinator.lastTriggerSeq = triggerSeq
+        return picker
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        guard context.coordinator.lastTriggerSeq != triggerSeq else { return }
+        context.coordinator.lastTriggerSeq = triggerSeq
+        DispatchQueue.main.async {
+            if let btn = uiView.subviews.compactMap({ $0 as? UIButton }).first {
+                btn.sendActions(for: .touchUpInside)
+            }
         }
     }
 }

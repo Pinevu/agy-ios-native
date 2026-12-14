@@ -1104,18 +1104,21 @@ final class MusicPlayerManager: ObservableObject {
         guard activeVoiceSources.contains(source) else { return }
         guard !source.usesMicrophone || allowVoiceCoexistence || isDuckedForVoice else { return }
         guard currentTrack != nil, let p = player else { return }
+        let shouldEnsurePlaying = isPlaying || isBuffering || (voiceSuspensionSnapshot?.wasPlaying == true)
         coexistenceNudgeTask?.cancel()
         coexistenceNudgeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 160_000_000)
-            guard let self, !Task.isCancelled else { return }
-            guard !self.activeVoiceSources.isEmpty, self.isDuckedForVoice, self.currentTrack != nil else { return }
-            self.applyCoexistenceVolume(immediate: true)
-            if p.timeControlStatus == .paused {
-                p.play()
-                self.isPlaying = true
-                self.updateNowPlayingPlaybackState()
+            for delayNs: UInt64 in [160_000_000, 300_000_000] {
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard let self, !Task.isCancelled else { return }
+                guard !self.activeVoiceSources.isEmpty, self.isDuckedForVoice, self.currentTrack != nil else { return }
+                self.applyCoexistenceVolume(immediate: true)
+                if shouldEnsurePlaying && p.timeControlStatus == .paused {
+                    p.play()
+                    self.isPlaying = true
+                    self.updateNowPlayingPlaybackState()
+                }
+                self.syncSpeakerGateMusicState()
             }
-            self.syncSpeakerGateMusicState()
         }
     }
 
@@ -1780,8 +1783,13 @@ final class MusicPlayerManager: ObservableObject {
                   let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
                   reason == .oldDeviceUnavailable else { return }
             Task { @MainActor [weak self] in
-                if self?.isPlaying == true {
-                    self?.pause()
+                guard let self else { return }
+                // 实时语音通话中主动切换输出设备（例如蓝牙 <-> 扬声器/听筒）时不误暂停共存音乐
+                if self.isDuckedForVoice && RealtimeVoiceManager.shared.isSwitchingAudioRoute {
+                    return
+                }
+                if self.isPlaying == true {
+                    self.pause()
                 }
             }
         }
