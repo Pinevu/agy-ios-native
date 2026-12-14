@@ -1,4 +1,5 @@
 import UIKit
+import ImageIO
 
 /// 统一有界图片缓存：80MB 内存 + 40MB 附件解码缓存 + 60MB LRU 磁盘缓存 + 内存告警自动清理
 final class ImageCache {
@@ -9,15 +10,15 @@ final class ImageCache {
     private let diskQueue = DispatchQueue(label: "agy.imagecache.disk", qos: .utility)
     private let maxDiskBytes: Int = 60 * 1024 * 1024
     private var writesSincePrune = 0
+    /// 必须用 let 在 init() 中一次性初始化，防止多线程并发加载封面时 lazy var 数据竞争导致 EXC_BAD_ACCESS 闪退
+    private let diskDir: URL
 
-    private lazy var diskDir: URL = {
+    private init() {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("agy-images", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }()
+        self.diskDir = dir
 
-    private init() {
         memCache.countLimit = 160
         memCache.totalCostLimit = 80 * 1024 * 1024
 
@@ -69,14 +70,40 @@ final class ImageCache {
         return diskDir.appendingPathComponent(String(h, radix: 16) + ".img")
     }
 
-    func loadFromDisk(key: String) -> UIImage? {
+    func loadFromDisk(key: String, maxPixelSize: CGFloat? = nil) -> UIImage? {
         let url = diskURL(for: key)
-        guard let data = try? Data(contentsOf: url), let img = UIImage(data: data) else { return nil }
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let img: UIImage?
+        if let maxPixelSize, maxPixelSize > 0 {
+            img = Self.decodeDownsampled(data: data, maxPixelSize: maxPixelSize)
+        } else {
+            img = UIImage(data: data)
+        }
+        guard let img else { return nil }
         // 更新修改时间用于 LRU
         diskQueue.async {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         }
         return img
+    }
+
+    /// 使用 ImageIO 按目标像素上限硬件下采样解码，避免同时加载几十张 1200x1200 封面触发 Jetsam 内存闪退
+    static func decodeDownsampled(data: Data, maxPixelSize: CGFloat) -> UIImage? {
+        guard maxPixelSize > 0 else { return UIImage(data: data) }
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let src = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(32, Int(maxPixelSize.rounded()))
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+            return UIImage(cgImage: cg)
+        }
+        return UIImage(data: data)
     }
 
     func saveToDisk(_ data: Data, forKey key: String) {

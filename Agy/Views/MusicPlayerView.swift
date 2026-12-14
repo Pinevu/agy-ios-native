@@ -68,38 +68,38 @@ struct MusicPlayerView: View {
     }
 
     var body: some View {
-        ZStack {
+        VStack(spacing: 0) {
+            topBar
+
+            if let err = music.playbackError {
+                errorBanner(err)
+            } else if let notice = coexistenceNotice {
+                infoBanner(notice)
+            }
+
+            Group {
+                switch selectedTab {
+                case .explore:
+                    exploreContent
+                case .search:
+                    searchContent
+                case .library:
+                    libraryContent
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let current = music.currentTrack {
+                miniPlayerBar(current)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            bottomTabBar
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
             ambientCanvasBackground
                 .ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                topBar
-
-                if let err = music.playbackError {
-                    errorBanner(err)
-                } else if let notice = coexistenceNotice {
-                    infoBanner(notice)
-                }
-
-                Group {
-                    switch selectedTab {
-                    case .explore:
-                        exploreContent
-                    case .search:
-                        searchContent
-                    case .library:
-                        libraryContent
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if let current = music.currentTrack {
-                    miniPlayerBar(current)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-
-                bottomTabBar
-            }
         }
         .preferredColorScheme(.dark)
         .onAppear {
@@ -165,31 +165,35 @@ struct MusicPlayerView: View {
         }
     }
 
-    // MARK: - 动态氛围背景
+    // MARK: - 动态氛围背景（严格约束于屏幕几何尺寸内 + 低分辨率下采样模糊，杜绝撑宽溢出与 GPU 内存峰值）
 
     private var ambientCanvasBackground: some View {
-        ZStack {
-            Color(red: 0.015, green: 0.015, blue: 0.02)
-            if let artURL = music.currentTrack?.artworkURL {
-                MusicArtworkView(urlString: artURL, cornerRadius: 0)
-                    .scaledToFill()
-                    .blur(radius: 72)
-                    .opacity(0.24)
-                    .scaleEffect(1.25)
-                    .clipped()
-            } else {
-                RadialGradient(
-                    colors: [Color(red: 0.72, green: 0.09, blue: 0.14).opacity(0.22), Color.clear],
-                    center: .topLeading,
-                    startRadius: 20,
-                    endRadius: 360
+        GeometryReader { geo in
+            ZStack {
+                Color(red: 0.015, green: 0.015, blue: 0.02)
+                if let artURL = music.currentTrack?.artworkURL {
+                    MusicArtworkView(urlString: artURL, cornerRadius: 0, maxPixelSize: 96)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .blur(radius: 36)
+                        .opacity(0.26)
+                        .scaleEffect(1.18)
+                        .clipped()
+                } else {
+                    RadialGradient(
+                        colors: [Color(red: 0.72, green: 0.09, blue: 0.14).opacity(0.22), Color.clear],
+                        center: .topLeading,
+                        startRadius: 20,
+                        endRadius: 360
+                    )
+                }
+                LinearGradient(
+                    colors: [Color.black.opacity(0.18), Color(red: 0.015, green: 0.015, blue: 0.02).opacity(0.92)],
+                    startPoint: .top,
+                    endPoint: .center
                 )
             }
-            LinearGradient(
-                colors: [Color.black.opacity(0.18), Color(red: 0.015, green: 0.015, blue: 0.02).opacity(0.92)],
-                startPoint: .top,
-                endPoint: .center
-            )
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
     }
 
@@ -507,7 +511,7 @@ struct MusicPlayerView: View {
                             }
                             let cols = chunkTracks(music.selfHostedQuickPicks, size: 4)
                             ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(alignment: .top, spacing: 14) {
+                                LazyHStack(alignment: .top, spacing: 14) {
                                     ForEach(Array(cols.enumerated()), id: \.offset) { _, colTracks in
                                         VStack(spacing: 8) {
                                             ForEach(colTracks) { track in
@@ -532,7 +536,7 @@ struct MusicPlayerView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             sectionHeader("自建服务器歌单", subtitle: "Navidrome · Jellyfin · VPS 目录 · M3U")
                             ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 14) {
+                                LazyHStack(spacing: 14) {
                                     ForEach(music.selfHostedPlaylists) { pl in
                                         playlistCard(pl, width: 148)
                                     }
@@ -578,7 +582,7 @@ struct MusicPlayerView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     sectionHeader("为你精选歌单", subtitle: "华语经典 · 深夜专注 · 完整原声")
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 14) {
+                        LazyHStack(spacing: 14) {
                             ForEach(music.featuredPlaylists) { pl in
                                 playlistCard(pl, width: 158)
                             }
@@ -632,7 +636,7 @@ struct MusicPlayerView: View {
                     } else {
                         let cols = chunkTracks(filteredQuickPicks, size: 4)
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(alignment: .top, spacing: 14) {
+                            LazyHStack(alignment: .top, spacing: 14) {
                                 ForEach(Array(cols.enumerated()), id: \.offset) { _, colTracks in
                                     VStack(spacing: 8) {
                                         ForEach(colTracks) { track in
@@ -658,7 +662,7 @@ struct MusicPlayerView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         sectionHeader("热门完整歌单", subtitle: "Audius 社区精选 · 全曲畅听")
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 14) {
+                            LazyHStack(spacing: 14) {
                                 ForEach(music.audiusPlaylists) { pl in
                                     playlistCard(pl, width: 148)
                                 }
@@ -673,7 +677,7 @@ struct MusicPlayerView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         sectionHeader("全球趋势歌单", subtitle: "Deezer 每日热播榜单")
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 14) {
+                            LazyHStack(spacing: 14) {
                                 ForEach(music.deezerPlaylists) { pl in
                                     playlistCard(pl, width: 148)
                                 }
@@ -689,7 +693,7 @@ struct MusicPlayerView: View {
                         sectionHeader("24/7 在线音乐电台", subtitle: "全天免费直播 · 随时随地放背景音")
                         let cols = chunkTracks(music.radioStations, size: 3)
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(alignment: .top, spacing: 14) {
+                            LazyHStack(alignment: .top, spacing: 14) {
                                 ForEach(Array(cols.enumerated()), id: \.offset) { _, colTracks in
                                     VStack(spacing: 8) {
                                         ForEach(colTracks) { track in
@@ -725,7 +729,7 @@ struct MusicPlayerView: View {
                             .padding(.trailing, 16)
                         }
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
+                            LazyHStack(spacing: 12) {
                                 ForEach(music.history.prefix(10)) { entry in
                                     Button {
                                         music.play(track: entry.track, inQueue: music.history.map(\.track))
@@ -1018,7 +1022,7 @@ struct MusicPlayerView: View {
             if shelf.style == .video {
                 // 16:9 宽屏视频 / 播客卡片（还原官方 YouTube Music 播客与历史/冥想大卡片风格）
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 14) {
+                    LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(shelf.items) { item in
                             switch item {
                             case .track(let track):
@@ -1061,7 +1065,7 @@ struct MusicPlayerView: View {
                 }
             } else if shelf.style == .playlist {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
+                    LazyHStack(spacing: 14) {
                         ForEach(shelf.items) { item in
                             switch item {
                             case .playlist(let pl):
@@ -1093,7 +1097,7 @@ struct MusicPlayerView: View {
             } else {
                 let cols = chunkTracks(shelfTracks, size: 4)
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 14) {
+                    LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(Array(cols.enumerated()), id: \.offset) { _, colTracks in
                             VStack(spacing: 8) {
                                 ForEach(colTracks) { track in
@@ -1155,7 +1159,7 @@ struct MusicPlayerView: View {
                             VStack(alignment: .leading, spacing: 10) {
                                 sectionHeader("我的 YTM 歌单", subtitle: music.ytmStatus.accountName)
                                 ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 12) {
+                                    LazyHStack(spacing: 12) {
                                         ForEach(music.ytmLibraryPlaylists) { pl in
                                             playlistCard(pl, width: 138)
                                         }
@@ -1428,7 +1432,7 @@ struct MusicPlayerView: View {
             .frame(height: 2)
 
             HStack(spacing: 11) {
-                MusicArtworkView(urlString: track.artworkURL, cornerRadius: 7)
+                MusicArtworkView(urlString: track.artworkURL, cornerRadius: 7, maxPixelSize: 128)
                     .frame(width: 44, height: 44)
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -1694,7 +1698,7 @@ struct ChatMusicMiniBar: View {
                 .padding(.horizontal, 12)
 
                 HStack(spacing: 10) {
-                    MusicArtworkView(urlString: track.artworkURL, cornerRadius: 7)
+                    MusicArtworkView(urlString: track.artworkURL, cornerRadius: 7, maxPixelSize: 128)
                         .frame(width: 34, height: 34)
 
                     VStack(alignment: .leading, spacing: 1) {
@@ -1793,48 +1797,63 @@ struct MusicFullPlayerSheet: View {
     @State private var sliderValue: Double = 0
     @State private var isDraggingSlider = false
 
+    private var effectiveDuration: Double {
+        let d = max(music.duration, music.currentTrack?.duration ?? 0)
+        return (d.isFinite && d > 0) ? d : 0
+    }
+
     var body: some View {
-        ZStack {
-            // 沉浸式封面模糊渐变背景
-            ZStack {
-                Color(red: 0.04, green: 0.04, blue: 0.06)
-                if let art = music.currentTrack?.artworkURL {
-                    MusicArtworkView(urlString: art, cornerRadius: 0)
-                        .scaledToFill()
-                        .blur(radius: 68)
-                        .opacity(0.46)
-                        .scaleEffect(1.3)
-                        .clipped()
+        VStack(spacing: 0) {
+            topPlayerHeader
+
+            if activePanel == .player {
+                mainPlayerBody
+            } else {
+                compactNowPlayingHeader
+                secondaryPanelContent
+            }
+
+            bottomPanelSwitcher
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            // 严格约束于屏幕尺寸的沉浸式封面模糊背景，彻底杜绝 ZStack 被封面撑宽导致的左右裁剪
+            GeometryReader { bgGeo in
+                ZStack {
+                    Color(red: 0.04, green: 0.04, blue: 0.06)
+                    if let art = music.currentTrack?.artworkURL {
+                        MusicArtworkView(urlString: art, cornerRadius: 0, maxPixelSize: 96)
+                            .frame(width: bgGeo.size.width, height: bgGeo.size.height)
+                            .blur(radius: 38)
+                            .opacity(0.46)
+                            .scaleEffect(1.2)
+                            .clipped()
+                    }
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.28), Color.black.opacity(0.86)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
                 }
-                LinearGradient(
-                    colors: [Color.black.opacity(0.26), Color.black.opacity(0.84)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+                .frame(width: bgGeo.size.width, height: bgGeo.size.height)
+                .clipped()
             }
             .ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                topPlayerHeader
-
-                if activePanel == .player {
-                    mainPlayerBody
-                } else {
-                    compactNowPlayingHeader
-                    secondaryPanelContent
-                }
-
-                bottomPanelSwitcher
-            }
         }
         .onAppear {
-            sliderValue = music.currentTime
+            let maxDur = max(effectiveDuration, 1)
+            sliderValue = min(max(0, music.currentTime), maxDur)
             music.handleReturnedToPlayerView()
         }
         .onChange(of: music.currentTime) { val in
             if !isDraggingSlider {
-                sliderValue = val
+                let maxDur = max(effectiveDuration, 1)
+                sliderValue = min(max(0, val), maxDur)
             }
+        }
+        .onChange(of: music.currentTrack?.id) { _ in
+            isDraggingSlider = false
+            sliderValue = 0
         }
     }
 
@@ -1844,12 +1863,14 @@ struct MusicFullPlayerSheet: View {
                 dismiss()
             } label: {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.14), in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("返回播放器")
 
             Spacer()
 
@@ -1868,11 +1889,20 @@ struct MusicFullPlayerSheet: View {
             Spacer()
 
             AirPlayRoutePicker()
-                .frame(width: 32, height: 32)
+                .frame(width: 36, height: 36)
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 6)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { v in
+                    if v.translation.height > 60 && abs(v.translation.height) > abs(v.translation.width) {
+                        dismiss()
+                    }
+                }
+        )
     }
 
     private func topModePill(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -1894,7 +1924,7 @@ struct MusicFullPlayerSheet: View {
                 Spacer(minLength: 8)
 
                 // 大封面展示（带播放缩放阻尼感）
-                MusicArtworkView(urlString: music.currentTrack?.artworkURL, cornerRadius: 16)
+                MusicArtworkView(urlString: music.currentTrack?.artworkURL, cornerRadius: 16, maxPixelSize: 640)
                     .frame(width: max(180, artSize), height: max(180, artSize))
                     .shadow(color: .black.opacity(0.55), radius: 26, x: 0, y: 14)
                     .scaleEffect(music.isPlaying ? 1.0 : 0.94)
@@ -1968,16 +1998,21 @@ struct MusicFullPlayerSheet: View {
                     .padding(.top, 22)
                     .padding(.bottom, 6)
                 } else {
+                    let dur = max(effectiveDuration, 1)
+                    let sliderBinding = Binding<Double>(
+                        get: { min(max(0, sliderValue), dur) },
+                        set: { sliderValue = min(max(0, $0), dur) }
+                    )
                     VStack(spacing: 6) {
                         Slider(
-                            value: $sliderValue,
-                            in: 0...max(music.duration, 1),
+                            value: sliderBinding,
+                            in: 0...dur,
                             onEditingChanged: { editing in
                                 isDraggingSlider = editing
                                 if editing {
                                     music.beginScrubbing()
                                 } else {
-                                    music.endScrubbing(at: sliderValue)
+                                    music.endScrubbing(at: min(max(0, sliderValue), dur))
                                 }
                             }
                         )
@@ -1986,11 +2021,11 @@ struct MusicFullPlayerSheet: View {
                         HStack {
                             Text(MusicTrack.formatTime(isDraggingSlider ? sliderValue : music.currentTime))
                                 .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.68))
+                                .foregroundStyle(.white.opacity(0.72))
                             Spacer()
-                            Text(MusicTrack.formatTime(music.duration))
+                            Text(MusicTrack.formatTime(effectiveDuration))
                                 .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.68))
+                                .foregroundStyle(.white.opacity(0.72))
                         }
                     }
                     .padding(.horizontal, 24)
@@ -2097,7 +2132,7 @@ struct MusicFullPlayerSheet: View {
 
     private var compactNowPlayingHeader: some View {
         HStack(spacing: 12) {
-            MusicArtworkView(urlString: music.currentTrack?.artworkURL, cornerRadius: 8)
+            MusicArtworkView(urlString: music.currentTrack?.artworkURL, cornerRadius: 8, maxPixelSize: 128)
                 .frame(width: 46, height: 46)
             VStack(alignment: .leading, spacing: 2) {
                 Text(music.currentTrack?.title ?? "")
@@ -2523,7 +2558,7 @@ struct MusicTrackRow: View {
     var body: some View {
         HStack(spacing: 12) {
             ZStack {
-                MusicArtworkView(urlString: track.artworkURL, cornerRadius: 8)
+                MusicArtworkView(urlString: track.artworkURL, cornerRadius: 8, maxPixelSize: 128)
                     .frame(width: 50, height: 50)
                 if isCurrent {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -2615,36 +2650,39 @@ struct MusicTrackRow: View {
 struct MusicArtworkView: View {
     let urlString: String?
     let cornerRadius: CGFloat
+    var maxPixelSize: CGFloat = 320
 
     @State private var image: UIImage?
 
     var body: some View {
-        Group {
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                ZStack {
-                    LinearGradient(
-                        colors: [Color(red: 0.22, green: 0.22, blue: 0.26), Color(red: 0.11, green: 0.11, blue: 0.14)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    Image(systemName: "music.note")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.35))
+        Color.clear
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    ZStack {
+                        LinearGradient(
+                            colors: [Color(red: 0.22, green: 0.22, blue: 0.26), Color(red: 0.11, green: 0.11, blue: 0.14)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        Image(systemName: "music.note")
+                            .font(.system(size: 20, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.35))
+                    }
                 }
             }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .task(id: urlString ?? "") {
-            guard let urlString, let url = URL(string: urlString) else {
-                image = nil
-                return
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .task(id: "\(urlString ?? "")|\(Int(maxPixelSize))") {
+                guard let urlString, let url = URL(string: urlString) else {
+                    image = nil
+                    return
+                }
+                image = await MusicArtworkLoader.load(url: url, maxPixelSize: maxPixelSize)
             }
-            image = await MusicArtworkLoader.load(url: url)
-        }
     }
 }
 

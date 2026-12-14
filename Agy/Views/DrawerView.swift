@@ -71,7 +71,6 @@ struct SideSlideFullScreenContainer<Content: View>: View {
                         .ignoresSafeArea()
                         .allowsHitTesting(false)
                     }
-                    .compositingGroup()
                     .offset(x: effectiveOffsetX)
                     .allowsHitTesting(!isClosing)
                     .simultaneousGesture(
@@ -115,7 +114,6 @@ struct DrawerView: View {
     @EnvironmentObject var appLock: AppLockManager
     @ObservedObject private var speech = SpeechManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
-    @ObservedObject private var music = MusicPlayerManager.shared
     @Binding var isPresented: Bool
     @Binding var subpageOpen: Bool
     /// iPad 宽屏双栏常驻侧边栏模式：切换会话不收起侧栏，子页面委托给外层全窗展示
@@ -1007,20 +1005,9 @@ struct DrawerView: View {
 
                 Spacer(minLength: 0)
 
-                Button {
+                DrawerMusicButton {
                     openSubpage(.music)
-                } label: {
-                    ZStack {
-                        Image(systemName: music.isPlaying ? "waveform" : "music.note")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(music.currentTrack != nil ? Color(red: 0.96, green: 0.16, blue: 0.22) : .primary)
-                    }
-                    .frame(width: 34, height: 34)
-                    .background(Color(.secondarySystemBackground).opacity(0.85), in: Circle())
-                    .overlay(Circle().stroke(Color(.separator).opacity(0.22), lineWidth: 0.5))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("音乐播放器")
 
                 Button {
                     openSubpage(.settings)
@@ -1043,6 +1030,27 @@ struct DrawerView: View {
             .padding(.vertical, 10)
         }
         .background(Color(.systemBackground))
+    }
+}
+
+/// 隔离观察 MusicPlayerManager，防止播放进度每秒 4 次更新带动整个侧边栏会话列表重绘
+private struct DrawerMusicButton: View {
+    @ObservedObject private var music = MusicPlayerManager.shared
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Image(systemName: music.isPlaying ? "waveform" : "music.note")
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundStyle(music.currentTrack != nil ? Color(red: 0.96, green: 0.16, blue: 0.22) : .primary)
+            }
+            .frame(width: 34, height: 34)
+            .background(Color(.secondarySystemBackground).opacity(0.85), in: Circle())
+            .overlay(Circle().stroke(Color(.separator).opacity(0.22), lineWidth: 0.5))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("音乐播放器")
     }
 }
 

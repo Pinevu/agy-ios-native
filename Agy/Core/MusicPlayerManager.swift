@@ -376,8 +376,12 @@ final class MusicPlayerManager: ObservableObject {
             let qItems = moodParams.isEmpty ? nil : [URLQueryItem(name: "mood", value: moodParams)]
             let obj = try await APIClient.shared.requestJSONObject("api/music/ytm/home", queryItems: qItems, timeout: 22)
             if let moodsArr = obj["moods"] as? [[String: Any]], !moodsArr.isEmpty {
+                var seenParams = Set<String>()
                 ytmMoods = moodsArr.compactMap { m in
-                    guard let title = m["title"] as? String, let params = m["params"] as? String else { return nil }
+                    guard let title = m["title"] as? String,
+                          let params = m["params"] as? String,
+                          !params.isEmpty,
+                          seenParams.insert(params).inserted else { return nil }
                     return YTMHomeMood(title: title, params: params)
                 }
             }
@@ -386,7 +390,11 @@ final class MusicPlayerManager: ObservableObject {
                     let title = (sh["title"] as? String) ?? "为你推荐"
                     let style = YTMHomeShelfStyle(rawValue: (sh["style"] as? String) ?? "music") ?? .music
                     let rawItems = (sh["items"] as? [[String: Any]]) ?? []
-                    let parsed: [YTMHomeShelfItem] = rawItems.compactMap { parseYTMShelfItem($0) }
+                    var seenIds = Set<String>()
+                    let parsed: [YTMHomeShelfItem] = rawItems.compactMap { raw in
+                        guard let item = parseYTMShelfItem(raw), seenIds.insert(item.id).inserted else { return nil }
+                        return item
+                    }
                     guard !parsed.isEmpty else { return nil }
                     return YTMHomeShelf(id: "ytm-sh-\(idx)-\(title)", title: title, style: style, items: parsed)
                 }
@@ -448,13 +456,20 @@ final class MusicPlayerManager: ObservableObject {
         }
     }
 
-    private func fetchYTMLyrics(videoId: String) async -> MusicLyricsState? {
+    private func fetchYTMLyrics(videoId: String, title: String = "", artist: String = "") async -> MusicLyricsState? {
         guard ytmStatus.connected, !videoId.isEmpty else { return nil }
         do {
+            var qItems = [URLQueryItem(name: "video_id", value: videoId)]
+            if !title.isEmpty {
+                qItems.append(URLQueryItem(name: "title", value: title))
+            }
+            if !artist.isEmpty {
+                qItems.append(URLQueryItem(name: "artist", value: artist))
+            }
             let obj = try await APIClient.shared.requestJSONObject(
                 "api/music/ytm/lyrics",
-                queryItems: [URLQueryItem(name: "video_id", value: videoId)],
-                timeout: 12
+                queryItems: qItems,
+                timeout: 15
             )
             guard (obj["has_lyrics"] as? Bool) == true else { return nil }
             if let syncedArr = obj["synced"] as? [[String: Any]], !syncedArr.isEmpty {
@@ -1551,7 +1566,7 @@ final class MusicPlayerManager: ObservableObject {
             guard let self else { return }
             var resolved: MusicLyricsState? = nil
             if track.source == .youtubeMusic, let vid = track.serverSongId {
-                resolved = await self.fetchYTMLyrics(videoId: vid)
+                resolved = await self.fetchYTMLyrics(videoId: vid, title: track.title, artist: track.artist)
             } else if track.source == .subsonic,
                let sid = track.serverId,
                let srv = self.selfHostedServers.first(where: { $0.id == sid }) {
@@ -2115,28 +2130,63 @@ final class MusicPlayerManager: ObservableObject {
     }
 }
 
-// MARK: - 封面异步缓存加载器（复用 ImageCache LRU 内存+磁盘缓存）
+// MARK: - 封面异步缓存加载器（并发限流 + ImageIO 下采样 + 复用 ImageCache 内存/磁盘缓存）
+
+private actor MusicArtworkLoadLimiter {
+    static let shared = MusicArtworkLoadLimiter()
+    private let maxConcurrent = 6
+    private var running = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        if running < maxConcurrent {
+            running += 1
+            return
+        }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            running = max(0, running - 1)
+        }
+    }
+}
 
 enum MusicArtworkLoader {
-    static func load(url: URL) async -> UIImage? {
-        let key = "music-art|\(url.absoluteString)"
-        if let mem = ImageCache.shared.get(key: key) {
+    static func load(url: URL, maxPixelSize: CGFloat = 320) async -> UIImage? {
+        let bucket = max(64, Int((maxPixelSize / 64.0).rounded()) * 64)
+        let memKey = "music-art|\(bucket)|\(url.absoluteString)"
+        let diskKey = "music-art|\(url.absoluteString)"
+        if let mem = ImageCache.shared.get(key: memKey) {
             return mem
         }
-        if let disk = ImageCache.shared.loadFromDisk(key: key) {
-            ImageCache.shared.set(disk, forKey: key)
+        if let disk = ImageCache.shared.loadFromDisk(key: diskKey, maxPixelSize: CGFloat(bucket)) {
+            ImageCache.shared.set(disk, forKey: memKey)
             return disk
+        }
+
+        await MusicArtworkLoadLimiter.shared.acquire()
+        defer { Task { await MusicArtworkLoadLimiter.shared.release() } }
+
+        if let mem = ImageCache.shared.get(key: memKey) {
+            return mem
         }
         var req = URLRequest(url: url, timeoutInterval: 12)
         req.setValue("AntigravityMusic/1.0", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
-              let img = UIImage(data: data) else {
+              let img = ImageCache.decodeDownsampled(data: data, maxPixelSize: CGFloat(bucket)) else {
             return nil
         }
-        ImageCache.shared.set(img, forKey: key)
-        ImageCache.shared.saveToDisk(data, forKey: key)
+        ImageCache.shared.set(img, forKey: memKey)
+        ImageCache.shared.saveToDisk(data, forKey: diskKey)
         return img
     }
 }
@@ -2420,14 +2470,15 @@ private final class MusicCatalogService {
     private func sanitizeTrackQuery(_ text: String) -> String {
         var s = text
         let patterns = [
-            #"\s*\([^)]*(?:feat|ft\.|remix|live|version|remaster|official|edit|mix)[^)]*\)"#,
-            #"\s*\[[^\]]*(?:feat|ft\.|remix|live|version|remaster|official|edit|mix)[^\]]*\]"#
+            #"\s*[\(\[（【][^)\]）】]*[\)\]）】]"#,
+            #"\s*[-–—|/]\s*(?:live|dj|remix|cover|official.*|完整版|女声版|男声版|粤语版|纯享版).*$"#
         ]
         for pat in patterns {
             if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
                 s = regex.stringByReplacingMatches(in: s, options: [], range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "")
             }
         }
-        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? text.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
     }
 }
