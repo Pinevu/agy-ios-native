@@ -380,8 +380,11 @@ enum InlineParser {
                    close + 1 < chars.count, chars[close + 1] == "(",
                    let end = indexOf(")", in: chars, from: close + 2) {
                     flush()
-                    let path = String(chars[(close + 2)..<end])
-                    segs.append(.image(path))
+                    let rawPath = String(chars[(close + 2)..<end])
+                    let path = APIClient.normalizeImageTarget(rawPath)
+                    if !path.isEmpty {
+                        segs.append(.image(path))
+                    }
                     i = end + 1
                     continue
                 }

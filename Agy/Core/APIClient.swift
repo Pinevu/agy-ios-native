@@ -937,9 +937,76 @@ final class APIClient {
 
     // MARK: - 图片（统一走有界 ImageCache）
 
+    /// 规范化 Markdown / 附件图片目标：剥离首尾空白、尖括号、可选标题及本地 file:// URI 前缀
+    static func normalizeImageTarget(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("<"), s.hasSuffix(">"), s.count >= 2 {
+            s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let quoteRange = s.range(of: #" (?:"[^"]*"|'[^']*')$"#, options: .regularExpression) {
+            s = String(s[..<quoteRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let low = s.lowercased()
+        if low.hasPrefix("file://") {
+            if let url = URL(string: s), url.isFileURL,
+               (url.host == nil || url.host == "" || url.host?.lowercased() == "localhost"),
+               !url.path.isEmpty {
+                return url.path
+            }
+            if low.hasPrefix("file:///") {
+                var tail = String(s.dropFirst("file://".count))
+                if let cut = tail.firstIndex(where: { $0 == "#" || $0 == "?" }) {
+                    tail = String(tail[..<cut])
+                }
+                return tail.removingPercentEncoding ?? tail
+            }
+            if low.hasPrefix("file://localhost/") {
+                var tail = String(s.dropFirst("file://localhost".count))
+                if let cut = tail.firstIndex(where: { $0 == "#" || $0 == "?" }) {
+                    tail = String(tail[..<cut])
+                }
+                return tail.removingPercentEncoding ?? tail
+            }
+        }
+        return s
+    }
+
+    /// 解析 http(s):// 远端图片 URL（兼容含未编码非 ASCII 字符的地址）
+    static func remoteHTTPURL(from raw: String) -> URL? {
+        let low = raw.lowercased()
+        guard low.hasPrefix("https://") || low.hasPrefix("http://") else { return nil }
+        if let u = URL(string: raw), u.host != nil { return u }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.formUnion(.urlPathAllowed)
+        allowed.insert(charactersIn: ":/?#[]@!$&'()*+,;=%")
+        if let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed),
+           let u = URL(string: encoded), u.host != nil {
+            return u
+        }
+        return nil
+    }
+
+    private func isSameOriginAsBase(_ url: URL) -> Bool {
+        guard let s1 = url.scheme?.lowercased(),
+              let s2 = baseURL.scheme?.lowercased(),
+              s1 == s2,
+              let h1 = url.host?.lowercased(),
+              let h2 = baseURL.host?.lowercased(),
+              h1 == h2 else {
+            return false
+        }
+        let p1 = url.port ?? (s1 == "https" ? 443 : 80)
+        let p2 = baseURL.port ?? (s2 == "https" ? 443 : 80)
+        return p1 == p2
+    }
+
     func imageURL(path: String, width: Int = 0) -> URL? {
+        let normalized = Self.normalizeImageTarget(path)
+        guard !normalized.isEmpty else { return nil }
+        if let remote = Self.remoteHTTPURL(from: normalized) {
+            return remote
+        }
         var comp = URLComponents(url: baseURL.appendingPathComponent("api/file"), resolvingAgainstBaseURL: false)
-        var items = [URLQueryItem(name: "path", value: path)]
+        var items = [URLQueryItem(name: "path", value: normalized)]
         if width > 0 { items.append(URLQueryItem(name: "w", value: "\(width)")) }
         comp?.queryItems = items
         return comp?.url
@@ -975,18 +1042,33 @@ final class APIClient {
     }
 
     func loadImage(path: String, width: Int = 0) async -> UIImage? {
-        let cacheKey = "\(baseURLString)|\(path)|\(width)"
+        let normalized = Self.normalizeImageTarget(path)
+        guard !normalized.isEmpty else { return nil }
+        let remoteURL = Self.remoteHTTPURL(from: normalized)
+        let cacheKey = remoteURL != nil
+            ? "url|\(remoteURL!.absoluteString)|\(width)"
+            : "\(baseURLString)|\(normalized)|\(width)"
+        let downsamplePx: CGFloat? = (remoteURL != nil && width > 0) ? CGFloat(max(width * 2, 1200)) : nil
         if let hit = ImageCache.shared.get(key: cacheKey) { return hit }
-        if let disk = ImageCache.shared.loadFromDisk(key: cacheKey) {
+        if let disk = ImageCache.shared.loadFromDisk(key: cacheKey, maxPixelSize: downsamplePx) {
             ImageCache.shared.set(disk, forKey: cacheKey)
             return disk
         }
-        guard let url = imageURL(path: path, width: width) else { return nil }
+        guard let url = remoteURL ?? imageURL(path: normalized, width: width) else { return nil }
         var req = URLRequest(url: url)
-        if let t = token { req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization") }
+        // 仅对本服务 /api/file 或同源地址附带鉴权头，避免向第三方外链泄露 Bearer Token
+        if (remoteURL == nil || isSameOriginAsBase(url)), let t = token, !t.isEmpty {
+            req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        }
         guard let (data, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let img = UIImage(data: data) else { return nil }
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+        let img: UIImage?
+        if let px = downsamplePx {
+            img = ImageCache.decodeDownsampled(data: data, maxPixelSize: px)
+        } else {
+            img = UIImage(data: data)
+        }
+        guard let img else { return nil }
         ImageCache.shared.set(img, forKey: cacheKey)
         ImageCache.shared.saveToDisk(data, forKey: cacheKey)
         return img
@@ -1093,12 +1175,14 @@ final class APIClient {
 
     /// 流式下载远端文件至临时磁盘文件（零整文件内存缓冲，安全支持百兆大文件）
     func downloadRemoteFile(path: String) async throws -> URL {
-        guard let url = imageURL(path: path, width: 0) else {
+        let normalized = Self.normalizeImageTarget(path)
+        let isRemote = Self.remoteHTTPURL(from: normalized) != nil
+        guard let url = imageURL(path: normalized, width: 0) else {
             throw APIError.server("无效文件路径")
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 180
-        if let t = token, !t.isEmpty {
+        if (!isRemote || isSameOriginAsBase(url)), let t = token, !t.isEmpty {
             req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
         }
         let (tempURL, resp) = try await uploadSession.download(for: req)

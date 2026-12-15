@@ -511,6 +511,20 @@ struct AuthImage: View {
     @State private var loading = true
     @State private var showFull = false
 
+    private var normalizedPath: String {
+        APIClient.normalizeImageTarget(path)
+    }
+
+    private var displayName: String {
+        let target = normalizedPath
+        if let url = APIClient.remoteHTTPURL(from: target) {
+            let last = url.lastPathComponent
+            if !last.isEmpty && last != "/" { return last }
+            return url.host ?? target
+        }
+        return (target as NSString).lastPathComponent
+    }
+
     @ViewBuilder
     private func imagePreview(_ img: UIImage) -> some View {
         let base = Image(uiImage: img)
@@ -555,7 +569,7 @@ struct AuthImage: View {
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: "photo")
-                    Text((path as NSString).lastPathComponent)
+                    Text(displayName)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -570,23 +584,25 @@ struct AuthImage: View {
                 )
             }
         }
-        .task(id: "\(APIClient.shared.baseURLString)|\(taskId ?? "")|\(path)") {
-            let currentBase = APIClient.shared.baseURLString
-            if let hit = ImageCache.shared.get(path, taskId: taskId, base: currentBase) {
+        .task(id: "\(APIClient.shared.baseURLString)|\(taskId ?? "")|\(normalizedPath)") {
+            let target = normalizedPath
+            let isRemote = APIClient.remoteHTTPURL(from: target) != nil
+            let currentBase = isRemote ? "remote" : APIClient.shared.baseURLString
+            if let hit = ImageCache.shared.get(target, taskId: isRemote ? nil : taskId, base: currentBase) {
                 image = hit
                 loading = false
                 return
             }
             image = nil
             loading = true
-            let isBareName = !path.contains("/")
+            let isBareName = !isRemote && !target.contains("/")
             let img: UIImage?
             if isBareName, let tid = taskId {
-                img = await APIClient.shared.loadTaskImage(taskId: tid, name: path, width: thumbWidth)
+                img = await APIClient.shared.loadTaskImage(taskId: tid, name: target, width: thumbWidth)
             } else {
-                img = await APIClient.shared.loadImage(path: path, width: thumbWidth)
+                img = await APIClient.shared.loadImage(path: target, width: thumbWidth)
             }
-            if let img { ImageCache.shared.set(img, for: path, taskId: taskId, base: currentBase) }
+            if let img { ImageCache.shared.set(img, for: target, taskId: isRemote ? nil : taskId, base: currentBase) }
             await MainActor.run {
                 image = img
                 loading = false
