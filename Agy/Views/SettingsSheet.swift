@@ -352,44 +352,6 @@ struct SettingsSheet: View {
                             }
                         }
                         .padding(.vertical, 2)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(appearance.accent)
-                                    .frame(width: 6, height: 6)
-                                Text("效果预览")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(AgyTheme.textTertiary)
-                                Spacer()
-                                Text(appearance.accentTheme.label)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(appearance.accent)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(appearance.accent.opacity(0.12), in: Capsule())
-                            }
-
-                            (
-                                Text("Agent 已完成检查，耗时 ")
-                                    .foregroundColor(AgyTheme.textPrimary)
-                                + Text("1.42s")
-                                    .font(.system(size: appearance.bodySize - 1, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(appearance.accent)
-                                + Text(" · 排版效果实时预览")
-                                    .foregroundColor(AgyTheme.textSecondary)
-                            )
-                            .font(.system(size: appearance.bodySize - 1))
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(AgyTheme.surfaceCodeBody, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(AgyTheme.hairline, lineWidth: 0.7)
-                        )
                     }
                     .padding(.vertical, 4)
                 }

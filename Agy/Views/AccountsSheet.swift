@@ -42,25 +42,6 @@ struct AccountsSheet: View {
 
     private var accountsContent: some View {
         List {
-            // 顶部说明
-            Section {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 18))
-                        .foregroundStyle(.indigo)
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("无感切换，保留全部会话与任务")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("每个 Google 账号隔离独立凭证目录，软链共享全部对话历史、定时任务、技能、MCP 与记忆。正在后台执行的任务不会中断。")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-
             // 账号列表
             Section {
                 if state.accounts.isEmpty && state.isLoadingAccounts {
@@ -140,7 +121,7 @@ struct AccountsSheet: View {
             }
 
             // 添加新账号
-            Section("添加 Google 账号") {
+            Section {
                 Button {
                     showOAuthSheet = true
                 } label: {
@@ -150,22 +131,25 @@ struct AccountsSheet: View {
                             .foregroundStyle(.white)
                             .frame(width: 30, height: 30)
                             .background(Color.blue, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("网页授权登录新账号")
+                        VStack(alignment: .leading, spacing: 2.5) {
+                            Text("网页授权登录")
                                 .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.primary)
-                            Text("通过 Safari 登录 Google 并复制授权码，无需 SSH")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.primary)
+                            Text("使用 Safari 登录 Google 并回填授权码")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Color.secondary)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(Color(.tertiaryLabel))
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
 
                 Button {
                     showImportSheet = true
@@ -176,22 +160,28 @@ struct AccountsSheet: View {
                             .foregroundStyle(.white)
                             .frame(width: 30, height: 30)
                             .background(Color.teal, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 2.5) {
                             Text("导入 Token JSON")
                                 .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(.primary)
-                            Text("粘贴其他机器的 antigravity-oauth-token，1 秒纳管")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.primary)
+                            Text("粘贴已有 OAuth 凭证快速添加账号")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Color.secondary)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(Color(.tertiaryLabel))
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
+            } header: {
+                Text("添加 Google 账号")
+                    .textCase(nil)
             }
         }
         .listStyle(.insetGrouped)

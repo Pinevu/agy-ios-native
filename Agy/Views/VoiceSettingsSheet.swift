@@ -72,37 +72,6 @@ struct VoiceSettingsSheet: View {
 
     private static let liveQuickVoices = ["Ara", "Rex", "Sal", "Eve", "Leo", "Una", "alloy", "coral", "verse", "shimmer"]
 
-    private struct TTSPreset: Identifiable {
-        let id: String
-        let title: String
-        let baseURL: String
-        let model: String
-        let voice: String
-        let format: String
-    }
-
-    private struct STTPreset: Identifiable {
-        let id: String
-        let title: String
-        let baseURL: String
-        let model: String
-    }
-
-    private static let ttsPresets: [TTSPreset] = [
-        TTSPreset(id: "openai-4o", title: "OpenAI 4o-mini-tts", baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini-tts", voice: "coral", format: "mp3"),
-        TTSPreset(id: "openai-tts1", title: "OpenAI tts-1", baseURL: "https://api.openai.com/v1", model: "tts-1", voice: "nova", format: "mp3"),
-        TTSPreset(id: "sf-cosy", title: "硅基流动 CosyVoice2", baseURL: "https://api.siliconflow.cn/v1", model: "FunAudioLLM/CosyVoice2-0.5B", voice: "FunAudioLLM/CosyVoice2-0.5B:alex", format: "mp3"),
-        TTSPreset(id: "sf-fish", title: "硅基流动 FishSpeech", baseURL: "https://api.siliconflow.cn/v1", model: "fishaudio/fish-speech-1.5", voice: "fishaudio/fish-speech-1.5:alex", format: "mp3"),
-        TTSPreset(id: "local-kokoro", title: "本地 Edge / Kokoro", baseURL: "http://127.0.0.1:8880/v1", model: "kokoro", voice: "zf_xiaoxiao", format: "mp3")
-    ]
-
-    private static let sttPresets: [STTPreset] = [
-        STTPreset(id: "openai-4o", title: "OpenAI 4o-transcribe", baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini-transcribe"),
-        STTPreset(id: "openai-whisper", title: "OpenAI whisper-1", baseURL: "https://api.openai.com/v1", model: "whisper-1"),
-        STTPreset(id: "groq-v3", title: "Groq Whisper V3 Turbo", baseURL: "https://api.groq.com/openai/v1", model: "whisper-large-v3-turbo"),
-        STTPreset(id: "sf-sensevoice", title: "硅基流动 SenseVoice", baseURL: "https://api.siliconflow.cn/v1", model: "FunAudioLLM/SenseVoiceSmall")
-    ]
-
     private static let sttLanguages: [(id: String, label: String)] = [
         ("auto", "自动检测"),
         ("zh", "中文 (zh)"),
@@ -1122,37 +1091,12 @@ struct VoiceSettingsSheet: View {
             } header: {
                 Text("消息朗读引擎")
             } footer: {
-                Text(ttsDraft.mode == .system
-                     ? "使用 iOS 系统离线语音引擎，零延迟且不消耗额度。"
-                     : "兼容所有 OpenAI /v1/audio/speech 协议接口（OpenAI、硅基流动、OneAPI / NewAPI、Fish Audio、Edge-TTS / Kokoro 等），长回复支持句级分段预取无缝连播。")
+                if ttsDraft.mode == .system {
+                    Text("使用 iOS 系统离线语音引擎，零延迟且不消耗额度。")
+                }
             }
 
             if ttsDraft.mode == .custom {
-                Section("快捷预设") {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(Self.ttsPresets) { p in
-                                Button {
-                                    ttsDraft.baseURL = p.baseURL
-                                    ttsDraft.model = p.model
-                                    ttsDraft.voice = p.voice
-                                    ttsDraft.responseFormat = p.format
-                                    dirty = true
-                                } label: {
-                                    Text(p.title)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(appearance.accent)
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .background(appearance.accent.opacity(0.11), in: Capsule())
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
-
                 Section {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Base URL 或完整 Speech 接口地址")
@@ -1370,9 +1314,9 @@ struct VoiceSettingsSheet: View {
             } header: {
                 Text("语音输入转录引擎")
             } footer: {
-                Text(sttDraft.mode == .system
-                     ? "使用 iOS 原生实时语音听写，边说边出字。"
-                     : "兼容所有 OpenAI /v1/audio/transcriptions 协议接口（OpenAI Whisper / 4o-transcribe、Groq Whisper V3 Turbo、硅基流动 SenseVoice、本地 Faster-Whisper 等）。录音采用 16kHz AAC 压缩，4G 下亦极速上传。")
+                if sttDraft.mode == .system {
+                    Text("使用 iOS 原生实时语音听写，边说边出字。")
+                }
             }
 
             if sttDraft.mode == .system {
@@ -1384,29 +1328,6 @@ struct VoiceSettingsSheet: View {
                     .onChange(of: sttLocaleDraft) { _ in dirty = true }
                 }
             } else {
-                Section("快捷预设") {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(Self.sttPresets) { p in
-                                Button {
-                                    sttDraft.baseURL = p.baseURL
-                                    sttDraft.model = p.model
-                                    dirty = true
-                                } label: {
-                                    Text(p.title)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(appearance.accent)
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .background(appearance.accent.opacity(0.11), in: Capsule())
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
-
                 Section {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Base URL 或完整 Transcriptions 接口地址")
