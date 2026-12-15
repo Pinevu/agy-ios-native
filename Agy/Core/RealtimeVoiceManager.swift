@@ -412,6 +412,8 @@ struct LiveAudioRouteSnapshot: Equatable, Sendable {
     let availableRoutes: [LiveAudioRouteOption]
     let externalRouteName: String?
     let isBuiltInSpeaker: Bool
+    /// 是否属于公放声学环境（内置扬声器或车载蓝牙 A2DP / AirPlay 音响，音乐会回流至手机麦克风）
+    let isOpenAirPlayback: Bool
 }
 
 // MARK: - 全双工 PCM16 音频引擎（防自我重启死循环 + VPIO 硬件 AEC 自愈降级 + 单声道提取 + 奇数字节安全）
@@ -1298,11 +1300,17 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             return (preferSpeaker || !hasEarpiece) ? .builtInSpeaker : .builtInReceiver
         }()
 
+        let isOpenAir = activeRoute.kind == .speaker
+            || activeRoute.kind == .carAudio
+            || activeRoute.kind == .airPlay
+            || activeRoute.isOutputOnlyExternal
+            || currentOutputs.contains { Self.isA2DPMediaOutputPort($0.portType) }
         return LiveAudioRouteSnapshot(
             activeRoute: activeRoute,
             availableRoutes: options,
             externalRouteName: activeRoute.isExternal ? activeRoute.name : nil,
-            isBuiltInSpeaker: activeRoute.kind == .speaker
+            isBuiltInSpeaker: activeRoute.kind == .speaker,
+            isOpenAirPlayback: isOpenAir
         )
     }
 
@@ -3314,7 +3322,7 @@ final class RealtimeVoiceManager: ObservableObject {
         } else if snapshot.activeRoute.kind == .receiver {
             preferSpeaker = false
         }
-        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: snapshot.isBuiltInSpeaker)
+        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: snapshot.isOpenAirPlayback)
     }
 
     private func markAudioRouteSwitchWindow() {
@@ -3345,7 +3353,8 @@ final class RealtimeVoiceManager: ObservableObject {
         activeAudioRoute = option
         externalAudioRouteName = option.isExternal ? option.name : nil
         audioPipeline.selectRoute(option)
-        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: option.kind == .speaker)
+        let isOpenAir = option.kind == .speaker || option.kind == .carAudio || option.kind == .airPlay || option.isOutputOnlyExternal
+        MusicPlayerManager.shared.updateVoiceAudioRoute(isBuiltInSpeaker: isOpenAir)
     }
 
     func refreshAvailableAudioRoutes() {

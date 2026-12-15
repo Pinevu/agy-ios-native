@@ -309,3 +309,153 @@ for T in [36, 64, 80, 160] {
     print(String(format: "  T=%3d | MISMATCH(raw->vpio) SAME=%.4f DIFF=%.4f | MATCHED(vpio->vpio) SAME=%.4f DIFF=%.4f",
                  T, cosSim(qvA, cent), cosSim(qvB, cent), cosSim(qvA, vpioCent), cosSim(qvB, vpioCent)))
 }
+
+// 5. BEFORE vs AFTER v6.10.40 Optimization Verification
+func highPass65Hz(_ x: [Float]) -> [Float] {
+    let c = expf(-2.0 * .pi * 65.0 / 16000.0)
+    var out = [Float](repeating: 0, count: x.count)
+    var px: Float = 0, py: Float = 0
+    for i in 0..<x.count {
+        let y = x[i] - px + c * py
+        px = x[i]; py = y; out[i] = y
+    }
+    return out
+}
+
+func isSpeechLike(_ x: [Float]) -> Bool {
+    guard x.count >= 64 else { return true }
+    var zc = 0; var ssq: Float = x[0]*x[0]; var dsq: Float = 0
+    for i in 1..<x.count {
+        let cur = x[i]; let prev = x[i-1]
+        ssq += cur * cur
+        let d = cur - prev; dsq += d * d
+        if (cur >= 0 && prev < 0) || (cur < 0 && prev >= 0) { zc += 1 }
+    }
+    guard ssq > 1e-8 else { return false }
+    let zcr = Float(zc) / Float(x.count - 1)
+    if zcr < 0.012 && (dsq / ssq) < 0.04 { return false }
+    if zcr > 0.44 { return false }
+    return true
+}
+
+func addCarRumble(_ x: [Float], amp: Float = 0.09) -> [Float] {
+    var out = [Float](repeating: 0, count: x.count)
+    for i in 0..<x.count {
+        let t = Float(i) / 16000.0
+        let rumble = amp * (0.65 * sinf(2 * .pi * 42.0 * t) + 0.35 * sinf(2 * .pi * 58.0 * t + 0.7))
+        out[i] = x[i] + rumble
+    }
+    return out
+}
+
+func embedBucket(_ samples: [Float], targetFrames: Int, mirrorPad: Bool) throws -> [Float] {
+    let (nf, feat) = fbank.extract(samples)
+    let bins = 80
+    var buf = [Float](repeating: 0, count: targetFrames * bins)
+    if nf >= targetFrames {
+        let off = (nf - targetFrames) * bins
+        for i in 0..<(targetFrames * bins) { buf[i] = feat[off + i] }
+    } else {
+        let period = max(1, (nf - 1) * 2)
+        for f in 0..<targetFrames {
+            let srcF: Int
+            if mirrorPad {
+                let m = f % period
+                srcF = m < nf ? m : (period - m)
+            } else {
+                srcF = f % nf
+            }
+            for b in 0..<bins { buf[f * bins + b] = feat[srcF * bins + b] }
+        }
+    }
+    let multi = try MLMultiArray(shape: [1, NSNumber(value: targetFrames), 80], dataType: .float32)
+    let dst = multi.dataPointer.assumingMemoryBound(to: Float.self)
+    buf.withUnsafeBufferPointer { memcpy(dst, $0.baseAddress!, targetFrames * bins * MemoryLayout<Float>.size) }
+    let out = try modelCPU.prediction(from: MLDictionaryFeatureProvider(dictionary: ["fbank": MLFeatureValue(multiArray: multi)]))
+    let arr = out.featureValue(for: "embedding")!.multiArrayValue!
+    var v = [Float](repeating: 0, count: 192)
+    for i in 0..<192 { v[i] = arr[i].floatValue }
+    return l2(v)
+}
+
+func scoreOld(_ q: [Float], cent: [Float], tpls: [[Float]]) -> Float {
+    let c = cosSim(q, cent)
+    let mx = tpls.map { cosSim(q, $0) }.max() ?? c
+    return 0.55 * c + 0.45 * max(c, mx)
+}
+
+func scoreNew(_ q: [Float], cent: [Float], tpls: [[Float]]) -> Float {
+    let c = cosSim(q, cent)
+    let sorted = tpls.map { cosSim(q, $0) }.sorted(by: >)
+    if sorted.count >= 3 {
+        let top2 = 0.5 * (sorted[0] + sorted[1])
+        return 0.60 * c + 0.25 * top2 + 0.15 * sorted[0]
+    }
+    return 0.60 * c + 0.40 * max(c, sorted.first ?? c)
+}
+
+print("\n[v6.10.40 BEFORE vs AFTER BENCHMARK]")
+// A) Stage 1 window & padding: old 4800(0.30s cyclic -> T=36) vs new 5760(0.36s mirror -> T=36)
+let s1OldA = try embedBucket(Array(wavs["a4"]!.prefix(4800)), targetFrames: 36, mirrorPad: false)
+let s1OldB = try embedBucket(Array(wavs["b1"]!.prefix(4800)), targetFrames: 36, mirrorPad: false)
+let s1OldC = try embedBucket(Array(wavs["c1"]!.prefix(4800)), targetFrames: 36, mirrorPad: false)
+let s1NewA = try embedBucket(Array(wavs["a4"]!.prefix(5760)), targetFrames: 36, mirrorPad: true)
+let s1NewB = try embedBucket(Array(wavs["b1"]!.prefix(5760)), targetFrames: 36, mirrorPad: true)
+let s1NewC = try embedBucket(Array(wavs["c1"]!.prefix(5760)), targetFrames: 36, mirrorPad: true)
+let tplsClean = [ea1, ea2, ea3]
+print(String(format: "  S1 BEFORE (0.30s cyclic, max): SAME=%.4f | DIFF_b1=%.4f DIFF_c1=%.4f | gap=%.4f",
+             scoreOld(s1OldA, cent: cent, tpls: tplsClean), scoreOld(s1OldB, cent: cent, tpls: tplsClean), scoreOld(s1OldC, cent: cent, tpls: tplsClean),
+             scoreOld(s1OldA, cent: cent, tpls: tplsClean) - max(scoreOld(s1OldB, cent: cent, tpls: tplsClean), scoreOld(s1OldC, cent: cent, tpls: tplsClean))))
+print(String(format: "  S1 AFTER  (0.36s mirror, top2): SAME=%.4f | DIFF_b1=%.4f DIFF_c1=%.4f | gap=%.4f",
+             scoreNew(s1NewA, cent: cent, tpls: tplsClean), scoreNew(s1NewB, cent: cent, tpls: tplsClean), scoreNew(s1NewC, cent: cent, tpls: tplsClean),
+             scoreNew(s1NewA, cent: cent, tpls: tplsClean) - max(scoreNew(s1NewB, cent: cent, tpls: tplsClean), scoreNew(s1NewC, cent: cent, tpls: tplsClean))))
+
+// B) Stage 2 window & padding: old 10400(0.65s cyclic -> T=80) vs new 12480(0.78s mirror -> T=80)
+let s2OldA = try embedBucket(Array(wavs["a4"]!.prefix(10400)), targetFrames: 80, mirrorPad: false)
+let s2OldB = try embedBucket(Array(wavs["b1"]!.prefix(10400)), targetFrames: 80, mirrorPad: false)
+let s2OldC = try embedBucket(Array(wavs["c1"]!.prefix(10400)), targetFrames: 80, mirrorPad: false)
+let s2NewA = try embedBucket(Array(wavs["a4"]!.prefix(12480)), targetFrames: 80, mirrorPad: true)
+let s2NewB = try embedBucket(Array(wavs["b1"]!.prefix(12480)), targetFrames: 80, mirrorPad: true)
+let s2NewC = try embedBucket(Array(wavs["c1"]!.prefix(12480)), targetFrames: 80, mirrorPad: true)
+print(String(format: "  S2 BEFORE (0.65s cyclic, max): SAME=%.4f | DIFF_b1=%.4f DIFF_c1=%.4f | gap=%.4f",
+             scoreOld(s2OldA, cent: cent, tpls: tplsClean), scoreOld(s2OldB, cent: cent, tpls: tplsClean), scoreOld(s2OldC, cent: cent, tpls: tplsClean),
+             scoreOld(s2OldA, cent: cent, tpls: tplsClean) - max(scoreOld(s2OldB, cent: cent, tpls: tplsClean), scoreOld(s2OldC, cent: cent, tpls: tplsClean))))
+print(String(format: "  S2 AFTER  (0.78s mirror, top2): SAME=%.4f | DIFF_b1=%.4f DIFF_c1=%.4f | gap=%.4f",
+             scoreNew(s2NewA, cent: cent, tpls: tplsClean), scoreNew(s2NewB, cent: cent, tpls: tplsClean), scoreNew(s2NewC, cent: cent, tpls: tplsClean),
+             scoreNew(s2NewA, cent: cent, tpls: tplsClean) - max(scoreNew(s2NewB, cent: cent, tpls: tplsClean), scoreNew(s2NewC, cent: cent, tpls: tplsClean))))
+
+// C) Car low-frequency rumble (42Hz+58Hz): raw vs 65Hz HPF + pure rumble ZCR rejection
+let rumbleA = addCarRumble(Array(wavs["a4"]!.prefix(12480)), amp: 0.10)
+let rumbleB = addCarRumble(Array(wavs["b1"]!.prefix(12480)), amp: 0.10)
+let pureRumble = addCarRumble([Float](repeating: 0, count: 480), amp: 0.12)
+let rRawA = try embedBucket(rumbleA, targetFrames: 80, mirrorPad: true)
+let rRawB = try embedBucket(rumbleB, targetFrames: 80, mirrorPad: true)
+let rHpfA = try embedBucket(highPass65Hz(rumbleA), targetFrames: 80, mirrorPad: true)
+let rHpfB = try embedBucket(highPass65Hz(rumbleB), targetFrames: 80, mirrorPad: true)
+print(String(format: "  CAR RUMBLE (no HPF):   SAME=%.4f | DIFF=%.4f | gap=%.4f",
+             scoreNew(rRawA, cent: cent, tpls: tplsClean), scoreNew(rRawB, cent: cent, tpls: tplsClean),
+             scoreNew(rRawA, cent: cent, tpls: tplsClean) - scoreNew(rRawB, cent: cent, tpls: tplsClean)))
+print(String(format: "  CAR RUMBLE (65Hz HPF): SAME=%.4f | DIFF=%.4f | gap=%.4f | pureRumbleSpeechLike=%@ | cleanSpeechLike=%@",
+             scoreNew(rHpfA, cent: cent, tpls: tplsClean), scoreNew(rHpfB, cent: cent, tpls: tplsClean),
+             scoreNew(rHpfA, cent: cent, tpls: tplsClean) - scoreNew(rHpfB, cent: cent, tpls: tplsClean),
+             isSpeechLike(pureRumble) ? "YES" : "NO",
+             isSpeechLike(Array(wavs["a4"]!.prefix(480))) ? "YES" : "NO"))
+
+// D) Noisy outlier enrollment template resilience: Old equal centroid + Max vs New quality-weighted centroid + Top2
+let noisyOutlier = l2(zip(ea3, eb1).map { 0.55 * $0 + 0.45 * $1 })
+let tplsOutlier = [ea1, ea2, ea3, noisyOutlier]
+var eqSum = [Float](repeating: 0, count: 192)
+for t in tplsOutlier { for i in 0..<192 { eqSum[i] += t[i] } }
+let eqCent = l2(eqSum)
+var wSum = [Float](repeating: 0, count: 192)
+for t in tplsOutlier {
+    let w = powf(max(0.35, min(1.0, cosSim(t, eqCent))), 2)
+    for i in 0..<192 { wSum[i] += t[i] * w }
+}
+let wCent = l2(wSum)
+print(String(format: "  OUTLIER TPL BEFORE (eq+max):   SAME=%.4f | DIFF_b1=%.4f | gap=%.4f",
+             scoreOld(s2NewA, cent: eqCent, tpls: tplsOutlier), scoreOld(s2NewB, cent: eqCent, tpls: tplsOutlier),
+             scoreOld(s2NewA, cent: eqCent, tpls: tplsOutlier) - scoreOld(s2NewB, cent: eqCent, tpls: tplsOutlier)))
+print(String(format: "  OUTLIER TPL AFTER  (qw+top2):  SAME=%.4f | DIFF_b1=%.4f | gap=%.4f",
+             scoreNew(s2NewA, cent: wCent, tpls: tplsOutlier), scoreNew(s2NewB, cent: wCent, tpls: tplsOutlier),
+             scoreNew(s2NewA, cent: wCent, tpls: tplsOutlier) - scoreNew(s2NewB, cent: wCent, tpls: tplsOutlier)))

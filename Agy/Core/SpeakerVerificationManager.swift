@@ -173,6 +173,18 @@ final class KaldiFbankExtractor: @unchecked Sendable {
     private let melFilterbank: [Float]
     private let fftSetup: FFTSetup?
     private let lock = NSLock()
+    // 预分配复用帧级/矩阵缓冲（在 lock 保护下零频繁堆分配）
+    private var frameBuf = [Float](repeating: 0, count: KaldiFbankExtractor.frameLength)
+    private var centeredBuf = [Float](repeating: 0, count: KaldiFbankExtractor.frameLength)
+    private var preemphBuf = [Float](repeating: 0, count: KaldiFbankExtractor.frameLength)
+    private var paddedBuf = [Float](repeating: 0, count: KaldiFbankExtractor.fftSize)
+    private var realPartBuf = [Float](repeating: 0, count: KaldiFbankExtractor.halfFFT)
+    private var imagPartBuf = [Float](repeating: 0, count: KaldiFbankExtractor.halfFFT)
+    private var magsBuf = [Float](repeating: 0, count: KaldiFbankExtractor.halfFFT)
+    private var powerMatrixBuf: [Float] = []
+    private var melEnergiesBuf: [Float] = []
+    private var clampedBuf: [Float] = []
+    private var logMelBuf: [Float] = []
 
     init() {
         // 1. Kaldi 默认 Povey 窗：pow(0.5 - 0.5 * cos(2πn / (N-1)), 0.85)
@@ -257,15 +269,69 @@ final class KaldiFbankExtractor: @unchecked Sendable {
         return output
     }
 
-    /// 轻量端侧能量 VAD：按 20ms 帧切除静音段（保留前后 120ms 过渡，供声纹注册清洗语音，兼顾远场轻声）
-    static func stripSilence16k(_ samples: [Float], energyThreshold: Float = 0.006) -> [Float] {
+    /// 65Hz 一阶高通去直流滤波（16kHz 采样率，与 RealtimeVoiceManager 实时采集端严格对齐，滤除车载路噪、空调嗡声与手持低频）
+    static func highPass65Hz16k(_ samples: [Float]) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        let hpCoeff: Float = expf(-2.0 * Float.pi * 65.0 / Float(targetSampleRate))
+        var out = [Float](repeating: 0, count: samples.count)
+        var prevX: Float = 0
+        var prevY: Float = 0
+        samples.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                for i in 0..<samples.count {
+                    let x = s[i].isFinite ? s[i] : 0
+                    let y = x - prevX + hpCoeff * prevY
+                    prevX = x
+                    prevY = y
+                    d[i] = y
+                }
+            }
+        }
+        return out
+    }
+
+    /// 超轻量人声特征初筛（< 0.015ms）：基于过零率（ZCR）与低频占比拦截车载路噪轰鸣、关门脉冲与纯高频嘶声，显著降低误唤醒与音乐误压低
+    static func isSpeechLike16k(_ samples: [Float]) -> Bool {
+        let n = samples.count
+        guard n >= 64 else { return true }
+        var zeroCrossings = 0
+        var sumSq: Float = 0
+        var diffSq: Float = 0
+        samples.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var prev = base[0]
+            sumSq = prev * prev
+            for i in 1..<n {
+                let cur = base[i]
+                sumSq += cur * cur
+                let d = cur - prev
+                diffSq += d * d
+                if (cur >= 0 && prev < 0) || (cur < 0 && prev >= 0) {
+                    zeroCrossings += 1
+                }
+                prev = cur
+            }
+        }
+        guard sumSq > 1e-8 else { return false }
+        let zcr = Float(zeroCrossings) / Float(n - 1)
+        // 纯极低频路噪/引擎轰鸣（zcr < 0.012 且一阶差分能量比极低）或纯白噪/尖锐嘶声（zcr > 0.44）直接拒于门外
+        let highFreqRatio = diffSq / sumSq
+        if zcr < 0.012 && highFreqRatio < 0.04 { return false }
+        if zcr > 0.44 { return false }
+        return true
+    }
+
+    /// 轻量端侧能量 VAD：先做 65Hz 高通去低频噪声，再按 20ms 帧切除静音段（保留前后 100~120ms 过渡，兼顾远场轻声与车厢路噪）
+    static func stripSilence16k(_ samples: [Float], energyThreshold: Float = 0.006, applyHighPass: Bool = true) -> [Float] {
+        let filtered = applyHighPass ? highPass65Hz16k(samples) : samples
         let frameSize = 320 // 20ms @ 16kHz
-        let totalFrames = samples.count / frameSize
+        let totalFrames = filtered.count / frameSize
         guard totalFrames > 0 else { return [] }
 
         var frameRMS = [Float](repeating: 0, count: totalFrames)
         var maxRMS: Float = 0
-        samples.withUnsafeBufferPointer { ptr in
+        filtered.withUnsafeBufferPointer { ptr in
             guard let base = ptr.baseAddress else { return }
             for f in 0..<totalFrames {
                 var rms: Float = 0
@@ -276,25 +342,25 @@ final class KaldiFbankExtractor: @unchecked Sendable {
         }
         guard maxRMS > 0.0018 else { return [] }
 
-        // 自适应门槛：兼顾安静与微噪环境
+        // 自适应门槛：兼顾安静与车厢微噪环境
         let adaptiveThresh = max(energyThreshold, maxRMS * 0.14)
         var voiced = [Bool](repeating: false, count: totalFrames)
         for f in 0..<totalFrames where frameRMS[f] >= adaptiveThresh {
             let lo = max(0, f - 4)
-            let hi = min(totalFrames - 1, f + 6)
+            let hi = min(totalFrames - 1, f + 5)
             for j in lo...hi { voiced[j] = true }
         }
 
         var out: [Float] = []
-        out.reserveCapacity(samples.count)
+        out.reserveCapacity(filtered.count)
         for f in 0..<totalFrames where voiced[f] {
             let start = f * frameSize
-            out.append(contentsOf: samples[start..<(start + frameSize)])
+            out.append(contentsOf: filtered[start..<(start + frameSize)])
         }
         return out
     }
 
-    /// 提取 [numFrames, 80] 维 Log-Mel Fbank（含去直流、预加重、Povey 窗、FFT 功率谱、梅尔滤波、对数与句级 CMVN）
+    /// 提取 [numFrames, 80] 维 Log-Mel Fbank（含去直流、预加重、Povey 窗、FFT 功率谱、梅尔滤波、对数与句级 CMVN；复用内部缓冲消除高频分配）
     func extractFbank(samples16k: [Float]) -> (frames: Int, features: [Float])? {
         guard samples16k.count >= Self.frameLength + (Self.minFrames - 1) * Self.frameShift,
               let setup = fftSetup else {
@@ -307,98 +373,109 @@ final class KaldiFbankExtractor: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        var powerMatrix = [Float](repeating: 0, count: numFrames * Self.numFreqBins)
-        var frameBuf = [Float](repeating: 0, count: Self.frameLength)
-        var centeredBuf = [Float](repeating: 0, count: Self.frameLength)
-        var preemphBuf = [Float](repeating: 0, count: Self.frameLength)
-        var padded = [Float](repeating: 0, count: Self.fftSize)
-        var realPart = [Float](repeating: 0, count: Self.halfFFT)
-        var imagPart = [Float](repeating: 0, count: Self.halfFFT)
-        var mags = [Float](repeating: 0, count: Self.halfFFT)
+        let powerElems = numFrames * Self.numFreqBins
+        if powerMatrixBuf.count < powerElems {
+            powerMatrixBuf = [Float](repeating: 0, count: powerElems)
+        }
+        let totalElems = numFrames * Self.numMelBins
+        if melEnergiesBuf.count < totalElems {
+            melEnergiesBuf = [Float](repeating: 0, count: totalElems)
+            clampedBuf = [Float](repeating: 0, count: totalElems)
+            logMelBuf = [Float](repeating: 0, count: totalElems)
+        }
+
         var scaleQuarter: Float = 0.25
+        var negPreemph: Float = -preemphasis
+        let frameLen = Self.frameLength
+        let tailZeroCount = Self.fftSize - frameLen
 
-        for t in 0..<numFrames {
-            let offset = t * Self.frameShift
-            for i in 0..<Self.frameLength {
-                frameBuf[i] = samples16k[offset + i]
-            }
-
-            // 1. 去直流分量（Kaldi remove_dc_offset=True）
-            var meanVal: Float = 0
-            vDSP_meanv(frameBuf, 1, &meanVal, vDSP_Length(Self.frameLength))
-            var negMean = -meanVal
-            vDSP_vsadd(frameBuf, 1, &negMean, &centeredBuf, 1, vDSP_Length(Self.frameLength))
-
-            // 2. 预加重（coeff=0.97，严格对齐 Kaldi）
-            preemphBuf[0] = centeredBuf[0] * (1.0 - preemphasis)
-            for i in 1..<Self.frameLength {
-                preemphBuf[i] = centeredBuf[i] - preemphasis * centeredBuf[i - 1]
-            }
-
-            // 3. Povey 窗 + 零填充至 512 点
-            for i in Self.frameLength..<Self.fftSize { padded[i] = 0 }
-            vDSP_vmul(preemphBuf, 1, poveyWindow, 1, &padded, 1, vDSP_Length(Self.frameLength))
-
-            // 4. 实数 FFT -> 257 维功率谱（vDSP_fft_zrip 前向放大 2x，功率需乘 0.25）
-            realPart.withUnsafeMutableBufferPointer { rPtr in
-                imagPart.withUnsafeMutableBufferPointer { iPtr in
-                    var split = DSPSplitComplex(realp: rPtr.baseAddress!, imagp: iPtr.baseAddress!)
-                    padded.withUnsafeBufferPointer { pBuf in
-                        pBuf.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: Self.halfFFT) { cPtr in
-                            vDSP_ctoz(cPtr, 2, &split, 1, vDSP_Length(Self.halfFFT))
-                        }
-                    }
-                    vDSP_fft_zrip(setup, &split, 1, Self.fftLog2N, FFTDirection(FFT_FORWARD))
-                    vDSP_zvmags(&split, 1, &mags, 1, vDSP_Length(Self.halfFFT))
+        samples16k.withUnsafeBufferPointer { srcSamples in
+            guard let srcBase = srcSamples.baseAddress else { return }
+            for t in 0..<numFrames {
+                let offset = t * Self.frameShift
+                frameBuf.withUnsafeMutableBufferPointer { fPtr in
+                    memcpy(fPtr.baseAddress!, srcBase.advanced(by: offset), frameLen * MemoryLayout<Float>.size)
                 }
-            }
 
-            let dcPower = (realPart[0] * realPart[0]) * 0.25
-            let nyqPower = (imagPart[0] * imagPart[0]) * 0.25
-            let rowStart = t * Self.numFreqBins
-            powerMatrix[rowStart] = dcPower
-            powerMatrix[rowStart + Self.halfFFT] = nyqPower
-            if Self.halfFFT > 1 {
-                mags.withUnsafeBufferPointer { mPtr in
-                    powerMatrix.withUnsafeMutableBufferPointer { pmPtr in
-                        vDSP_vsmul(
-                            mPtr.baseAddress!.advanced(by: 1),
-                            1,
-                            &scaleQuarter,
-                            pmPtr.baseAddress!.advanced(by: rowStart + 1),
-                            1,
-                            vDSP_Length(Self.halfFFT - 1)
-                        )
+                // 1. 去直流分量（Kaldi remove_dc_offset=True）
+                var meanVal: Float = 0
+                vDSP_meanv(frameBuf, 1, &meanVal, vDSP_Length(frameLen))
+                var negMean = -meanVal
+                vDSP_vsadd(frameBuf, 1, &negMean, &centeredBuf, 1, vDSP_Length(frameLen))
+
+                // 2. 向量化预加重（coeff=0.97，严格对齐 Kaldi）
+                preemphBuf[0] = centeredBuf[0] * (1.0 - preemphasis)
+                centeredBuf.withUnsafeBufferPointer { cPtr in
+                    preemphBuf.withUnsafeMutableBufferPointer { pPtr in
+                        guard let cBase = cPtr.baseAddress, let pBase = pPtr.baseAddress else { return }
+                        // p[1..] = (-0.97) * c[0..len-2] + c[1..len-1]
+                        vDSP_vsma(cBase, 1, &negPreemph, cBase.advanced(by: 1), 1, pBase.advanced(by: 1), 1, vDSP_Length(frameLen - 1))
+                    }
+                }
+
+                // 3. Povey 窗 + 零填充至 512 点
+                vDSP_vmul(preemphBuf, 1, poveyWindow, 1, &paddedBuf, 1, vDSP_Length(frameLen))
+                paddedBuf.withUnsafeMutableBufferPointer { padPtr in
+                    vDSP_vclr(padPtr.baseAddress!.advanced(by: frameLen), 1, vDSP_Length(tailZeroCount))
+                }
+
+                // 4. 实数 FFT -> 257 维功率谱（vDSP_fft_zrip 前向放大 2x，功率需乘 0.25）
+                realPartBuf.withUnsafeMutableBufferPointer { rPtr in
+                    imagPartBuf.withUnsafeMutableBufferPointer { iPtr in
+                        var split = DSPSplitComplex(realp: rPtr.baseAddress!, imagp: iPtr.baseAddress!)
+                        paddedBuf.withUnsafeBufferPointer { pBuf in
+                            pBuf.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: Self.halfFFT) { cPtr in
+                                vDSP_ctoz(cPtr, 2, &split, 1, vDSP_Length(Self.halfFFT))
+                            }
+                        }
+                        vDSP_fft_zrip(setup, &split, 1, Self.fftLog2N, FFTDirection(FFT_FORWARD))
+                        vDSP_zvmags(&split, 1, &magsBuf, 1, vDSP_Length(Self.halfFFT))
+                    }
+                }
+
+                let dcPower = (realPartBuf[0] * realPartBuf[0]) * 0.25
+                let nyqPower = (imagPartBuf[0] * imagPartBuf[0]) * 0.25
+                let rowStart = t * Self.numFreqBins
+                powerMatrixBuf[rowStart] = dcPower
+                powerMatrixBuf[rowStart + Self.halfFFT] = nyqPower
+                if Self.halfFFT > 1 {
+                    magsBuf.withUnsafeBufferPointer { mPtr in
+                        powerMatrixBuf.withUnsafeMutableBufferPointer { pmPtr in
+                            vDSP_vsmul(
+                                mPtr.baseAddress!.advanced(by: 1),
+                                1,
+                                &scaleQuarter,
+                                pmPtr.baseAddress!.advanced(by: rowStart + 1),
+                                1,
+                                vDSP_Length(Self.halfFFT - 1)
+                            )
+                        }
                     }
                 }
             }
         }
 
         // 5. 矩阵乘法：[numFrames × 257] × [257 × 80] -> [numFrames × 80]
-        let totalElems = numFrames * Self.numMelBins
-        var melEnergies = [Float](repeating: 0, count: totalElems)
         vDSP_mmul(
-            powerMatrix, 1,
+            powerMatrixBuf, 1,
             melFilterbank, 1,
-            &melEnergies, 1,
+            &melEnergiesBuf, 1,
             vDSP_Length(numFrames),
             vDSP_Length(Self.numMelBins),
             vDSP_Length(Self.numFreqBins)
         )
 
         // 6. 对数压缩（下限钳位 FLT_EPSILON）
-        var clamped = [Float](repeating: 0, count: totalElems)
         var lo = logFloor
         var hi = Float.greatestFiniteMagnitude
-        vDSP_vclip(melEnergies, 1, &lo, &hi, &clamped, 1, vDSP_Length(totalElems))
+        vDSP_vclip(melEnergiesBuf, 1, &lo, &hi, &clampedBuf, 1, vDSP_Length(totalElems))
 
-        var logMel = [Float](repeating: 0, count: totalElems)
         var n32 = Int32(totalElems)
-        vvlogf(&logMel, clamped, &n32)
+        vvlogf(&logMelBuf, clampedBuf, &n32)
 
         // 7. 句级 CMVN（按每维 Mel 频率减时域均值）
-        var cmvn = logMel
-        logMel.withUnsafeBufferPointer { srcPtr in
+        var cmvn = [Float](repeating: 0, count: totalElems)
+        logMelBuf.withUnsafeBufferPointer { srcPtr in
             cmvn.withUnsafeMutableBufferPointer { dstPtr in
                 guard let srcBase = srcPtr.baseAddress, let dstBase = dstPtr.baseAddress else { return }
                 let stride = vDSP_Stride(Self.numMelBins)
@@ -565,8 +642,9 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
 
     /// 提取任意长度 16 kHz 语音的 192 维 L2 归一化说话人嵌入向量
     /// - preferFixedBucket = true（实时门禁）：强制对齐至预热固定桶 T=36 或 T=80，零动态形状重编译
+    /// - minBucketFrames：Stage 2 终判可指定最低桶 T=80，彻底修复静音切除后帧数落在 46..57 帧被静默降级回 T=36 丢帧的隐患
     /// - preferFixedBucket = false（注册/现场测试）：长语音按固定 T=160 窗口 50% 重叠滑动均值再 L2 归一化
-    func extractEmbedding(samples16k: [Float], preferFixedBucket: Bool = false) -> [Float]? {
+    func extractEmbedding(samples16k: [Float], preferFixedBucket: Bool = false, minBucketFrames: Int = 0) -> [Float]? {
         guard preloadIfNeeded() else { return nil }
         let tFbank0 = CACurrentMediaTime()
         guard let fb = fbankExtractor.extractFbank(samples16k: samples16k) else { return nil }
@@ -579,8 +657,8 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         let totalFrames = fb.frames
         if preferFixedBucket {
             // 实时链路严格只复用已预热的 {T=36, T=80} 单次推理桶：
-            // 绝不触发冷编译 T=160，也不对 50..79 帧跑冗余双推理，确保单次推理稳定在 15~35ms
-            if totalFrames >= 58 {
+            // 帧数 >= 46 或显式要求 T=80 桶（Stage 2）时走 T=80 + 平滑镜像延拓，绝不白白丢弃已采集的人声帧
+            if totalFrames >= 46 || minBucketFrames >= Self.mediumBucketFrames {
                 let slice = Self.fitFramesToBucket(fb.features, totalFrames: totalFrames, targetFrames: Self.mediumBucketFrames)
                 return runInferenceOnBucket(slice, bucketFrames: Self.mediumBucketFrames, recordMetrics: true)
             } else {
@@ -651,18 +729,26 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         return Array(features[off..<(off + count)])
     }
 
-    /// 将短句（20..35 帧）循环延拓至固定 36 帧（保持真实语音谱均值与方差分布，避免零填充扭曲 StatsPool）
+    /// 将短于目标桶长的 Fbank 帧做平滑镜像反射延拓（Reflect Padding：0..N-1, N-2..1...），
+    /// 保持时序频谱连续性并消除循环取模在首尾拼接处制造的阶跃伪影，提升 CAM++ TDNN 与 StatsPool 稳定性
     private static func fitFramesToBucket(_ features: [Float], totalFrames: Int, targetFrames: Int) -> [Float] {
         let bins = KaldiFbankExtractor.numMelBins
         if totalFrames >= targetFrames {
             return sliceFrames(features, totalFrames: totalFrames, startFrame: totalFrames - targetFrames, targetFrames: targetFrames)
         }
         var out = [Float](repeating: 0, count: targetFrames * bins)
+        let period = max(1, (totalFrames - 1) * 2)
         features.withUnsafeBufferPointer { src in
             out.withUnsafeMutableBufferPointer { dst in
                 guard let sBase = src.baseAddress, let dBase = dst.baseAddress else { return }
                 for f in 0..<targetFrames {
-                    let srcF = f % totalFrames
+                    let srcF: Int
+                    if totalFrames <= 1 {
+                        srcF = 0
+                    } else {
+                        let m = f % period
+                        srcF = m < totalFrames ? m : (period - m)
+                    }
                     memcpy(dBase.advanced(by: f * bins), sBase.advanced(by: srcF * bins), bins * MemoryLayout<Float>.size)
                 }
             }
@@ -773,16 +859,32 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         return dot.isFinite ? max(-1.0, min(1.0, dot)) : 0
     }
 
-    /// 融合质心与多模板最大值打分（返回明细供诊断展示）
+    /// 融合质心 + Top-2 多模板均值打分（压低陌生人撞单条离群模板的假阳性，同时保持机主多场景召回）
     static func scoreEmbeddingDetail(_ query: [Float], against profile: VoiceprintProfile) -> (fused: Float, centroid: Float, maxTemplate: Float) {
         guard profile.isValid, query.count == profile.embeddingDim else { return (0, 0, 0) }
         let centroidSim = cosineSimilarity(query, profile.centroid)
-        var maxTemplateSim = centroidSim
+        var top1: Float = -1.0
+        var top2: Float = -1.0
+        var validCount = 0
         for tpl in profile.templates {
+            guard tpl.embedding.count == profile.embeddingDim else { continue }
             let s = cosineSimilarity(query, tpl.embedding)
-            if s > maxTemplateSim { maxTemplateSim = s }
+            validCount += 1
+            if s >= top1 {
+                top2 = top1
+                top1 = s
+            } else if s > top2 {
+                top2 = s
+            }
         }
-        let fused = 0.55 * centroidSim + 0.45 * maxTemplateSim
+        let maxTemplateSim = validCount > 0 ? max(centroidSim, top1) : centroidSim
+        let fused: Float
+        if validCount >= 3 {
+            let top2Mean = 0.5 * (top1 + top2)
+            fused = 0.60 * centroidSim + 0.25 * top2Mean + 0.15 * top1
+        } else {
+            fused = 0.60 * centroidSim + 0.40 * maxTemplateSim
+        }
         return (fused, centroidSim, maxTemplateSim)
     }
 
@@ -842,6 +944,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private var readyBurstChunks: [Data] = []
     private var readyBurstNormLevel: Float = 0.1
     private var trailingSilenceChunks: Int = 0
+    private var onsetConsecutiveChunks: Int = 0
     private var chunksSinceLastVerify: Int = 0
     private var lastVerifiedTime: CFTimeInterval = 0
     private var idleNoiseFloorLevel: Float = 0.0022
@@ -854,15 +957,15 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private let onsetNormThresholdIdle: Float = 0.0050
     private let onsetNormThresholdDuringPlayback: Float = 0.036
     private let sustainNormThreshold: Float = 0.0030
-    /// 极速两阶段验证样本数（严格对应预热固定桶 T=36 / T=80）
-    private let stage1Samples16k: Int = 4800    // 0.30s -> T=36 快速放行
-    private let stage2Samples16k: Int = 10400   // 0.65s -> T=80 终判
-    /// 滚动滑动窗口上限（1.0s @ 16kHz = 16000 样本，始终保持最新鲜人声）
-    private let maxWindowSamples16k: Int = 16000
+    /// 精准对齐 Core ML 预热固定桶的两阶段样本数（消除 T=36 仅喂 28 帧 / T=80 仅喂 63 帧的欠采样精度损失）
+    private let stage1Samples16k: Int = 5760    // 0.36s -> ~35 真实帧贴合 T=36（高置信秒放行）
+    private let stage2Samples16k: Int = 12480   // 0.78s -> ~77 真实帧贴合 T=80（灰区精准终判）
+    /// 滚动滑动窗口上限（1.1s @ 16kHz = 17600 样本，始终保持最新鲜人声）
+    private let maxWindowSamples16k: Int = 17600
     /// 句首静音前导环形缓存（6 × 30ms = 180ms，避免吞掉开头清辅音并给 server_vad 提供干净前导静音）
     private let maxPreRollChunks: Int = 6
-    /// 预缓冲原始 PCM 切片上限（最多 40 片 ≈ 1.20s，覆盖 Stage 2 确认与前导静音）
-    private let maxPendingChunks: Int = 40
+    /// 预缓冲原始 PCM 切片上限（最多 46 片 ≈ 1.38s，完整覆盖前导静音 + 0.78s Stage 2 + 推理耗时）
+    private let maxPendingChunks: Int = 46
     /// 单次推理最大等待时间（超过后在非播报态自动降级放行，绝不让通话卡死或丢句）
     private let inferenceTimeoutSeconds: CFTimeInterval = 0.45
     /// 机主说完后透传尾静音切片数（15 × 30ms = 450ms，稳定触发 300ms server_vad 且快速收敛）
@@ -1020,6 +1123,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         pendingChunks.removeAll(keepingCapacity: true)
         readyBurstChunks.removeAll(keepingCapacity: true)
         trailingSilenceChunks = 0
+        onsetConsecutiveChunks = 0
         chunksSinceLastVerify = 0
         if didSignalSpeechDuckInTurn {
             didSignalSpeechDuckInTurn = false
@@ -1180,21 +1284,29 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         let sustainThresh: Float = aiSpeaking
             ? max(0.020, playLevel * 0.13)
             : adaptiveIdleSustain
-        let isOnsetSpeech = gateLevel >= onsetThresh
-        let isSustainedSpeech = gateLevel >= sustainThresh
+        let isSpeechLike = KaldiFbankExtractor.isSpeechLike16k(samples16kNow)
+        let isOnsetSpeech = gateLevel >= onsetThresh && isSpeechLike
+        let isSustainedSpeech = gateLevel >= sustainThresh && (isSpeechLike || gateLevel >= onsetThresh * 1.4)
         let withinGrace = !aiSpeaking && (lastVerifiedTime > 0) && ((now - lastVerifiedTime) <= curGrace)
-        let effectiveThreshold = withinGrace ? max(0.22, curThreshold - 0.07) : curThreshold
 
         switch state {
         case .gatedIdle:
-            guard isOnsetSpeech else {
-                // 安静环境不发送给 server_vad，同时维护 180ms pre-roll 环形缓冲防吞句首音节
+            if isOnsetSpeech {
+                onsetConsecutiveChunks += 1
+            } else {
+                onsetConsecutiveChunks = 0
+            }
+            // 防脉冲/关门/颠簸误唤醒：普通音量需连续 2 帧(60ms)人声起振，清晰近场强起振(>=2.2x门槛)立即第 1 帧进入
+            let strongClearOnset = isOnsetSpeech && (gateLevel >= onsetThresh * 2.2)
+            guard (onsetConsecutiveChunks >= 2) || strongClearOnset else {
+                // 安静/瞬态噪声环境不发送给 server_vad，同时维护 180ms pre-roll 环形缓冲防吞句首音节
                 preRollChunks.append(pcm16Chunk)
                 if preRollChunks.count > maxPreRollChunks {
                     preRollChunks.removeFirst(preRollChunks.count - maxPreRollChunks)
                 }
                 return []
             }
+            onsetConsecutiveChunks = 0
             state = .pendingVerify
             pendingStage = 0
             isInferenceInFlight = false
@@ -1273,11 +1385,12 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                             let burst = Self.mergeChunks(pendingChunks)
                             pendingChunks.removeAll(keepingCapacity: true)
                             return burst
-                        } else if speechWindow16k.count >= 2800 {
+                        } else if speechWindow16k.count >= 3200 {
                             dispatchAsyncVerifyLocked(
                                 samples: speechWindow16k,
                                 profile: prof,
-                                threshold: effectiveThreshold,
+                                baseThreshold: curThreshold,
+                                withinGrace: withinGrace,
                                 normLevel: normLevel,
                                 reason: .shortUtteranceEnd,
                                 duringPlayback: aiSpeaking,
@@ -1295,14 +1408,15 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 }
             }
 
-            // 极速两阶段验证：0.30s(T=36) 秒放行 -> 灰区 0.65s(T=80) 终判
+            // 标准两阶段级联验证：0.36s(T=36) 严格秒放行 / 灰区升 0.78s(T=80) 精准终判
             if !isInferenceInFlight {
                 if pendingStage == 0 && speechWindow16k.count >= stage1Samples16k {
                     pendingStage = 1
                     dispatchAsyncVerifyLocked(
                         samples: Array(speechWindow16k.prefix(stage1Samples16k)),
                         profile: prof,
-                        threshold: effectiveThreshold,
+                        baseThreshold: curThreshold,
+                        withinGrace: withinGrace,
                         normLevel: normLevel,
                         reason: .stage1Fast,
                         duringPlayback: aiSpeaking,
@@ -1313,7 +1427,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                     dispatchAsyncVerifyLocked(
                         samples: Array(speechWindow16k.suffix(stage2Samples16k)),
                         profile: prof,
-                        threshold: effectiveThreshold,
+                        baseThreshold: curThreshold,
+                        withinGrace: withinGrace,
                         normLevel: normLevel,
                         reason: .stage2Confirm,
                         duringPlayback: aiSpeaking,
@@ -1334,13 +1449,14 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 trailingSilenceChunks = 0
                 appendToSpeechWindow(samples16kNow)
                 chunksSinceLastVerify += 1
-                // 持续长句每 ~1.8s（60 切片）在后台 verifyQueue 轻量复核一次（T=80 预热桶，不触发 T=160 冷编译）
+                // 持续长句每 ~1.8s（60 切片）在后台 verifyQueue 轻量复核一次（T=80 预热桶）
                 if chunksSinceLastVerify >= 60 && !isInferenceInFlight && speechWindow16k.count >= stage2Samples16k {
                     chunksSinceLastVerify = 0
                     dispatchAsyncVerifyLocked(
                         samples: Array(speechWindow16k.suffix(stage2Samples16k)),
                         profile: prof,
-                        threshold: max(0.20, curThreshold - 0.12),
+                        baseThreshold: curThreshold,
+                        withinGrace: false,
                         normLevel: normLevel,
                         reason: .periodicPassRecheck
                     )
@@ -1393,16 +1509,14 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             trailingSilenceChunks = 0
             appendToSpeechWindow(samples16kNow)
             chunksSinceLastVerify += 1
-            // 拦截态下每 ~240ms（8 切片）用最新干净尾部窗口快速复核，机主开口可迅速切回
-            if chunksSinceLastVerify >= 8 && !isInferenceInFlight && speechWindow16k.count >= stage1Samples16k {
+            // 拦截态下每 ~180ms（6 切片）用最新 0.36s 干净尾部窗口快速复核，机主开口 ~380ms 即刻抢回（不再被前段他人 0.65s 尾窗拖慢）
+            if chunksSinceLastVerify >= 6 && !isInferenceInFlight && speechWindow16k.count >= stage1Samples16k {
                 chunksSinceLastVerify = 0
-                let winLen = (aiSpeaking || musicOnSpeaker)
-                    ? stage1Samples16k
-                    : (speechWindow16k.count >= stage2Samples16k ? stage2Samples16k : stage1Samples16k)
                 dispatchAsyncVerifyLocked(
-                    samples: Array(speechWindow16k.suffix(winLen)),
+                    samples: Array(speechWindow16k.suffix(stage1Samples16k)),
                     profile: prof,
-                    threshold: effectiveThreshold,
+                    baseThreshold: curThreshold,
+                    withinGrace: withinGrace,
                     normLevel: normLevel,
                     reason: .blockedSwitchCheck,
                     duringPlayback: aiSpeaking,
@@ -1416,7 +1530,8 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private func dispatchAsyncVerifyLocked(
         samples: [Float],
         profile: VoiceprintProfile,
-        threshold: Float,
+        baseThreshold: Float,
+        withinGrace: Bool,
         normLevel: Float,
         reason: VerifyReason,
         duringPlayback: Bool = false,
@@ -1432,12 +1547,20 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             guard let self else { return }
             let cleanSamples: [Float]
             if reason == .shortUtteranceEnd || reason == .stage2Confirm {
-                let stripped = KaldiFbankExtractor.stripSilence16k(samples, energyThreshold: 0.0025)
-                cleanSamples = stripped.count >= 3200 ? stripped : samples
+                // 实时链路已做 65Hz 高通，仅切除低能量尾静音避免稀释句级 CMVN
+                let stripped = KaldiFbankExtractor.stripSilence16k(samples, energyThreshold: 0.0025, applyHighPass: false)
+                cleanSamples = stripped.count >= 3600 ? stripped : samples
             } else {
                 cleanSamples = samples
             }
-            let emb = modelRef.extractEmbedding(samples16k: cleanSamples, preferFixedBucket: true)
+            let forcedMinBucket = (reason == .stage2Confirm || reason == .periodicPassRecheck)
+                ? SpeakerCAMPPModel.mediumBucketFrames
+                : 0
+            let emb = modelRef.extractEmbedding(
+                samples16k: cleanSamples,
+                preferFixedBucket: true,
+                minBucketFrames: forcedMinBucket
+            )
             let metrics = modelRef.latestMetrics
             let detail = emb.map { SpeakerCAMPPModel.scoreEmbeddingDetail($0, against: profile) }
 
@@ -1466,16 +1589,31 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             self.inferenceDispatchedAt = 0
             let now = CACurrentMediaTime()
 
-            // 补偿实时 VPIO + 短窗 + 外放音乐残余混响导致的轻微余弦衰减（仅非 AI 播报态生效，播报态仍执行严格全额阈值防回声）
-            let musicBonus: Float = (musicCoexistence && !duringPlayback && reason != .periodicPassRecheck) ? 0.05 : 0.0
+            // 标准非叠加级联阈值（杜绝旧版 宽限-0.07 + 音乐-0.05 + S1-0.04 叠加砸穿至 0.22 导致陌生人误唤醒）：
+            // - Stage 1（0.36s T=36）：高置信才秒放（默认 0.39，宽限 0.35，音乐 0.37），不确定落灰区等 Stage 2；
+            // - Stage 2 / 短句（0.78s T=80）：精准终判（默认 0.36，宽限/音乐最高仅单次补偿 0.04/0.03，绝不双倍叠加）；
+            // - 拦截恢复（0.36s T=36）：严格略高于基准（默认 0.38）保证旁人混不进来，同时 180ms 频率让机主秒切回。
+            let contextBonus: Float = {
+                guard !duringPlayback && reason != .periodicPassRecheck else { return 0.0 }
+                let graceB: Float = withinGrace ? 0.04 : 0.0
+                let musicB: Float = musicCoexistence ? 0.03 : 0.0
+                return max(graceB, musicB)
+            }()
             let passThreshold: Float = {
-                if duringPlayback || reason == .periodicPassRecheck {
-                    return threshold
+                if duringPlayback {
+                    return min(0.68, baseThreshold + 0.02)
                 }
                 switch reason {
-                case .stage1Fast: return max(0.22, threshold - 0.04 - musicBonus)
-                case .stage2Confirm, .shortUtteranceEnd, .blockedSwitchCheck: return max(0.22, threshold - 0.03 - musicBonus)
-                case .periodicPassRecheck: return threshold
+                case .stage1Fast:
+                    let s1Bonus: Float = withinGrace ? 0.04 : (musicCoexistence ? 0.02 : 0.0)
+                    return min(0.65, max(0.32, baseThreshold + 0.03 - s1Bonus))
+                case .stage2Confirm, .shortUtteranceEnd:
+                    return max(0.28, baseThreshold - contextBonus)
+                case .blockedSwitchCheck:
+                    let recBonus: Float = musicCoexistence ? 0.02 : 0.0
+                    return min(0.65, max(0.33, baseThreshold + 0.02 - recBonus))
+                case .periodicPassRecheck:
+                    return max(0.26, baseThreshold - 0.08)
                 }
             }()
 
@@ -1502,15 +1640,16 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                             fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
                             threshold: passThreshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
                         )
-                    } else if reason == .stage1Fast && s >= max(0.14, passThreshold - 0.14) {
-                        // Stage 1（0.30s）落在灰区：
+                    } else if reason == .stage1Fast && s >= max(0.18, passThreshold - 0.17) {
+                        // Stage 1（0.36s）落在灰区：
                         // 若用户在推理期间已说完停顿（pendingUtteranceEnded），立刻用完整已累积窗口触发短句终判，绝不干等 Stage 2 挂死！
                         if self.pendingUtteranceEnded {
                             if self.speechWindow16k.count >= samples.count + 800 {
                                 self.dispatchAsyncVerifyLocked(
                                     samples: self.speechWindow16k,
                                     profile: profile,
-                                    threshold: threshold,
+                                    baseThreshold: baseThreshold,
+                                    withinGrace: withinGrace,
                                     normLevel: normLevel,
                                     reason: .shortUtteranceEnd,
                                     duringPlayback: duringPlayback,
@@ -1525,7 +1664,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                                 )
                             }
                         }
-                        // 用户仍在继续说话：保留全部 pendingChunks 等 Stage 2（0.65s）终判
+                        // 用户仍在继续说话：保留全部 pendingChunks 等 Stage 2（0.78s）终判
                         break
                     } else {
                         if reason == .shortUtteranceEnd || self.pendingUtteranceEnded {
@@ -1976,8 +2115,9 @@ final class SpeakerVerificationManager: ObservableObject {
         let engine = self.inferenceEngine
 
         Task.detached(priority: .userInitiated) { [weak self] in
-            let voiced = KaldiFbankExtractor.stripSilence16k(raw16k, energyThreshold: 0.0025)
-            let targetSamples = voiced.count >= 4800 ? voiced : raw16k
+            let hp = KaldiFbankExtractor.highPass65Hz16k(raw16k)
+            let voiced = KaldiFbankExtractor.stripSilence16k(hp, energyThreshold: 0.0025, applyHighPass: false)
+            let targetSamples = voiced.count >= 4800 ? voiced : hp
             guard targetSamples.count >= 4000,
                   let emb = engine.extractEmbedding(samples16k: targetSamples) else {
                 await MainActor.run { [weak self] in
@@ -2207,7 +2347,7 @@ final class SpeakerVerificationManager: ObservableObject {
         }
     }
 
-    /// 合并多模板并计算 L2 归一化质心向量，安全写入 Keychain
+    /// 合并多模板并按「有效时长 × 类内一致性」质量加权计算 L2 归一化质心向量，自动抑制单句噪声/离群录音污染，安全写入 Keychain
     @discardableResult
     func saveDraftEnrollment(enableAfterSave: Bool = true) -> Bool {
         let sortedTemplates = draftTemplates.values.sorted { $0.phraseIndex < $1.phraseIndex }
@@ -2215,14 +2355,28 @@ final class SpeakerVerificationManager: ObservableObject {
             enrollmentStatusMessage = "请至少完成 3 句声纹录入后再保存"
             return false
         }
-        var sum = [Float](repeating: 0, count: SpeakerCAMPPModel.embeddingDim)
+        let dim = SpeakerCAMPPModel.embeddingDim
+        var rawSum = [Float](repeating: 0, count: dim)
         for tpl in sortedTemplates {
-            guard tpl.embedding.count == SpeakerCAMPPModel.embeddingDim else { continue }
-            for i in 0..<SpeakerCAMPPModel.embeddingDim {
-                sum[i] += tpl.embedding[i]
+            guard tpl.embedding.count == dim else { continue }
+            for i in 0..<dim { rawSum[i] += tpl.embedding[i] }
+        }
+        guard let initialCentroid = SpeakerCAMPPModel.l2Normalize(rawSum) else {
+            enrollmentStatusMessage = "声纹质心归一化失败，请重新录制"
+            return false
+        }
+        // 二次质量加权质心：高一致性长句赋予更高权重，自动弱化单条低质量/背景噪声录音对质心的拉偏
+        var weightedSum = [Float](repeating: 0, count: dim)
+        for tpl in sortedTemplates {
+            guard tpl.embedding.count == dim else { continue }
+            let consistency = max(0.35, min(1.0, SpeakerCAMPPModel.cosineSimilarity(tpl.embedding, initialCentroid)))
+            let durWeight = Float(min(1.30, max(0.75, sqrt(max(0.5, tpl.durationSeconds) / 2.5))))
+            let w = consistency * consistency * durWeight
+            for i in 0..<dim {
+                weightedSum[i] += tpl.embedding[i] * w
             }
         }
-        guard let centroid = SpeakerCAMPPModel.l2Normalize(sum) else {
+        guard let centroid = SpeakerCAMPPModel.l2Normalize(weightedSum) else {
             enrollmentStatusMessage = "声纹质心归一化失败，请重新录制"
             return false
         }
@@ -2292,8 +2446,9 @@ final class SpeakerVerificationManager: ObservableObject {
         let engine = self.inferenceEngine
 
         Task.detached(priority: .userInitiated) { [weak self] in
-            let voiced = KaldiFbankExtractor.stripSilence16k(raw16k)
-            let targetSamples = voiced.count >= 7680 ? voiced : raw16k
+            let hp = KaldiFbankExtractor.highPass65Hz16k(raw16k)
+            let voiced = KaldiFbankExtractor.stripSilence16k(hp, applyHighPass: false)
+            let targetSamples = voiced.count >= 7680 ? voiced : hp
             guard targetSamples.count >= 6400,
                   let emb = engine.extractEmbedding(samples16k: targetSamples) else {
                 await MainActor.run { [weak self] in

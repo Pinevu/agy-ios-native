@@ -873,7 +873,7 @@ struct VoiceSettingsSheet: View {
             } header: {
                 Text("门禁开关与阈值")
             } footer: {
-                Text("3D-Speaker CAM++ 官方参考阈值 0.33；日常推荐标准 0.36（机主短句通常 0.40~0.80，旁人通常低于 0.25）。")
+                Text("3D-Speaker CAM++ 官方参考阈值 0.33；日常推荐标准 0.36（新版采用两阶段级联门控 + 65Hz 抗车噪高通 + Top-2 融合打分：0.36s 高置信秒放行，灰区 0.78s 精准终判，杜绝叠加降阈误唤醒）。")
             }
 
             Section {
