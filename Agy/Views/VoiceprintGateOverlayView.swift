@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 敏感功能与唤醒声纹门禁认证层（挂在独立顶层 UIWindow，跨越任意 Sheet / 全屏通话界面生效；
-/// 支持端侧 CAM++ 声纹验证，验证失败或通话中可一键切换 Face ID / Touch ID / 设备密码备用验证）
+/// 支持端侧 ERes2NetV2 声纹验证，验证失败或通话中可一键切换 Face ID / Touch ID / 设备密码备用验证）
 struct VoiceprintGateOverlayView: View {
     @ObservedObject var speakerVerify: SpeakerVerificationManager
     @ObservedObject var appLock: AppLockManager

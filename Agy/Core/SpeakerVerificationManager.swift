@@ -8,10 +8,10 @@ import UIKit
 // MARK: - 声纹门禁配置与注册模板模型（安全存入 Keychain）
 
 struct SpeakerVerificationConfig: Codable, Equatable {
-    var schemaVersion: Int? = 5
+    var schemaVersion: Int? = 6
     var enabled: Bool = false
-    /// 余弦相似度通过阈值（3D-Speaker CAM++ 官方通用参考 0.33，实时短句推荐 0.30~0.44，默认 0.36）
-    var threshold: Double = 0.36
+    /// 余弦相似度通过阈值（3D-Speaker ERes2NetV2 实测校准：标准默认 0.38，宽松 0.32，严格 0.48）
+    var threshold: Double = 0.38
     /// 机主刚验证通过后的短词续话宽限期（秒），AI 播报期间自动暂停扣减，避免“对/好的/继续”等短回复被误拒
     var graceWindowSeconds: Double = 12.0
     /// 声纹门禁开启时保护敏感功能入口（设置、账户信息、环境变量、远程终端、记忆与设定）
@@ -27,7 +27,7 @@ struct SpeakerVerificationConfig: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
-        threshold = try c.decodeIfPresent(Double.self, forKey: .threshold) ?? 0.36
+        threshold = try c.decodeIfPresent(Double.self, forKey: .threshold) ?? 0.38
         graceWindowSeconds = try c.decodeIfPresent(Double.self, forKey: .graceWindowSeconds) ?? 12.0
         protectSensitiveAccess = try c.decodeIfPresent(Bool.self, forKey: .protectSensitiveAccess) ?? true
         requireVerificationOnWake = try c.decodeIfPresent(Bool.self, forKey: .requireVerificationOnWake) ?? false
@@ -104,9 +104,13 @@ struct VoiceprintTemplate: Codable, Identifiable, Equatable {
 }
 
 struct VoiceprintProfile: Codable, Equatable {
-    /// v3: CPU FP32 精确推理 + .videoChat 远场免提对齐信道；v2 为旧版 .voiceChat 近场信道；v1 为旧版 ANE
-    var version: Int = 3
-    var modelId: String = "3dspeaker_campplus_zh_en_16k_cpu_fp32"
+    static let currentVersion: Int = 4
+    static let currentModelId: String = "3dspeaker_eres2netv2_zh_16k_mixed_fp16"
+
+    /// v4: 3D-Speaker ERes2NetV2 (17.9M, 200k 中文说话人, mixed FP16/FP32 CoreML) + .videoChat 远场对齐信道；
+    /// v1~v3 为旧版 CAM++ 向量空间，与 ERes2NetV2 向量不兼容，升级后自动安全降级提示重录
+    var version: Int = VoiceprintProfile.currentVersion
+    var modelId: String = VoiceprintProfile.currentModelId
     var embeddingDim: Int = 192
     var templates: [VoiceprintTemplate]
     var centroid: [Float]
@@ -115,6 +119,10 @@ struct VoiceprintProfile: Codable, Equatable {
 
     var isValid: Bool {
         !templates.isEmpty && centroid.count == embeddingDim && embeddingDim > 0
+    }
+
+    var isModelCompatible: Bool {
+        isValid && version >= Self.currentVersion && modelId == Self.currentModelId
     }
 }
 
@@ -493,7 +501,7 @@ final class KaldiFbankExtractor: @unchecked Sendable {
     }
 }
 
-// MARK: - 3D-Speaker CAM++ Core ML 推理引擎（FP16，固定分桶 + 预分配复用 + 真正预热，输出 192 维 L2 归一化嵌入向量）
+// MARK: - 3D-Speaker ERes2NetV2 Core ML 推理引擎（17.9M，mixed FP16/FP32，固定 8 帧对齐分桶 + 自动 ANE/GPU 健康自检回退 CPU，输出 192 维 L2 归一化嵌入向量）
 
 struct SpeakerInferenceMetrics: Equatable {
     var coldLoadMs: Double = 0
@@ -502,14 +510,18 @@ struct SpeakerInferenceMetrics: Equatable {
     var lastInferenceMs: Double = 0
     var lastBucketFrames: Int = 0
     var totalInferences: Int = 0
+    var computeUnitLabel: String = "ANE/GPU 混合精度"
 }
 
-final class SpeakerCAMPPModel: @unchecked Sendable {
+typealias SpeakerCAMPPModel = SpeakerEmbeddingModel
+
+final class SpeakerEmbeddingModel: @unchecked Sendable {
+    static let modelResourceName = "SpeakerERes2NetV2"
     static let embeddingDim = 192
-    /// 固定形状分桶：消除 1281 层动态 RangeDim 每次新帧长触发 Espresso/ANE 重新规划编译
-    static let fastBucketFrames = 36      // ~375ms 实时门禁首包快速判定
+    /// 固定形状分桶（均为 ERes2NetV2 8x 下采样整倍数）：消除动态形状重规划编译开销
+    static let fastBucketFrames = 40      // ~415ms 实时门禁首包快速判定
     static let mediumBucketFrames = 80    // ~815ms 实时复核 / 现场测试
-    static let fullBucketFrames = 160     // ~1.615s 与 model.espresso.shape 默认编译形状一致，用于注册长句
+    static let fullBucketFrames = 160     // ~1.615s 注册长句高质量窗口
     static let maxWindowFrames = 160
     static let windowHopFrames = 80
 
@@ -530,7 +542,7 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         return mlModel != nil && isWarmedUp
     }
 
-    /// 实时快速桶（T=36）是否已完成预热；冷启动尚未就绪时门禁可安全降级直通，避免卡顿或丢句
+    /// 实时快速桶（T=40）是否已完成预热；冷启动尚未就绪时门禁可安全降级直通，避免卡顿或丢句
     var isFastBucketReady: Bool {
         loadLock.lock()
         defer { loadLock.unlock() }
@@ -549,7 +561,38 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         return metrics
     }
 
-    /// 仅加载模型实例（线程安全单次加载）
+    /// 数值自检探针：验证给定 MLModel 在合成非零 Fbank 上输出 192 维有限且非零向量，防止任何极端硬件/OS 版本在 ANE/GPU 上吐出 NaN
+    private static func probeModelHealth(_ model: MLModel) -> Bool {
+        do {
+            let frames = Self.fastBucketFrames
+            let bins = KaldiFbankExtractor.numMelBins
+            let multi = try MLMultiArray(shape: [1, NSNumber(value: frames), NSNumber(value: bins)], dataType: .float32)
+            let ptr = multi.dataPointer.assumingMemoryBound(to: Float.self)
+            for i in 0..<(frames * bins) {
+                ptr[i] = sinf(Float(i) * 0.031) * 1.5
+            }
+            let out = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: [
+                "fbank": MLFeatureValue(multiArray: multi)
+            ]))
+            guard let arr = out.featureValue(for: "embedding")?.multiArrayValue,
+                  arr.count >= Self.embeddingDim else {
+                return false
+            }
+            var sumSq: Float = 0
+            for i in 0..<Self.embeddingDim {
+                let v = arr[i].floatValue
+                if !v.isFinite { return false }
+                sumSq += v * v
+            }
+            return sumSq.isFinite && sumSq > 0.25
+        } catch {
+            return false
+        }
+    }
+
+    /// 仅加载模型实例（线程安全单次加载）：
+    /// ERes2NetV2 激活天然受 Hardtanh(0, 20) 有界保护，且转换时所有 Norm/TSTP/L2Norm 均锁定 FP32；
+    /// 优先启用 .all（真机 ANE + GPU 硬件加速），启动时执行单次数值健康自检，若任何异常则自动无感回退 .cpuOnly。
     @discardableResult
     func preloadIfNeeded() -> Bool {
         loadLock.lock()
@@ -563,16 +606,28 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         do {
             let t0 = CACurrentMediaTime()
             let url = try resolveCompiledModelURL()
-            let cfg = MLModelConfiguration()
-            // 强制使用 .cpuOnly（Apple AMX IEEE-754 FP32）：彻底规避实体 iPhone 硬件 ANE FP16 对 1281 层 CAM++
-            // 中 clip_0(FLT_MAX)/Dense-TDNN 激活溢出与精度塌陷，且在后台异步队列中热推理仅 ~18-29ms、零 GPU 争抢
-            cfg.computeUnits = .cpuOnly
-            let loaded = try MLModel(contentsOf: url, configuration: cfg)
+
+            var chosenModel: MLModel?
+            var unitLabel = "ANE/GPU 混合精度"
+
+            let allCfg = MLModelConfiguration()
+            allCfg.computeUnits = .all
+            if let accel = try? MLModel(contentsOf: url, configuration: allCfg),
+               Self.probeModelHealth(accel) {
+                chosenModel = accel
+            } else {
+                let cpuCfg = MLModelConfiguration()
+                cpuCfg.computeUnits = .cpuOnly
+                chosenModel = try MLModel(contentsOf: url, configuration: cpuCfg)
+                unitLabel = "CPU FP32"
+            }
+
             let loadMs = (CACurrentMediaTime() - t0) * 1000.0
-            self.mlModel = loaded
+            self.mlModel = chosenModel
             self.loadError = nil
             inferenceLock.lock()
             self.metrics.coldLoadMs = loadMs
+            self.metrics.computeUnitLabel = unitLabel
             inferenceLock.unlock()
             return true
         } catch {
@@ -581,7 +636,7 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         }
     }
 
-    /// 轻量快速预热：仅预热实时门禁使用的 T=36 与 T=80 固定桶（T=36 完成后立刻放行快桶标志），
+    /// 轻量快速预热：仅预热实时门禁使用的 T=40 与 T=80 固定桶（T=40 完成后立刻放行快桶标志），
     /// 不再阻塞预热耗时的 T=160 长句桶，显著降低冷启动锁争用与首句延迟
     @discardableResult
     func preloadAndWarmup() -> Bool {
@@ -594,14 +649,14 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
         if alreadyWarmed { return true }
 
         let t0 = CACurrentMediaTime()
-        let dummy36 = [Float](repeating: 0, count: Self.fastBucketFrames * KaldiFbankExtractor.numMelBins)
-        _ = runInferenceOnBucket(dummy36, bucketFrames: Self.fastBucketFrames, recordMetrics: false)
+        let dummyFast = [Float](repeating: 0, count: Self.fastBucketFrames * KaldiFbankExtractor.numMelBins)
+        _ = runInferenceOnBucket(dummyFast, bucketFrames: Self.fastBucketFrames, recordMetrics: false)
         loadLock.lock()
         self.isFastBucketWarmed = true
         loadLock.unlock()
 
-        let dummy80 = [Float](repeating: 0, count: Self.mediumBucketFrames * KaldiFbankExtractor.numMelBins)
-        _ = runInferenceOnBucket(dummy80, bucketFrames: Self.mediumBucketFrames, recordMetrics: false)
+        let dummyMed = [Float](repeating: 0, count: Self.mediumBucketFrames * KaldiFbankExtractor.numMelBins)
+        _ = runInferenceOnBucket(dummyMed, bucketFrames: Self.mediumBucketFrames, recordMetrics: false)
         let warmMs = (CACurrentMediaTime() - t0) * 1000.0
 
         loadLock.lock()
@@ -616,17 +671,18 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
 
     private func resolveCompiledModelURL() throws -> URL {
         // 优先加载 Xcode 编译期生成的 .mlmodelc
-        if let compiled = Bundle.main.url(forResource: "SpeakerCAMPP", withExtension: "mlmodelc") {
+        if let compiled = Bundle.main.url(forResource: Self.modelResourceName, withExtension: "mlmodelc") {
             return compiled
         }
-        // 兜底：若打包为原始 .mlmodel 则本地编译并缓存至 Caches
+        // 兜底：若打包为原始 .mlpackage / .mlmodel 则本地编译并缓存至 Caches
         let fm = FileManager.default
         if let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            let cached = cacheDir.appendingPathComponent("SpeakerCAMPP.mlmodelc", isDirectory: true)
+            let cached = cacheDir.appendingPathComponent("\(Self.modelResourceName).mlmodelc", isDirectory: true)
             if fm.fileExists(atPath: cached.path) {
                 return cached
             }
-            if let raw = Bundle.main.url(forResource: "SpeakerCAMPP", withExtension: "mlmodel") {
+            if let raw = Bundle.main.url(forResource: Self.modelResourceName, withExtension: "mlpackage")
+                ?? Bundle.main.url(forResource: Self.modelResourceName, withExtension: "mlmodel") {
                 let tempCompiled = try MLModel.compileModel(at: raw)
                 try? fm.removeItem(at: cached)
                 try? fm.copyItem(at: tempCompiled, to: cached)
@@ -634,9 +690,9 @@ final class SpeakerCAMPPModel: @unchecked Sendable {
             }
         }
         throw NSError(
-            domain: "SpeakerCAMPPModel",
+            domain: "SpeakerEmbeddingModel",
             code: -1,
-            userInfo: [NSLocalizedDescriptionKey: "未找到内置声纹模型 SpeakerCAMPP"]
+            userInfo: [NSLocalizedDescriptionKey: "未找到内置声纹模型 \(Self.modelResourceName)"]
         )
     }
 
@@ -957,17 +1013,17 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     private let onsetNormThresholdIdle: Float = 0.0050
     private let onsetNormThresholdDuringPlayback: Float = 0.036
     private let sustainNormThreshold: Float = 0.0030
-    /// 精准对齐 Core ML 预热固定桶的两阶段样本数（消除 T=36 仅喂 28 帧 / T=80 仅喂 63 帧的欠采样精度损失）
-    private let stage1Samples16k: Int = 5760    // 0.36s -> ~35 真实帧贴合 T=36（高置信秒放行）
-    private let stage2Samples16k: Int = 12480   // 0.78s -> ~77 真实帧贴合 T=80（灰区精准终判）
+    /// 精准对齐 ERes2NetV2 预热 8 帧整数倍固定桶的两阶段样本数
+    private let stage1Samples16k: Int = 6400    // 0.40s -> ~39 真实帧贴合 T=40（高置信秒放行）
+    private let stage2Samples16k: Int = 12800   // 0.80s -> ~78 真实帧贴合 T=80（灰区精准终判）
     /// 滚动滑动窗口上限（1.1s @ 16kHz = 17600 样本，始终保持最新鲜人声）
     private let maxWindowSamples16k: Int = 17600
     /// 句首静音前导环形缓存（6 × 30ms = 180ms，避免吞掉开头清辅音并给 server_vad 提供干净前导静音）
     private let maxPreRollChunks: Int = 6
-    /// 预缓冲原始 PCM 切片上限（最多 46 片 ≈ 1.38s，完整覆盖前导静音 + 0.78s Stage 2 + 推理耗时）
-    private let maxPendingChunks: Int = 46
+    /// 预缓冲原始 PCM 切片上限（最多 52 片 ≈ 1.56s，完整覆盖前导静音 + 0.80s Stage 2 + 推理耗时）
+    private let maxPendingChunks: Int = 52
     /// 单次推理最大等待时间（超过后在非播报态自动降级放行，绝不让通话卡死或丢句）
-    private let inferenceTimeoutSeconds: CFTimeInterval = 0.45
+    private let inferenceTimeoutSeconds: CFTimeInterval = 0.65
     /// 机主说完后透传尾静音切片数（15 × 30ms = 450ms，稳定触发 300ms server_vad 且快速收敛）
     private let trailingSilencePassLimit: Int = 15
     /// 拦截他人声音后的静音复位切片数（6 × 30ms = 180ms）
@@ -985,7 +1041,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
 
     var isEffectivelyEnabled: Bool {
         configLock.lock()
-        let active = self.enabled && (self.profile?.isValid == true)
+        let active = self.enabled && (self.profile?.isModelCompatible == true)
         configLock.unlock()
         return active
     }
@@ -1001,7 +1057,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
 
     func configure(enabled: Bool, threshold: Double, graceWindowSeconds: Double, profile: VoiceprintProfile?) {
         configLock.lock()
-        self.enabled = enabled && (profile?.isValid == true)
+        self.enabled = enabled && (profile?.isModelCompatible == true)
         self.threshold = Float(max(0.20, min(0.80, threshold)))
         self.graceWindowSeconds = max(0, min(15, graceWindowSeconds))
         self.profile = profile
@@ -1174,7 +1230,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
         let musicOnSpeaker = self.bgMusicOnSpeaker
         configLock.unlock()
 
-        guard isGateActive, let prof = curProfile, prof.isValid else {
+        guard isGateActive, let prof = curProfile, prof.isModelCompatible else {
             return [pcm16Chunk]
         }
 
@@ -1589,10 +1645,10 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             self.inferenceDispatchedAt = 0
             let now = CACurrentMediaTime()
 
-            // 标准非叠加级联阈值（杜绝旧版 宽限-0.07 + 音乐-0.05 + S1-0.04 叠加砸穿至 0.22 导致陌生人误唤醒）：
-            // - Stage 1（0.36s T=36）：高置信才秒放（默认 0.39，宽限 0.35，音乐 0.37），不确定落灰区等 Stage 2；
-            // - Stage 2 / 短句（0.78s T=80）：精准终判（默认 0.36，宽限/音乐最高仅单次补偿 0.04/0.03，绝不双倍叠加）；
-            // - 拦截恢复（0.36s T=36）：严格略高于基准（默认 0.38）保证旁人混不进来，同时 180ms 频率让机主秒切回。
+            // ERes2NetV2 实测校准的非叠加级联阈值（默认基准 0.38）：
+            // - Stage 1（0.40s T=40）：高置信才秒放（默认 0.43，宽限 0.39，音乐 0.41），灰区 [0.25, 0.43) 等 Stage 2；
+            // - Stage 2 / 短句（0.80s T=80）：精准终判（默认 0.38，宽限/音乐最高单次补偿 0.04/0.03，绝不双倍叠加）；
+            // - 拦截恢复（0.40s T=40）：严格略高于基准（默认 0.41）保证旁人混不进来，同时 180ms 频率让机主秒切回。
             let contextBonus: Float = {
                 guard !duringPlayback && reason != .periodicPassRecheck else { return 0.0 }
                 let graceB: Float = withinGrace ? 0.04 : 0.0
@@ -1601,17 +1657,17 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             }()
             let passThreshold: Float = {
                 if duringPlayback {
-                    return min(0.68, baseThreshold + 0.02)
+                    return min(0.68, baseThreshold + 0.03)
                 }
                 switch reason {
                 case .stage1Fast:
                     let s1Bonus: Float = withinGrace ? 0.04 : (musicCoexistence ? 0.02 : 0.0)
-                    return min(0.65, max(0.32, baseThreshold + 0.03 - s1Bonus))
+                    return min(0.66, max(0.32, baseThreshold + 0.05 - s1Bonus))
                 case .stage2Confirm, .shortUtteranceEnd:
                     return max(0.28, baseThreshold - contextBonus)
                 case .blockedSwitchCheck:
                     let recBonus: Float = musicCoexistence ? 0.02 : 0.0
-                    return min(0.65, max(0.33, baseThreshold + 0.02 - recBonus))
+                    return min(0.66, max(0.34, baseThreshold + 0.03 - recBonus))
                 case .periodicPassRecheck:
                     return max(0.26, baseThreshold - 0.08)
                 }
@@ -1640,7 +1696,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                             fusedScore: d.fused, centroidScore: d.centroid, maxTemplateScore: d.maxTemplate,
                             threshold: passThreshold, bucketFrames: metrics.lastBucketFrames, inferMs: metrics.lastInferenceMs
                         )
-                    } else if reason == .stage1Fast && s >= max(0.18, passThreshold - 0.17) {
+                    } else if reason == .stage1Fast && s >= max(0.18, passThreshold - 0.18) {
                         // Stage 1（0.36s）落在灰区：
                         // 若用户在推理期间已说完停顿（pendingUtteranceEnded），立刻用完整已累积窗口触发短句终判，绝不干等 Stage 2 挂死！
                         if self.pendingUtteranceEnded {
@@ -1846,19 +1902,18 @@ final class SpeakerVerificationManager: ObservableObject {
     private var recordingTimer: Timer?
     private var recordingStartedAt: Date?
 
+    /// 旧版模型（CAM++ v1~v3）模板与新版 ERes2NetV2（v4）向量空间不兼容，升级后自动安全暂关门禁并提示重录
     var isLegacyProfileVersion: Bool {
         guard let p = profile, p.isValid else { return false }
-        return p.version < 2
+        return !p.isModelCompatible
     }
 
-    /// 旧版 v2（.voiceChat 近场听筒频响）模板：仍可正常使用（绝不强制清空），外放免提远场建议有空重录以对齐 .videoChat 信道
     var isPreFarFieldProfileVersion: Bool {
-        guard let p = profile, p.isValid else { return false }
-        return p.version == 2
+        false
     }
 
     var isEnrolled: Bool {
-        profile?.isValid == true
+        profile?.isModelCompatible == true
     }
 
     var isEffectivelyActive: Bool {
@@ -1898,6 +1953,14 @@ final class SpeakerVerificationManager: ObservableObject {
                 decoded.schemaVersion = 5
                 migrated = true
             }
+            if (decoded.schemaVersion ?? 5) < 6 {
+                // 升级至 ERes2NetV2：若仍为旧版 CAM++ 默认阈值 0.36，同步校准至 ERes2NetV2 默认 0.38
+                if abs(decoded.threshold - 0.36) < 0.005 {
+                    decoded.threshold = 0.38
+                }
+                decoded.schemaVersion = 6
+                migrated = true
+            }
             self.config = decoded
             if migrated, let encoded = try? JSONEncoder().encode(decoded) {
                 UserDefaults.standard.set(encoded, forKey: Self.configDefaultsKey)
@@ -1913,9 +1976,12 @@ final class SpeakerVerificationManager: ObservableObject {
             self.profile = saved
         }
 
-        // 若无已注册声纹，自动关闭开关避免误锁
-        if self.profile == nil && self.config.enabled {
+        // 若无已注册声纹，或本地仅有旧版 CAM++（不兼容 ERes2NetV2）模板，自动关闭开关避免误锁机主
+        if (self.profile == nil || self.profile?.isModelCompatible != true) && self.config.enabled {
             self.config.enabled = false
+            if let encoded = try? JSONEncoder().encode(self.config) {
+                UserDefaults.standard.set(encoded, forKey: Self.configDefaultsKey)
+            }
         }
 
         self.realtimeGate.onVerificationEvent = { [weak self] log, metrics in
@@ -2106,8 +2172,8 @@ final class SpeakerVerificationManager: ObservableObject {
         let raw16k = stopCaptureEngine()
         isRecordingGateVerify = false
         guard let expectedRequestId, sensitiveGateRequest?.id == expectedRequestId else { return }
-        guard let prof = profile, prof.isValid else {
-            gateVerifyResult = (false, 0, "未找到有效机主声纹，请使用备用验证")
+        guard let prof = profile, prof.isModelCompatible else {
+            gateVerifyResult = (false, 0, "未找到兼容新版 ERes2NetV2 的机主声纹，请使用备用验证并重录声纹")
             return
         }
         let thresh = Float(config.threshold)
@@ -2437,8 +2503,8 @@ final class SpeakerVerificationManager: ObservableObject {
         guard isRecordingLiveTest else { return }
         let raw16k = stopCaptureEngine()
         isRecordingLiveTest = false
-        guard let prof = profile, prof.isValid else {
-            liveTestResult = (false, 0, "未找到已保存的机主声纹")
+        guard let prof = profile, prof.isModelCompatible else {
+            liveTestResult = (false, 0, "请先使用新版 ERes2NetV2 模型重新录制并保存声纹")
             return
         }
         let thresh = Float(config.threshold)

@@ -626,7 +626,7 @@ struct VoiceSettingsSheet: View {
             } header: {
                 Text("端侧声纹安全")
             } footer: {
-                Text("基于内置 3D-Speaker CAM++ Core ML 模型完全在本地运行，关闭时与普通实时语音行为完全一致。")
+                Text("基于内置 3D-Speaker ERes2NetV2 Core ML 大模型完全在本地运行，关闭时与普通实时语音行为完全一致。")
             }
 
             Section("连通性实测") {
@@ -700,20 +700,20 @@ struct VoiceSettingsSheet: View {
         }
     }
 
-    // MARK: - Tab 3: 端侧声纹门禁（3D-Speaker CAM++ FP16 Core ML + Keychain 多模板注册）
+    // MARK: - Tab 3: 端侧声纹门禁（3D-Speaker ERes2NetV2 Core ML + Keychain 多模板注册）
 
     private var voiceprintTelemetrySummary: String {
         let m = speakerVerify.inferenceMetrics
         if m.totalInferences > 0 {
             return String(
-                format: "已预热 · 热推理 %.1f ms（Fbank %.1f ms · 桶 T=%d）· 音频绝不上传",
-                m.lastInferenceMs, m.lastFbankMs, m.lastBucketFrames
+                format: "%@ · 热推理 %.1f ms（Fbank %.1f ms · 桶 T=%d）· 音频绝不上传",
+                m.computeUnitLabel, m.lastInferenceMs, m.lastFbankMs, m.lastBucketFrames
             )
         }
         if speakerVerify.isModelReady && (m.coldLoadMs > 0 || m.warmupMs > 0) {
             return String(
-                format: "已预热就绪（加载 %.0f ms + 预热 %.0f ms）· 异步门禁零阻塞",
-                m.coldLoadMs, m.warmupMs
+                format: "%@ 已预热（加载 %.0f ms + 预热 %.0f ms）· 异步门禁零阻塞",
+                m.computeUnitLabel, m.coldLoadMs, m.warmupMs
             )
         }
         return "16 kHz / 80维 Log-Mel Fbank + CMVN · 音频与声纹绝不上传"
@@ -814,7 +814,7 @@ struct VoiceSettingsSheet: View {
                         step: 0.02
                     )
                     HStack(spacing: 8) {
-                        ForEach([(0.30, "宽松 0.30"), (0.36, "标准 0.36"), (0.44, "严格 0.44")], id: \.0) { preset in
+                        ForEach([(0.32, "宽松 0.32"), (0.38, "标准 0.38"), (0.48, "严格 0.48")], id: \.0) { preset in
                             let val = preset.0
                             let title = preset.1
                             let selected = abs(speakerVerify.config.threshold - val) < 0.015
@@ -840,20 +840,9 @@ struct VoiceSettingsSheet: View {
                             .font(.system(size: 13))
                             .foregroundStyle(Color.orange)
                             .padding(.top, 1)
-                        Text("检测到旧版硬件 ANE 录制的声纹模板。新版已切换为高精度 CPU FP32 推理引擎，请务必在下方重新录制 3~5 句并保存以获得准确识别。")
+                        Text("声纹引擎已升级至 3D-Speaker ERes2NetV2（20万中文说话人大模型），旧版 CAM++ 声纹向量不兼容。为防误锁已自动暂关门禁，请在下方重新录制 3~5 句并保存即可恢复。")
                             .font(.system(size: 12))
                             .foregroundStyle(Color.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } else if speakerVerify.isPreFarFieldProfileVersion {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(appearance.accent)
-                            .padding(.top, 1)
-                        Text("当前声纹为旧版近场模式（v2）录制，仍可继续使用；若在外放免提或离手机稍远时偶发误拒，建议在下方重新录制 3~5 句以对齐新版远场声学信道（v3）。")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -863,7 +852,7 @@ struct VoiceSettingsSheet: View {
                         .font(.system(size: 13))
                         .foregroundStyle(speakerVerify.isModelReady ? Color.green : Color.secondary)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("端侧模型：3D-Speaker CAM++ (CPU FP32 · 192维)")
+                        Text("端侧模型：3D-Speaker ERes2NetV2 (17.9M · 192维)")
                             .font(.system(size: 12.5, weight: .medium))
                         Text(speakerVerify.modelLoadError ?? voiceprintTelemetrySummary)
                             .font(.system(size: 11))
@@ -873,7 +862,7 @@ struct VoiceSettingsSheet: View {
             } header: {
                 Text("门禁开关与阈值")
             } footer: {
-                Text("3D-Speaker CAM++ 官方参考阈值 0.33；日常推荐标准 0.36（新版采用两阶段级联门控 + 65Hz 抗车噪高通 + Top-2 融合打分：0.36s 高置信秒放行，灰区 0.78s 精准终判，杜绝叠加降阈误唤醒）。")
+                Text("3D-Speaker ERes2NetV2 在短句、远场弱音、车内噪音声学失配下区分度较 CAM++ 全面提升；日常推荐标准 0.38（0.40s 高置信秒放行，灰区 0.80s 精准终判）。")
             }
 
             Section {

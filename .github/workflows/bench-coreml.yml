@@ -8,12 +8,12 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Compile and Benchmark SpeakerCAMPP.mlmodelc
+      - name: Compile and Benchmark SpeakerERes2NetV2.mlmodelc
         run: |
           sysctl -n machdep.cpu.brand_string hw.memsize
-          xcrun coremlcompiler compile Agy/ML/SpeakerCAMPP.mlmodel /tmp/mlout
-          ls -lh /tmp/mlout/SpeakerCAMPP.mlmodelc
-          swift -O .github/scripts/bench-speaker-campp.swift /tmp/mlout/SpeakerCAMPP.mlmodelc
+          xcrun coremlcompiler compile Agy/ML/SpeakerERes2NetV2.mlpackage /tmp/mlout
+          ls -lh /tmp/mlout/SpeakerERes2NetV2.mlmodelc
+          swift -O .github/scripts/bench-speaker-campp.swift /tmp/mlout/SpeakerERes2NetV2.mlmodelc
 
       - name: Test Speaker Verification Accuracy with Real Speech
         run: |
@@ -29,4 +29,4 @@ jobs:
             base=$(basename "$f" .aiff)
             afconvert -f WAVE -d LEI16@16000 -c 1 "$f" "/tmp/wavs/${base}.wav"
           done
-          swift -O .github/scripts/test-speaker-accuracy.swift /tmp/mlout/SpeakerCAMPP.mlmodelc /tmp/wavs
+          swift -O .github/scripts/test-speaker-accuracy.swift /tmp/mlout/SpeakerERes2NetV2.mlmodelc /tmp/wavs
