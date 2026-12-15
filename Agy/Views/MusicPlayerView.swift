@@ -1691,29 +1691,33 @@ struct ChatMusicMiniBar: View {
             VStack(spacing: 0) {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.10))
+                        Capsule().fill(AgyTheme.hairline)
                         Capsule()
-                            .fill(Color(red: 0.94, green: 0.18, blue: 0.24))
+                            .fill(AgyTheme.emberCoral)
                             .frame(width: geo.size.width * progress)
                     }
                 }
                 .frame(height: 2)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 14)
 
                 HStack(spacing: 10) {
-                    MusicArtworkView(urlString: track.artworkURL, cornerRadius: 7, maxPixelSize: 128)
+                    MusicArtworkView(urlString: track.artworkURL, cornerRadius: 8, maxPixelSize: 128)
                         .frame(width: 34, height: 34)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(AgyTheme.hairline, lineWidth: 0.6)
+                        )
 
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: 1.5) {
                         Text(track.title)
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(AgyTheme.textPrimary)
                             .lineLimit(1)
                         Text(music.isSuspendedByVoice
                              ? "语音暂避 · 结束自动续播"
                              : (music.isDuckedForVoice ? "\(track.artist) · 语音共存" : track.artist))
                             .font(.system(size: 11))
-                            .foregroundStyle(music.isSuspendedByVoice || music.isDuckedForVoice ? .green : .secondary)
+                            .foregroundStyle(music.isSuspendedByVoice || music.isDuckedForVoice ? AgyTheme.mint : AgyTheme.textSecondary)
                             .lineLimit(1)
                     }
 
@@ -1727,11 +1731,11 @@ struct ChatMusicMiniBar: View {
                                 ProgressView().scaleEffect(0.7)
                             } else {
                                 Image(systemName: music.isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.system(size: 14.5, weight: .semibold))
-                                    .foregroundStyle(.primary)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(AgyTheme.textPrimary)
                             }
                         }
-                        .frame(width: 30, height: 30)
+                        .frame(width: 32, height: 32)
                         .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -1742,8 +1746,8 @@ struct ChatMusicMiniBar: View {
                     } label: {
                         Image(systemName: "forward.end.fill")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 30)
+                            .foregroundStyle(AgyTheme.textSecondary)
+                            .frame(width: 30, height: 32)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -1754,25 +1758,25 @@ struct ChatMusicMiniBar: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.tertiary)
-                            .frame(width: 24, height: 30)
+                            .foregroundStyle(AgyTheme.textTertiary)
+                            .frame(width: 26, height: 32)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("关闭音乐条")
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 6.5)
+                .padding(.vertical, 7)
             }
             .background(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(Color(.secondarySystemBackground).opacity(0.95))
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(AgyTheme.surface)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .stroke(Color(.separator).opacity(0.24), lineWidth: 0.6)
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .stroke(AgyTheme.hairline, lineWidth: 0.75)
             )
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .padding(.bottom, 6)
             .contentShape(Rectangle())
             .onTapGesture {

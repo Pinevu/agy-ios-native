@@ -24,9 +24,9 @@ struct MessageRow: View {
     var actions: MessageActions = .none
     var isSpeaking: Bool = false
     var isLoadingTTS: Bool = false
-    /// 点按弹出的消息菜单，挂在列表外层，避免每行一个 dialog
-    @Binding var assistantMenu: ChatItem?
-    @ObservedObject private var appearance = AppearanceSettings.shared
+    var appearance: AppearanceSnapshot = .default
+    /// 点按弹出的消息菜单回调（单向触发，不持 Binding 避免打开菜单时重绘全列表）
+    var onShowMenu: ((ChatItem) -> Void)? = nil
     @State private var copiedBody = false
 
     var body: some View {
@@ -39,7 +39,7 @@ struct MessageRow: View {
 
         case .assistant(let text):
             VStack(alignment: .leading, spacing: 6) {
-                MarkdownView(text: text, isLive: isLive)
+                MarkdownView(text: text, isLive: isLive, appearance: appearance)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
 
@@ -49,14 +49,14 @@ struct MessageRow: View {
             }
 
         case .thought(let text):
-            HStack(alignment: .top, spacing: 6) {
+            HStack(alignment: .top, spacing: 7) {
                 Image(systemName: "ellipsis.bubble")
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AgyTheme.textTertiary)
                     .padding(.top, 2)
                 Text(text)
                     .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AgyTheme.textSecondary)
                     .italic()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -68,6 +68,7 @@ struct MessageRow: View {
                 output: output,
                 seconds: seconds,
                 running: running,
+                appearance: appearance,
                 onInspect: actions.inspectTool != nil ? {
                     actions.inspectTool?(ToolInspectPayload(
                         entries: [.init(name: name, input: input, output: output, seconds: seconds, running: running)],
@@ -107,7 +108,7 @@ struct MessageRow: View {
         let quotaLike = isQuotaStyleError(text)
         let authLike = isAuthStyleError(text)
         let manualStop = text.contains("手动停止") || text.contains("已停止")
-        let tint: Color = manualStop ? .orange : .red
+        let tint: Color = manualStop ? AgyTheme.amber : AgyTheme.crimson
         let headline: String = {
             if quotaLike { return "模型额度已用光或限流中断" }
             if authLike { return "账号凭证异常中断" }
@@ -116,20 +117,20 @@ struct MessageRow: View {
         }()
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 7) {
+            HStack(alignment: .top, spacing: 8) {
                 Image(systemName: manualStop ? "pause.circle.fill" : "exclamationmark.triangle.fill")
                     .foregroundStyle(tint)
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 14))
                     .padding(.top, 1)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     if canRecover {
                         Text(headline)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(tint)
                     }
                     Text(text)
                         .font(.system(size: 12.5))
-                        .foregroundStyle(canRecover ? Color.primary.opacity(0.82) : tint)
+                        .foregroundStyle(canRecover ? AgyTheme.textPrimary.opacity(0.88) : tint)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -137,7 +138,7 @@ struct MessageRow: View {
             if canRecover {
                 Text("上下文与已完成的文件修改均已保留，可直接续接、换模型或切换账号接管：")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AgyTheme.textSecondary)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -148,7 +149,7 @@ struct MessageRow: View {
                                         .font(.system(size: 12.5, weight: .semibold))
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
+                                        .padding(.vertical, 6.5)
                                         .background(Color.indigo, in: Capsule())
                                 }
                                 .buttonStyle(.borderless)
@@ -160,7 +161,7 @@ struct MessageRow: View {
                                         .font(.system(size: 12.5, weight: .semibold))
                                         .foregroundStyle(appearance.onAccent)
                                         .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
+                                        .padding(.vertical, 6.5)
                                         .background(appearance.accent, in: Capsule())
                                 }
                                 .buttonStyle(.borderless)
@@ -170,10 +171,11 @@ struct MessageRow: View {
                                 Button(action: onCont) {
                                     Label("继续执行", systemImage: "play.fill")
                                         .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(AgyTheme.textPrimary)
                                         .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .background(Color(.tertiarySystemFill), in: Capsule())
+                                        .padding(.vertical, 6.5)
+                                        .background(AgyTheme.surfacePill, in: Capsule())
+                                        .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.6))
                                 }
                                 .buttonStyle(.borderless)
                             }
@@ -184,7 +186,7 @@ struct MessageRow: View {
                                         .font(.system(size: 12.5, weight: .semibold))
                                         .foregroundStyle(appearance.onAccent)
                                         .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
+                                        .padding(.vertical, 6.5)
                                         .background(appearance.accent, in: Capsule())
                                 }
                                 .buttonStyle(.borderless)
@@ -194,10 +196,11 @@ struct MessageRow: View {
                                 Button(action: onSwitch) {
                                     Label("换模型", systemImage: "arrow.triangle.2.circlepath")
                                         .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(AgyTheme.textPrimary)
                                         .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .background(Color(.tertiarySystemFill), in: Capsule())
+                                        .padding(.vertical, 6.5)
+                                        .background(AgyTheme.surfacePill, in: Capsule())
+                                        .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.6))
                                 }
                                 .buttonStyle(.borderless)
                             }
@@ -206,10 +209,11 @@ struct MessageRow: View {
                                 Button(action: onSwitchAcct) {
                                     Label("换号", systemImage: "person.2")
                                         .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(AgyTheme.textPrimary)
                                         .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .background(Color(.tertiarySystemFill), in: Capsule())
+                                        .padding(.vertical, 6.5)
+                                        .background(AgyTheme.surfacePill, in: Capsule())
+                                        .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.6))
                                 }
                                 .buttonStyle(.borderless)
                             }
@@ -221,9 +225,10 @@ struct MessageRow: View {
                             } label: {
                                 Image(systemName: "arrow.clockwise")
                                     .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(AgyTheme.textSecondary)
                                     .frame(width: 28, height: 28)
-                                    .background(Color(.tertiarySystemFill), in: Circle())
+                                    .background(AgyTheme.surfacePill, in: Circle())
+                                    .overlay(Circle().stroke(AgyTheme.hairline, lineWidth: 0.6))
                             }
                             .buttonStyle(.borderless)
                             .accessibilityLabel("重试本轮")
@@ -234,27 +239,32 @@ struct MessageRow: View {
                 .padding(.top, 2)
             }
         }
-        .padding(12)
+        .padding(13)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(tint.opacity(0.18), lineWidth: 0.7)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(tint.opacity(0.24), lineWidth: 0.75)
         )
     }
 
     private func assistantActionBar(text: String) -> some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 14) {
             Button {
                 UIPasteboard.general.string = text
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 copiedBody = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedBody = false }
             } label: {
-                Label(copiedBody ? "已复制" : "复制", systemImage: copiedBody ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(copiedBody ? Color.green : Color(.tertiaryLabel))
+                HStack(spacing: 4) {
+                    Image(systemName: copiedBody ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 11, weight: .medium))
+                    Text(copiedBody ? "已复制" : "复制")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(copiedBody ? AgyTheme.mint : AgyTheme.textTertiary)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -262,47 +272,58 @@ struct MessageRow: View {
                 Button {
                     onSpeak(item, text)
                 } label: {
-                    if isLoadingTTS {
-                        HStack(spacing: 4) {
-                            ProgressView().scaleEffect(0.62).frame(width: 12, height: 12)
-                            Text("生成中")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(appearance.accent)
+                    Group {
+                        if isLoadingTTS {
+                            HStack(spacing: 4) {
+                                ProgressView().scaleEffect(0.62).frame(width: 12, height: 12)
+                                Text("生成中")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(appearance.accent)
+                            }
+                        } else {
+                            HStack(spacing: 4) {
+                                Image(systemName: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text(isSpeaking ? "停止" : "朗读")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(isSpeaking ? appearance.accent : AgyTheme.textTertiary)
                         }
-                    } else {
-                        Label(isSpeaking ? "停止" : "朗读",
-                              systemImage: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(isSpeaking ? appearance.accent : Color(.tertiaryLabel))
                     }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
 
-            Button {
-                assistantMenu = item
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color(.tertiaryLabel))
-                    .padding(.vertical, 2)
-                    .padding(.horizontal, 4)
+            if let onShowMenu {
+                Button {
+                    onShowMenu(item)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(AgyTheme.textTertiary)
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("更多操作")
             }
-            .buttonStyle(.plain)
 
             Spacer(minLength: 0)
         }
-        .padding(.top, 3)
+        .padding(.top, 2)
     }
 
     private func noteLine(_ text: String) -> some View {
         HStack(alignment: .center, spacing: 8) {
             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(Color(.tertiaryLabel).opacity(0.65))
+                .fill(AgyTheme.textTertiary.opacity(0.65))
                 .frame(width: 2.5, height: 12)
             Text(text)
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AgyTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.top, 5)
@@ -323,7 +344,6 @@ struct MessageRow: View {
 
     static func displayFileName(for path: String) -> String {
         let base = (path as NSString).lastPathComponent
-        // 剥离后端自动添加的 8 位十六进制随机前缀（如 "98c7f7b0_foo.ipa" -> "foo.ipa"）
         if base.count > 9 {
             let idx = base.index(base.startIndex, offsetBy: 8)
             if base[idx] == "_" {
@@ -340,15 +360,15 @@ struct MessageRow: View {
         let ext = (name as NSString).pathExtension.lowercased()
         switch ext {
         case "ipa", "apk", "zip", "tar", "gz", "tgz", "7z", "rar", "bz2", "xz":
-            return ("doc.zipper", .orange)
+            return ("doc.zipper", AgyTheme.emberCoral)
         case "pdf":
-            return ("doc.richtext.fill", .red)
+            return ("doc.richtext.fill", AgyTheme.crimson)
         case "p12", "mobileprovision", "cer", "crt", "pem", "key", "keystore", "jks":
             return ("key.fill", .purple)
         case "swift", "py", "js", "ts", "tsx", "jsx", "json", "yaml", "yml", "xml", "html", "css", "sh", "c", "cpp", "h", "go", "rs", "java", "kt":
             return ("chevron.left.forwardslash.chevron.right", .blue)
         case "md", "txt", "log", "csv", "rtf", "doc", "docx":
-            return ("doc.text.fill", .teal)
+            return ("doc.text.fill", AgyTheme.mint)
         case "mp4", "mov", "mkv", "avi", "webm":
             return ("film.fill", .indigo)
         case "mp3", "m4a", "wav", "aac", "flac", "ogg":
@@ -364,7 +384,7 @@ struct MessageRow: View {
         let icon = Self.fileIconInfo(for: name)
         return HStack(spacing: 10) {
             Image(systemName: icon.symbol)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(icon.color)
                 .frame(width: 34, height: 34)
                 .background(icon.color.opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -372,34 +392,37 @@ struct MessageRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(name)
                     .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(AgyTheme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text(ext.isEmpty ? "已上传文件" : "\(ext) · 已上传文件")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(AgyTheme.textSecondary)
                     .lineLimit(1)
             }
         }
         .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .frame(maxWidth: 256, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(.secondarySystemBackground))
-        )
+        .padding(.vertical, 8.5)
+        .frame(maxWidth: 262, alignment: .leading)
+        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
+                .stroke(AgyTheme.hairline, lineWidth: 0.75)
         )
     }
 
-    // MARK: - 用户气泡
+    // MARK: - 用户气泡（Stitch 非对称圆角 + 暖炭微描边）
 
     @ViewBuilder
     private func userBubble(text: String, attachments: [Data], remotePaths: [String] = []) -> some View {
         let remoteImages = remotePaths.filter { Self.isImagePath($0) }
         let remoteFiles = remotePaths.filter { !Self.isImagePath($0) }
+        let bubbleShape = AsymmetricRoundedRectangle(
+            topLeading: 18,
+            topTrailing: 18,
+            bottomLeading: 18,
+            bottomTrailing: 6
+        )
 
         VStack(alignment: .trailing, spacing: 6) {
             if !attachments.isEmpty {
@@ -412,7 +435,7 @@ struct MessageRow: View {
                             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+                                    .stroke(AgyTheme.hairline, lineWidth: 0.7)
                             )
                     }
                 }
@@ -433,23 +456,17 @@ struct MessageRow: View {
 
             if !text.isEmpty {
                 HStack(alignment: .bottom, spacing: 6) {
-                    Spacer(minLength: 48)
+                    Spacer(minLength: 44)
 
                     Text(text)
                         .font(.system(size: appearance.bodySize))
-                        .lineSpacing(3)
-                        .foregroundStyle(.primary)
+                        .lineSpacing(3.5)
+                        .foregroundStyle(AgyTheme.textPrimary)
                         .textSelection(.enabled)
                         .padding(.horizontal, 15)
-                        .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .fill(appearance.accent.opacity(0.11))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .stroke(appearance.accent.opacity(0.18), lineWidth: 0.5)
-                        )
+                        .padding(.vertical, 10.5)
+                        .background(bubbleShape.fill(appearance.accentTheme.userBubbleFill))
+                        .overlay(bubbleShape.stroke(appearance.accentTheme.userBubbleBorder, lineWidth: 0.85))
                 }
             }
         }
@@ -476,14 +493,14 @@ struct MessageRow: View {
     }
 }
 
-// MARK: - OpenMinis 风格连续工具折叠组
+// MARK: - Stitch 风格连续工具折叠组
 
 struct ToolGroupView: View {
     let items: [ChatItem]
     let isLiveGroup: Bool
+    var appearance: AppearanceSnapshot = .default
     var onInspectTool: ((ToolInspectPayload) -> Void)? = nil
 
-    @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var expanded = false
 
     private var allToolEntries: [ToolInspectPayload.Entry] {
@@ -531,7 +548,6 @@ struct ToolGroupView: View {
             if case .tool = items[i].kind {
                 seenTools += 1
                 if seenTools == 3 {
-                    // 连同紧邻前一条 .note 一起保留
                     if i > 0, case .note = items[i - 1].kind {
                         splitIdx = i - 1
                     } else {
@@ -553,63 +569,58 @@ struct ToolGroupView: View {
         let stats = toolStats
         VStack(alignment: .leading, spacing: 7) {
             if !isLiveGroup && !expanded {
-                // 已完成折叠态：克制优雅的单行步骤胶囊 + 一键直达全屏工具详情
-                HStack(spacing: 6) {
+                // Stitch 风格折叠态：左侧结构胶囊 + 右侧独立圆形全屏详情键
+                HStack(spacing: 8) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) { expanded = true }
+                        withAnimation(.easeOut(duration: 0.16)) { expanded = true }
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(.green.opacity(0.85))
+                            Image(systemName: "checkmark.circle")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(AgyTheme.mint)
                             Text("已完成 \(stats.count) 个步骤")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
-                            if stats.totalSeconds > 0.05 {
-                                Text(String(format: "· %.1fs", stats.totalSeconds))
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.tertiary)
-                            }
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textPrimary)
                             Spacer(minLength: 4)
-                            Text("展开")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(.tertiary)
+                            if stats.totalSeconds > 0.05 {
+                                Text(String(format: "%.1fs", stats.totalSeconds))
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(AgyTheme.textTertiary)
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textTertiary)
                         }
-                        .padding(.vertical, 9)
-                        .contentShape(Rectangle())
+                        .padding(.horizontal, 13)
+                        .frame(height: 38)
+                        .background(AgyTheme.surface, in: Capsule())
+                        .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.75))
+                        .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableButtonStyle())
 
                     if let onInspectTool, !allToolEntries.isEmpty {
                         Button {
                             onInspectTool(ToolInspectPayload(entries: allToolEntries, initialIndex: 0))
                         } label: {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(appearance.accent)
-                                .frame(width: 28, height: 28)
-                                .background(appearance.accent.opacity(0.11), in: Circle())
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textSecondary)
+                                .frame(width: 38, height: 38)
+                                .background(AgyTheme.surface, in: Circle())
+                                .overlay(Circle().stroke(AgyTheme.hairline, lineWidth: 0.75))
+                                .contentShape(Circle())
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(PressableButtonStyle())
                         .accessibilityLabel("全屏查看步骤详情")
                     }
                 }
-                .padding(.horizontal, 12)
-                .background(Color(.secondarySystemBackground).opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .stroke(Color(.separator).opacity(0.22), lineWidth: 0.5)
-                )
             } else {
-                // 运行中（折叠过早步骤）或已手动展开
                 let split = liveSplit
                 if isLiveGroup && split.hiddenToolCount > 0 {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) { expanded = true }
+                        withAnimation(.easeOut(duration: 0.16)) { expanded = true }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "chevron.down.circle")
@@ -618,25 +629,42 @@ struct ToolGroupView: View {
                                 .font(.system(size: 12, weight: .medium))
                             Spacer(minLength: 0)
                         }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(Color(.secondarySystemBackground).opacity(0.65),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(AgyTheme.textSecondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(AgyTheme.hairline, lineWidth: 0.7)
+                        )
                     }
                     .buttonStyle(.plain)
                 } else if expanded {
                     HStack(spacing: 8) {
                         Button {
-                            withAnimation(.easeInOut(duration: 0.18)) { expanded = false }
+                            withAnimation(.easeOut(duration: 0.16)) { expanded = false }
                         } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "chevron.up")
-                                    .font(.system(size: 10, weight: .semibold))
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(AgyTheme.mint)
                                 Text("收起 \(stats.count) 个步骤")
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(AgyTheme.textPrimary)
+                                if stats.totalSeconds > 0.05 {
+                                    Text(String(format: "%.1fs", stats.totalSeconds))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(AgyTheme.textTertiary)
+                                }
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(AgyTheme.textTertiary)
                             }
-                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(AgyTheme.surface, in: Capsule())
+                            .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.7))
                         }
                         .buttonStyle(.plain)
 
@@ -646,18 +674,19 @@ struct ToolGroupView: View {
                             Button {
                                 onInspectTool(ToolInspectPayload(entries: allToolEntries, initialIndex: 0))
                             } label: {
-                                HStack(spacing: 3.5) {
+                                HStack(spacing: 4) {
                                     Image(systemName: "arrow.up.left.and.arrow.down.right")
                                     Text("全屏浏览")
                                 }
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(appearance.accent)
+                                .padding(.horizontal, 10)
+                                .frame(height: 32)
+                                .background(appearance.accent.opacity(0.12), in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
                 }
 
                 ForEach(split.visibleItems) { child in
@@ -665,11 +694,11 @@ struct ToolGroupView: View {
                     case .note(let t):
                         HStack(alignment: .center, spacing: 8) {
                             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                .fill(Color(.tertiaryLabel).opacity(0.65))
+                                .fill(AgyTheme.textTertiary.opacity(0.65))
                                 .frame(width: 2.5, height: 12)
                             Text(t)
                                 .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AgyTheme.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(.top, 3)
@@ -681,6 +710,7 @@ struct ToolGroupView: View {
                             output: output,
                             seconds: seconds,
                             running: running,
+                            appearance: appearance,
                             onInspect: onInspectTool != nil ? {
                                 onInspectTool?(ToolInspectPayload(
                                     entries: allToolEntries,
@@ -697,7 +727,7 @@ struct ToolGroupView: View {
     }
 }
 
-// MARK: - 单个工具调用卡片
+// MARK: - 单个工具调用卡片（Stitch 结构化卡片：图标徽章 + 标题与等宽摘要 + 耗时与状态）
 
 struct ToolCardView: View {
     let name: String
@@ -705,62 +735,71 @@ struct ToolCardView: View {
     let output: String?
     let seconds: Double?
     let running: Bool
+    var appearance: AppearanceSnapshot = .default
     var onInspect: (() -> Void)? = nil
 
-    @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var expanded = false
     @State private var copiedOutput = false
 
     var body: some View {
         let detailText = ToolDescribe.detail(name: name, input: input)
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
+                    withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
                         ZStack {
                             if running {
-                                ProgressView().scaleEffect(0.58)
+                                ProgressView()
+                                    .scaleEffect(0.62)
+                                    .tint(appearance.accent)
                             } else {
                                 Image(systemName: ToolDescribe.icon(name))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(AgyTheme.textSecondary)
                             }
                         }
-                        .frame(width: 16, height: 16)
+                        .frame(width: 28, height: 28)
+                        .background(AgyTheme.surfacePill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(AgyTheme.hairline, lineWidth: 0.6)
+                        )
 
-                        Text(ToolDescribe.title(name))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .fixedSize()
-
-                        if !detailText.isEmpty {
-                            Text(detailText)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(ToolDescribe.title(name))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textPrimary)
                                 .lineLimit(1)
-                                .truncationMode(.middle)
+
+                            if !detailText.isEmpty {
+                                Text(detailText)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(AgyTheme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
                         }
 
                         Spacer(minLength: 4)
 
                         if let s = seconds {
                             Text(String(format: "%.2fs", s))
-                                .font(.system(size: 10.5, design: .monospaced))
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(AgyTheme.textTertiary)
                         }
 
                         if !running {
                             Image(systemName: "checkmark")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(.green.opacity(0.82))
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(AgyTheme.mint)
                         }
 
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.quaternary)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(AgyTheme.textTertiary)
                             .rotationEffect(.degrees(expanded ? 90 : 0))
                     }
                     .padding(.vertical, 9)
@@ -775,17 +814,20 @@ struct ToolCardView: View {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(appearance.accent)
-                            .frame(width: 24, height: 24)
-                            .background(appearance.accent.opacity(0.11), in: Circle())
+                            .frame(width: 26, height: 26)
+                            .background(appearance.accent.opacity(0.12), in: Circle())
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("全屏查看工具详情")
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 11)
 
             if expanded {
-                Divider().opacity(0.35)
+                Rectangle()
+                    .fill(AgyTheme.hairline)
+                    .frame(height: 0.6)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 10) {
                         sectionLabel(name)
@@ -806,6 +848,7 @@ struct ToolCardView: View {
                         if let o = output, !o.isEmpty {
                             Button {
                                 UIPasteboard.general.string = o
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 copiedOutput = true
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copiedOutput = false }
                             } label: {
@@ -814,7 +857,7 @@ struct ToolCardView: View {
                                     Text(copiedOutput ? "已复制" : "复制输出")
                                 }
                                 .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(copiedOutput ? Color.green : Color.secondary)
+                                .foregroundStyle(copiedOutput ? AgyTheme.mint : AgyTheme.textSecondary)
                             }
                             .buttonStyle(.plain)
                         }
@@ -823,38 +866,45 @@ struct ToolCardView: View {
                         sectionLabel("参数")
                         Text(input)
                             .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(AgyTheme.textPrimary)
                             .textSelection(.enabled)
-                            .padding(8)
+                            .padding(9)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(AgyTheme.surfaceCodeBody, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .stroke(AgyTheme.hairline, lineWidth: 0.6)
+                            )
                     }
                     if let o = output, !o.isEmpty {
                         sectionLabel("输出")
                         Text(o)
                             .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AgyTheme.textSecondary)
                             .textSelection(.enabled)
-                            .padding(8)
+                            .padding(9)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(.tertiarySystemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(AgyTheme.surfaceCodeBody, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .stroke(AgyTheme.hairline, lineWidth: 0.6)
+                            )
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(11)
             }
         }
-        .background(Color(.secondarySystemBackground).opacity(0.62))
-        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .stroke(Color(.separator).opacity(0.22), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(AgyTheme.hairline, lineWidth: 0.75)
         )
     }
 
     private func sectionLabel(_ s: String) -> some View {
         Text(s)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+            .foregroundStyle(AgyTheme.textTertiary)
     }
 }

@@ -224,8 +224,7 @@ private struct ChatUnitRow: View, Equatable {
     let accentThemeRaw: String
     let speakingItemId: UUID?
     let loadingTTSItemId: UUID?
-    let menu: ChatItem?
-    let onMenu: (ChatItem?) -> Void
+    let onShowMenu: (ChatItem) -> Void
     let actions: MessageActions
 
     static func == (a: ChatUnitRow, b: ChatUnitRow) -> Bool {
@@ -233,8 +232,7 @@ private struct ChatUnitRow: View, Equatable {
               a.canRecover == b.canRecover,
               a.isSearchHighlighted == b.isSearchHighlighted,
               a.fontScaleRaw == b.fontScaleRaw,
-              a.accentThemeRaw == b.accentThemeRaw,
-              a.menu?.id == b.menu?.id else { return false }
+              a.accentThemeRaw == b.accentThemeRaw else { return false }
         switch (a.unit, b.unit) {
         case (.single(let x), .single(let y)):
             let aSpeak = a.speakingItemId == x.id
@@ -254,7 +252,10 @@ private struct ChatUnitRow: View, Equatable {
     }
 
     var body: some View {
-        let accent = (AccentTheme(rawValue: accentThemeRaw) ?? .system).color
+        let snapshot = AppearanceSnapshot(
+            fontScale: FontScaleLevel(rawValue: fontScaleRaw) ?? .standard,
+            accentTheme: AccentTheme(rawValue: accentThemeRaw) ?? .ember
+        )
         Group {
             switch unit {
             case .single(let item):
@@ -265,12 +266,14 @@ private struct ChatUnitRow: View, Equatable {
                     actions: actions,
                     isSpeaking: speakingItemId == item.id,
                     isLoadingTTS: loadingTTSItemId == item.id,
-                    assistantMenu: Binding(get: { menu }, set: { onMenu($0) })
+                    appearance: snapshot,
+                    onShowMenu: onShowMenu
                 )
             case .toolGroup(_, let groupItems, let isLiveGroup):
                 ToolGroupView(
                     items: groupItems,
                     isLiveGroup: isLiveGroup,
+                    appearance: snapshot,
                     onInspectTool: actions.inspectTool
                 )
             }
@@ -279,13 +282,291 @@ private struct ChatUnitRow: View, Equatable {
         .background {
             if isSearchHighlighted {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(accent.opacity(0.08))
+                    .fill(snapshot.accent.opacity(0.09))
             }
         }
         .overlay {
             if isSearchHighlighted {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(accent.opacity(0.55), lineWidth: 1.4)
+                    .stroke(snapshot.accent.opacity(0.55), lineWidth: 1.3)
+            }
+        }
+    }
+}
+
+/// 隔离观察 25Hz 语音电平波形，彻底避免录音时重绘整个 ChatView
+private struct VoiceWaveformDotsView: View {
+    @ObservedObject private var meter = SpeechManager.shared.meter
+
+    var body: some View {
+        let dotLevels = Array(meter.levels.suffix(14))
+        HStack(alignment: .center, spacing: 5.5) {
+            ForEach(Array(dotLevels.enumerated()), id: \.offset) { _, lvl in
+                Capsule()
+                    .fill(AgyTheme.textPrimary.opacity(lvl > 0.22 ? 0.86 : 0.38))
+                    .frame(width: 3, height: max(3.5, lvl * 22))
+            }
+        }
+        .frame(height: 24)
+        .frame(maxWidth: .infinity)
+        .animation(.easeOut(duration: 0.08), value: meter.levels)
+    }
+}
+
+/// 隔离观察 RealtimeVoiceManager 状态（仅用于输入框右下角 40×40 按钮），彻底消除最小化语音通话时 30Hz audioLevel 拖卡整个聊天页
+private struct ComposerLiveVoiceButtonFace: View {
+    @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
+    let accent: Color
+
+    var body: some View {
+        let minimizedActive = liveVoice.isCallOngoing && liveVoice.isMinimized
+        Image(systemName: "waveform")
+            .font(.system(size: 16.5, weight: .semibold))
+            .foregroundStyle(minimizedActive ? Color.white : accent)
+            .frame(width: 40, height: 40)
+            .background(
+                minimizedActive ? AgyTheme.mint : accent.opacity(0.14),
+                in: Circle()
+            )
+            .overlay {
+                if !minimizedActive {
+                    Circle().stroke(
+                        liveVoice.isConfigured ? accent.opacity(0.28) : accent.opacity(0.42),
+                        lineWidth: 0.85
+                    )
+                }
+            }
+    }
+}
+
+/// 稳定的回调引用箱：隔离 ChatMessageListSection 与输入草稿状态，打字时零列表 diff / displayUnits 重算
+@MainActor
+private final class ChatListCallbacksBox: ObservableObject {
+    var rowActions: MessageActions = .none
+    var onShowMenu: ((ChatItem) -> Void)?
+    var onOpenSubpage: ((FullScreenSubpage) -> Void)?
+    var onInsertSlash: (() -> Void)?
+}
+
+/// 1:1 满帧跟手抽屉容器：外层仅在挂载/卸载抽屉时重算，内层纯 GPU 位移合成不重建 ChatView / DrawerView
+private struct InteractiveDrawerContainer<Main: View, Drawer: View>: View {
+    let isTwoColumn: Bool
+    @Binding var isOpen: Bool
+    @Binding var isSidebarVisible: Bool
+    let drawerSubpageOpen: Bool
+    let containerWidth: CGFloat
+    let onPrepareOpen: () -> Void
+    let main: Main
+    @ViewBuilder let makeDrawer: (@escaping () -> Void) -> Drawer
+
+    @State private var isMounted = false
+    @State private var unmountTask: Task<Void, Never>? = nil
+
+    private func setMounted(_ mounted: Bool) {
+        unmountTask?.cancel()
+        unmountTask = nil
+        if mounted {
+            if !isMounted { isMounted = true }
+        } else {
+            unmountTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 260_000_000)
+                guard !Task.isCancelled, !isOpen else { return }
+                isMounted = false
+            }
+        }
+    }
+
+    var body: some View {
+        let shouldBuildDrawer = !isTwoColumn && (isMounted || isOpen)
+        InteractiveDrawerMotionLayer(
+            isTwoColumn: isTwoColumn,
+            isOpen: $isOpen,
+            isSidebarVisible: $isSidebarVisible,
+            drawerSubpageOpen: drawerSubpageOpen,
+            containerWidth: containerWidth,
+            isDrawerMounted: shouldBuildDrawer,
+            onRequestMount: { setMounted($0) },
+            onPrepareOpen: onPrepareOpen,
+            main: main,
+            drawer: shouldBuildDrawer ? makeDrawer {
+                isOpen = false
+            } : nil
+        )
+        .onChange(of: isOpen) { open in
+            if open {
+                setMounted(true)
+            } else {
+                setMounted(false)
+            }
+        }
+        .onChange(of: isTwoColumn) { wide in
+            if wide {
+                unmountTask?.cancel()
+                isMounted = false
+            }
+        }
+    }
+}
+
+private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
+    let isTwoColumn: Bool
+    @Binding var isOpen: Bool
+    @Binding var isSidebarVisible: Bool
+    let drawerSubpageOpen: Bool
+    let containerWidth: CGFloat
+    let isDrawerMounted: Bool
+    let onRequestMount: (Bool) -> Void
+    let onPrepareOpen: () -> Void
+    let main: Main
+    let drawer: Drawer?
+
+    @State private var progress: CGFloat = 0
+    @State private var isEdgeOpening = false
+    @State private var isDraggingClose = false
+
+    private var drawerWidth: CGFloat {
+        min(352, max(312, containerWidth * 0.88))
+    }
+
+    var body: some View {
+        let dw = drawerWidth
+        let clamped = max(0, min(1, progress))
+
+        ZStack(alignment: .leading) {
+            main
+
+            // 独立左边缘 22pt 唤出条（避开顶栏侧栏键与底栏 + 键）：不与正文 ScrollView / 点击争抢手势
+            if (!isTwoColumn && !isOpen) || (isTwoColumn && !isSidebarVisible) {
+                Color.clear
+                    .frame(width: 22)
+                    .frame(maxHeight: .infinity)
+                    .padding(.top, 54)
+                    .padding(.bottom, 76)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                            .onChanged { v in
+                                if isTwoColumn {
+                                    guard v.translation.width > 36,
+                                          abs(v.translation.width) > abs(v.translation.height) * 1.25 else { return }
+                                    if !isSidebarVisible {
+                                        onPrepareOpen()
+                                        withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
+                                            isSidebarVisible = true
+                                        }
+                                    }
+                                    return
+                                }
+                                if !isEdgeOpening {
+                                    guard v.translation.width > 4,
+                                          abs(v.translation.width) >= abs(v.translation.height) * 0.9 else { return }
+                                    isEdgeOpening = true
+                                    onPrepareOpen()
+                                    onRequestMount(true)
+                                }
+                                progress = max(0, min(1, v.translation.width / dw))
+                            }
+                            .onEnded { v in
+                                guard !isTwoColumn, isEdgeOpening else { return }
+                                if v.translation.width > 68 || v.predictedEndTranslation.width > 155 {
+                                    isOpen = true
+                                    isEdgeOpening = false
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.94)) {
+                                        progress = 1
+                                    }
+                                } else {
+                                    isEdgeOpening = false
+                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.96)) {
+                                        progress = 0
+                                    }
+                                    onRequestMount(false)
+                                }
+                            }
+                    )
+                    .zIndex(2)
+            }
+
+            if !isTwoColumn && isDrawerMounted, let drawer {
+                // 右侧半透明暗幕：点按或左滑立即 1:1 收起抽屉
+                Color.black
+                    .opacity(0.46 * Double(clamped))
+                    .ignoresSafeArea()
+                    .allowsHitTesting(clamped > 0.02)
+                    .transition(.identity)
+                    .onTapGesture {
+                        isOpen = false
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 6, coordinateSpace: .global)
+                            .onChanged { v in
+                                guard !drawerSubpageOpen, v.translation.width < 0 else { return }
+                                isDraggingClose = true
+                                progress = max(0, min(1, 1 + v.translation.width / dw))
+                            }
+                            .onEnded { v in
+                                guard isDraggingClose else { return }
+                                isDraggingClose = false
+                                if v.translation.width < -52 || v.predictedEndTranslation.width < -140 {
+                                    isOpen = false
+                                } else {
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.94)) {
+                                        progress = 1
+                                    }
+                                }
+                            }
+                    )
+                    .zIndex(3)
+
+                drawer
+                    .frame(width: dw)
+                    .frame(maxHeight: .infinity)
+                    .offset(x: -dw * (1 - clamped))
+                    .transition(.identity)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 18, coordinateSpace: .global)
+                            .onChanged { v in
+                                guard isOpen, !drawerSubpageOpen else { return }
+                                if !isDraggingClose {
+                                    guard v.translation.width < -14,
+                                          abs(v.translation.width) > abs(v.translation.height) * 1.55 else { return }
+                                    isDraggingClose = true
+                                }
+                                progress = max(0, min(1, 1 + (v.translation.width + 14) / dw))
+                            }
+                            .onEnded { v in
+                                guard isDraggingClose else { return }
+                                isDraggingClose = false
+                                if v.translation.width < -66 || v.predictedEndTranslation.width < -155 {
+                                    isOpen = false
+                                } else {
+                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.94)) {
+                                        progress = 1
+                                    }
+                                }
+                            }
+                    )
+                    .zIndex(4)
+            }
+        }
+        .onChange(of: isOpen) { open in
+            if open {
+                if progress < 0.01 {
+                    DispatchQueue.main.async {
+                        guard isOpen else { return }
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.94)) {
+                            progress = 1
+                        }
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.94)) {
+                        progress = 1
+                    }
+                }
+            } else {
+                isDraggingClose = false
+                withAnimation(.spring(response: 0.23, dampingFraction: 0.96)) {
+                    progress = 0
+                }
             }
         }
     }
@@ -298,10 +579,10 @@ struct ChatView: View {
     @EnvironmentObject var router: DeepLinkRouter
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject private var speech = SpeechManager.shared
-    @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
 
     @AppStorage("agy_ipad_sidebar_visible") private var isSidebarVisible: Bool = true
+    @StateObject private var listCallbacks = ChatListCallbacksBox()
     @State private var showDrawer = false
     @State private var drawerSubpageOpen = false
     @State private var chatSubpage: FullScreenSubpage? = nil
@@ -309,11 +590,6 @@ struct ChatView: View {
     @State private var showRunningList = false
     @State private var confirmStopBannerTask: RunningTask? = nil
     @State private var confirmStopSheetTask: RunningTask? = nil
-    @State private var showBackToBottom = false
-    @State private var stickBottom = true
-    @State private var lastStreamScroll = Date.distantPast
-    @State private var trailingScrollTask: Task<Void, Never>?
-    @State private var turnCursor: Int = -1
     @State private var showModelPicker = false
     @State private var showResumeModelPicker = false
     @State private var showResumeAccountPicker = false
@@ -327,15 +603,12 @@ struct ChatView: View {
     @State private var exportFileURL: URL?
     @State private var chatToolSheet: ChatToolSheet? = nil
     @State private var showChatSearch = false
-    @State private var chatSearchQuery = ""
-    @State private var chatSearchIndex = 0
-    @FocusState private var chatSearchFocused: Bool
     @State private var mentionHits: [FSSearchHit] = []
     @State private var isSearchingMentions = false
     @State private var activeMentionQuery: String? = nil
     @State private var mentionDebounce: Task<Void, Never>? = nil
 
-    /// 孤立本地输入草稿，避免打字时整张消息列表重算
+    /// 孤立本地输入草稿，配合独立 ChatMessageListSection 实现打字时零消息列表重算
     @State private var input: String = ""
     @State private var draftBeforeVoice: String = ""
     @State private var pendingAutoSendAfterVoice = false
@@ -349,58 +622,17 @@ struct ChatView: View {
     @State private var editingItem: ChatItem?
     @State private var editingPaths: [String] = []
 
-    /// 折叠连续 {.note, .tool} 链：
-    /// - 历史已完成轮次（或当前轮次结束后且已有正文回复）：折叠为单行「已完成 N 个步骤」胶囊
-    /// - 当前运行中/最新轮次（连续 2+ 工具）：走 ToolGroupView(isLiveGroup: true)，保留最近 3 步可见、自动折叠更早步骤
-    private var displayUnits: [ChatDisplayUnit] {
-        let items = state.items.filter {
-            if case .usage = $0.kind { return false }
-            return true
+    private func syncListCallbacks() {
+        listCallbacks.rowActions = rowActions
+        listCallbacks.onShowMenu = { item in
+            assistantMenu = item
         }
-        let foldBoundary = items.lastIndex(where: {
-            if case .user = $0.kind { return true }
-            return false
-        }) ?? 0
-
-        var out: [ChatDisplayUnit] = []
-        var i = 0
-        while i < items.count {
-            if isToolOrNote(items[i].kind) {
-                let inHistory = i < foldBoundary
-                let limit = inHistory ? foldBoundary : items.count
-                var j = i
-                var toolCount = 0
-                while j < limit && isToolOrNote(items[j].kind) {
-                    if case .tool = items[j].kind { toolCount += 1 }
-                    j += 1
-                }
-                if toolCount >= 2 {
-                    let slice = Array(items[i..<j])
-                    let isLiveGroup: Bool
-                    if inHistory {
-                        isLiveGroup = false
-                    } else {
-                        let hasTrailingAssistant = j < items.count && items[j...].contains {
-                            if case .assistant = $0.kind { return true }
-                            return false
-                        }
-                        isLiveGroup = state.isCurrentTaskRunning || !hasTrailingAssistant
-                    }
-                    out.append(.toolGroup(id: slice[0].id, items: slice, isLiveGroup: isLiveGroup))
-                    i = j
-                    continue
-                }
-            }
-            out.append(.single(items[i]))
-            i += 1
+        listCallbacks.onOpenSubpage = { page in
+            openChatSubpage(page)
         }
-        return out
-    }
-
-    private func isToolOrNote(_ kind: ChatItemKind) -> Bool {
-        switch kind {
-        case .tool, .note: return true
-        default: return false
+        listCallbacks.onInsertSlash = {
+            input = "/"
+            inputFocused = true
         }
     }
 
@@ -412,12 +644,72 @@ struct ChatView: View {
             let readingMaxWidth: CGFloat = detailWidth > 760 ? 820 : .infinity
 
             ZStack(alignment: .leading) {
-                HStack(spacing: 0) {
-                    if isTwoColumnLayout && isSidebarVisible {
+                InteractiveDrawerContainer(
+                    isTwoColumn: isTwoColumnLayout,
+                    isOpen: $showDrawer,
+                    isSidebarVisible: $isSidebarVisible,
+                    drawerSubpageOpen: drawerSubpageOpen,
+                    containerWidth: rootGeo.size.width,
+                    onPrepareOpen: {
+                        dismissKeyboard()
+                        if editingItem == nil {
+                            let isVoiceActive = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
+                            state.saveDraft(isVoiceActive ? draftBeforeVoice : input, for: state.currentSession?.id)
+                        }
+                    },
+                    main: HStack(spacing: 0) {
+                        if isTwoColumnLayout && isSidebarVisible {
+                            DrawerView(
+                                isPresented: $showDrawer,
+                                subpageOpen: $drawerSubpageOpen,
+                                isSidebarEmbedded: true,
+                                onOpenExternalSubpage: { page in
+                                    openChatSubpage(page)
+                                },
+                                onStartLiveVoice: { session in
+                                    presentLiveVoice(for: session, fromMenu: true)
+                                }
+                            )
+                            .frame(width: sidebarWidth)
+                            .frame(maxHeight: .infinity)
+                            .transition(.move(edge: .leading))
+                        }
+
+                        VStack(spacing: 0) {
+                            header(isTwoColumn: isTwoColumnLayout)
+                            if let active = activeBannerTask {
+                                activeTaskBar(active)
+                                    .frame(maxWidth: readingMaxWidth)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            Rectangle()
+                                .fill(AgyTheme.hairline)
+                                .frame(height: 0.5)
+                            ChatMessageListSection(
+                                readingMaxWidth: readingMaxWidth,
+                                showChatSearch: $showChatSearch,
+                                callbacks: listCallbacks
+                            )
+                            if state.pendingUndoTransfer != nil {
+                                undoTransferBar
+                                    .frame(maxWidth: readingMaxWidth)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            ChatMusicMiniBar {
+                                openChatSubpage(.music)
+                            }
+                            .frame(maxWidth: readingMaxWidth)
+                            .frame(maxWidth: .infinity)
+                            composer(readingMaxWidth: readingMaxWidth)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(AgyTheme.canvas.ignoresSafeArea())
+                    },
+                    makeDrawer: { closeDrawer in
                         DrawerView(
                             isPresented: $showDrawer,
                             subpageOpen: $drawerSubpageOpen,
-                            isSidebarEmbedded: true,
+                            onRequestClose: closeDrawer,
                             onOpenExternalSubpage: { page in
                                 openChatSubpage(page)
                             },
@@ -425,81 +717,8 @@ struct ChatView: View {
                                 presentLiveVoice(for: session, fromMenu: true)
                             }
                         )
-                        .frame(width: sidebarWidth)
-                        .frame(maxHeight: .infinity)
-                        .transition(.move(edge: .leading))
                     }
-
-                    VStack(spacing: 0) {
-                        header(isTwoColumn: isTwoColumnLayout)
-                        if let active = activeBannerTask {
-                            activeTaskBar(active)
-                                .frame(maxWidth: readingMaxWidth)
-                                .frame(maxWidth: .infinity)
-                        }
-                        Divider().opacity(0.20)
-                        messageList(readingMaxWidth: readingMaxWidth)
-                        if state.pendingUndoTransfer != nil {
-                            undoTransferBar
-                                .frame(maxWidth: readingMaxWidth)
-                                .frame(maxWidth: .infinity)
-                        }
-                        ChatMusicMiniBar {
-                            openChatSubpage(.music)
-                        }
-                        .frame(maxWidth: readingMaxWidth)
-                        .frame(maxWidth: .infinity)
-                        composer(readingMaxWidth: readingMaxWidth)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(.systemBackground).ignoresSafeArea())
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 20)
-                            .onEnded { v in
-                                let dx = v.translation.width
-                                let dy = v.translation.height
-                                guard v.startLocation.x < 44,
-                                      dx > 60,
-                                      abs(dx) > abs(dy) * 1.5 else { return }
-                                if isTwoColumnLayout {
-                                    guard !isSidebarVisible else { return }
-                                    dismissKeyboard()
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                                        isSidebarVisible = true
-                                    }
-                                } else {
-                                    guard !showDrawer else { return }
-                                    dismissKeyboard()
-                                    withAnimation(.easeOut(duration: 0.26)) { showDrawer = true }
-                                }
-                            }
-                    )
-                }
-
-                if !isTwoColumnLayout && showDrawer {
-                    DrawerView(
-                        isPresented: $showDrawer,
-                        subpageOpen: $drawerSubpageOpen,
-                        onStartLiveVoice: { session in
-                            presentLiveVoice(for: session, fromMenu: true)
-                        }
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(.systemBackground).ignoresSafeArea())
-                    .transition(.move(edge: .leading))
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 20)
-                            .onEnded { v in
-                                guard !drawerSubpageOpen else { return }
-                                let dx = v.translation.width
-                                let dy = v.translation.height
-                                guard dx < -60, abs(dx) > abs(dy) * 1.5 else { return }
-                                dismissKeyboard()
-                                withAnimation(.easeIn(duration: 0.2)) { showDrawer = false }
-                            }
-                    )
-                    .zIndex(3)
-                }
+                )
 
                 if let page = chatSubpage {
                     SideSlideFullScreenContainer(
@@ -515,15 +734,18 @@ struct ChatView: View {
                                 },
                                 onOpenSession: { sid in
                                     closeChatSubpageImmediate()
+                                    showDrawer = false
                                     Task { await state.openSessionById(sid) }
                                 },
                                 onLogout: {
                                     closeChatSubpageImmediate()
+                                    showDrawer = false
                                 }
                             )
                         case .jobs:
                             JobsSheet(onClose: closeSlide) { sid in
                                 closeChatSubpageImmediate()
+                                showDrawer = false
                                 Task { await state.openSessionById(sid) }
                             }
                         case .skills:
@@ -543,11 +765,10 @@ struct ChatView: View {
                         }
                     }
                     .id(page)
-                    .zIndex(5)
+                    .zIndex(10)
                 }
             }
-            .animation(.easeOut(duration: 0.24), value: showDrawer)
-            .animation(.spring(response: 0.28, dampingFraction: 0.90), value: isSidebarVisible)
+            .animation(.spring(response: 0.26, dampingFraction: 0.92), value: isSidebarVisible)
             .onChange(of: isTwoColumnLayout) { wide in
                 if wide && showDrawer {
                     showDrawer = false
@@ -587,6 +808,7 @@ struct ChatView: View {
             }
         }
         .onAppear {
+            syncListCallbacks()
             lastObservedSessionId = state.currentSession?.id
             input = state.savedDraft(for: state.currentSession?.id)
             consumePendingDeepLink()
@@ -597,6 +819,7 @@ struct ChatView: View {
             }
         }
         .onChange(of: state.currentSession?.id) { newSid in
+            syncListCallbacks()
             let prevSid = lastObservedSessionId
             lastObservedSessionId = newSid
             let hadActiveVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput || pendingAutoSendAfterVoice
@@ -604,8 +827,6 @@ struct ChatView: View {
             editingItem = nil
             editingPaths = []
             showChatSearch = false
-            chatSearchQuery = ""
-            chatSearchIndex = 0
             mentionHits = []
             isSearchingMentions = false
             activeMentionQuery = nil
@@ -650,8 +871,8 @@ struct ChatView: View {
                 state.showToast(err)
             }
         }
-        .onChange(of: liveVoice.expandRequestSeq) { _ in
-            guard liveVoice.isCallOngoing else { return }
+        .onReceive(RealtimeVoiceManager.shared.$expandRequestSeq.dropFirst()) { _ in
+            guard RealtimeVoiceManager.shared.isCallOngoing else { return }
             presentLiveVoice(resumeExisting: true)
         }
         .confirmationDialog("消息", isPresented: Binding(
@@ -666,7 +887,7 @@ struct ChatView: View {
                     }
                 }
                 Button(speech.speakingItemId == item.id ? "停止朗读" : "朗读这段") {
-                    if liveVoice.isCallOngoing {
+                    if RealtimeVoiceManager.shared.isCallOngoing {
                         state.showToast("实时语音通话进行中，请先挂断后再使用朗读")
                         return
                     }
@@ -929,31 +1150,18 @@ struct ChatView: View {
             state.saveDraft(isVoiceActive ? draftBeforeVoice : input, for: state.currentSession?.id)
         }
         if isTwoColumn {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
                 isSidebarVisible.toggle()
             }
         } else {
-            withAnimation(.easeOut(duration: 0.24)) {
-                showDrawer.toggle()
-            }
+            showDrawer.toggle()
         }
     }
 
     private func toggleChatSearchAction() {
         dismissKeyboard()
-        let opening = !showChatSearch
-        withAnimation(.easeOut(duration: 0.18)) {
-            showChatSearch = opening
-            if !opening {
-                chatSearchQuery = ""
-                chatSearchIndex = 0
-                chatSearchFocused = false
-            }
-        }
-        if opening {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                chatSearchFocused = true
-            }
+        withAnimation(.easeOut(duration: 0.16)) {
+            showChatSearch.toggle()
         }
     }
 
@@ -989,11 +1197,12 @@ struct ChatView: View {
         }
         dismissKeyboard()
 
+        let lv = RealtimeVoiceManager.shared
         // 判断本次是“恢复正在进行的最小化通话”还是“开启新会话/切换会话通话”
         let shouldResumeExisting: Bool = {
-            if resumeExisting && liveVoice.isCallOngoing { return true }
-            if targetSession == nil && liveVoice.isCallOngoing && liveVoice.isMinimized { return true }
-            if let s = targetSession, liveVoice.isCallOngoing, liveVoice.boundSessionId == s.id { return true }
+            if resumeExisting && lv.isCallOngoing { return true }
+            if targetSession == nil && lv.isCallOngoing && lv.isMinimized { return true }
+            if let s = targetSession, lv.isCallOngoing, lv.boundSessionId == s.id { return true }
             return false
         }()
 
@@ -1013,7 +1222,7 @@ struct ChatView: View {
         // 恢复最小化通话时不关闭侧边栏与侧滑子页，再次收起可无缝回到用户刚才浏览的历史列表或设置页
         if !shouldResumeExisting {
             if showDrawer {
-                withAnimation(.easeOut(duration: 0.20)) { showDrawer = false }
+                showDrawer = false
             }
             if chatSubpage != nil { closeChatSubpageImmediate() }
         }
@@ -1029,12 +1238,12 @@ struct ChatView: View {
 
         let fallbackSession = targetSession ?? state.currentSession
         let fallbackContext = LiveVoiceSessionContext(
-            sessionId: shouldResumeExisting ? (liveVoice.boundSessionId ?? fallbackSession?.id) : fallbackSession?.id,
+            sessionId: shouldResumeExisting ? (lv.boundSessionId ?? fallbackSession?.id) : fallbackSession?.id,
             conversationId: shouldResumeExisting
-                ? (liveVoice.boundConversationId ?? state.conversationId ?? fallbackSession?.conversationId)
+                ? (lv.boundConversationId ?? state.conversationId ?? fallbackSession?.conversationId)
                 : (targetSession?.conversationId ?? state.conversationId ?? fallbackSession?.conversationId),
             sessionTitle: shouldResumeExisting
-                ? (liveVoice.boundSessionTitle ?? fallbackSession.map { state.title(of: $0) })
+                ? (lv.boundSessionTitle ?? fallbackSession.map { state.title(of: $0) })
                 : fallbackSession.map { state.title(of: $0) }
         )
 
@@ -1182,37 +1391,39 @@ struct ChatView: View {
         let isHere = state.currentRunningTask?.taskId == rt.taskId
         let extraCount = max(0, rt.subagentCount + max(0, state.runningCount - 1))
 
-        let infoContent = HStack(spacing: 7) {
+        let infoContent = HStack(spacing: 8) {
             ProgressView()
                 .scaleEffect(0.68)
+                .tint(appearance.accent)
                 .frame(width: 14, height: 14)
 
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Text(isHere ? "当前运行中" : (rt.title.isEmpty ? "后台运行中" : rt.title))
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(AgyTheme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .layoutPriority(isHere ? 1 : 0)
                 if let tool = rt.latestTool, !tool.isEmpty {
                     Text(ToolDescribe.title(tool))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.orange)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(AgyTheme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Color.orange.opacity(0.14), in: Capsule())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(AgyTheme.surfacePill, in: Capsule())
+                        .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.5))
                         .frame(maxWidth: 112, alignment: .leading)
                 }
                 if extraCount > 0 {
                     Text("+\(extraCount)")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(appearance.onAccent)
                         .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
-                        .background(Color.orange, in: Capsule())
+                        .background(appearance.accent, in: Capsule())
                 }
             }
 
@@ -1220,7 +1431,7 @@ struct ChatView: View {
 
             Text(rt.startedAt, style: .timer)
                 .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AgyTheme.textSecondary)
                 .monospacedDigit()
                 .fixedSize(horizontal: true, vertical: false)
 
@@ -1234,8 +1445,8 @@ struct ChatView: View {
                 .foregroundStyle(appearance.accent)
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(appearance.accent.opacity(0.12), in: Capsule())
+                .padding(.vertical, 4.5)
+                .background(appearance.accent.opacity(0.13), in: Capsule())
             }
         }
         .contentShape(Rectangle())
@@ -1253,9 +1464,8 @@ struct ChatView: View {
                 .accessibilityLabel("查看运行中的任务")
             }
 
-            // 视觉与物理分隔线：将“查看/任务区”与破坏性“停止”按钮清晰隔离，杜绝点查看时误杀后台任务
             Rectangle()
-                .fill(Color(.separator).opacity(0.35))
+                .fill(AgyTheme.hairline)
                 .frame(width: 0.7, height: 18)
                 .padding(.horizontal, 2)
 
@@ -1264,113 +1474,116 @@ struct ChatView: View {
                 confirmStopBannerTask = rt
             } label: {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(.red)
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(AgyTheme.crimson)
                     .frame(width: 28, height: 28)
-                    .background(Color.red.opacity(0.12), in: Circle())
-                    .overlay(Circle().stroke(Color.red.opacity(0.24), lineWidth: 0.7))
+                    .background(AgyTheme.crimson.opacity(0.13), in: Circle())
+                    .overlay(Circle().stroke(AgyTheme.crimson.opacity(0.32), lineWidth: 0.7))
                     .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressableButtonStyle())
             .accessibilityLabel("停止运行中的任务")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(.secondarySystemBackground).opacity(0.92))
-        )
+        .padding(.vertical, 7.5)
+        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color(.separator).opacity(0.26), lineWidth: 0.6)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(AgyTheme.hairline, lineWidth: 0.75)
         )
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.top, 2)
-        .padding(.bottom, 6)
+        .padding(.bottom, 7)
     }
 
     private func header(isTwoColumn: Bool) -> some View {
         HStack(spacing: 8) {
-            // 左侧：极简侧栏按钮（宽屏双栏下支持折叠/展开常驻侧边栏，窄屏下打开抽屉）
+            // 左侧：极简侧栏按钮（宽屏双栏下支持折叠/展开常驻侧边栏，窄屏下打开 1:1 抽屉）
             Button {
                 toggleSidebarOrDrawer(isTwoColumn: isTwoColumn)
             } label: {
-                Image(systemName: "sidebar.left")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(isTwoColumn && isSidebarVisible ? appearance.accent : .primary)
-                    .frame(width: 36, height: 36)
+                Image(systemName: isTwoColumn ? "sidebar.left" : "line.3.horizontal")
+                    .font(.system(size: isTwoColumn ? 17.5 : 17, weight: .medium))
+                    .foregroundStyle(isTwoColumn && isSidebarVisible ? appearance.accent : AgyTheme.textPrimary)
+                    .frame(width: 38, height: 38)
                     .background(
                         (isTwoColumn && isSidebarVisible)
-                            ? appearance.accent.opacity(0.11)
+                            ? appearance.accent.opacity(0.12)
                             : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                     )
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressableButtonStyle())
             .accessibilityLabel(isTwoColumn ? (isSidebarVisible ? "收起侧栏" : "展开侧栏") : "打开侧栏")
 
             Spacer(minLength: 4)
 
-            // 中央：通透模型选择胶囊（完整展示模型名，不再被挤压截断，不含账户切换）
+            // 中央：Stitch Obsidian Studio 模型选择胶囊（含状态点、模型名、Plan/Effort 微标签）
             Button { showModelPicker = true } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(state.isCurrentTaskRunning ? appearance.accent : AgyTheme.mint)
+                        .frame(width: 6.5, height: 6.5)
+
                     Text(state.currentModelName)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(AgyTheme.textPrimary)
                         .lineLimit(1)
 
                     if state.agentMode == "plan" {
                         Text("Plan")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(.indigo)
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
                             .background(Color.indigo.opacity(0.14), in: Capsule())
                     }
                     if let eff = state.effortDisplayBadge {
                         Text(eff)
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(appearance.accent)
-                            .padding(.horizontal, 5)
+                            .foregroundStyle(AgyTheme.textSecondary)
+                            .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
-                            .background(appearance.accent.opacity(0.12), in: Capsule())
+                            .background(AgyTheme.surfacePill, in: Capsule())
                     }
 
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(AgyTheme.textTertiary)
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(Color(.secondarySystemBackground).opacity(0.72), in: Capsule())
+                .frame(height: 36)
+                .background(AgyTheme.surface, in: Capsule())
                 .overlay(
-                    Capsule().stroke(Color(.separator).opacity(0.20), lineWidth: 0.5)
+                    Capsule().stroke(AgyTheme.hairline, lineWidth: 0.75)
                 )
             }
             .buttonStyle(PressableButtonStyle())
 
             Spacer(minLength: 4)
 
-            // 右侧：仅在有后台任务时显示精巧运行胶囊 + 极简新建对话图标
+            // 右侧：运行态胶囊 + 工具菜单 + 新建对话
             HStack(spacing: 2) {
                 if state.runningCount > 0 {
                     Button {
                         showRunningList = true
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 4.5) {
                             Circle()
-                                .fill(Color.orange)
+                                .fill(appearance.accent)
                                 .frame(width: 6.5, height: 6.5)
                             Text("\(state.runningCount)")
                                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.orange)
+                                .monospacedDigit()
+                                .foregroundStyle(appearance.accent)
                         }
-                        .padding(.horizontal, 8)
-                        .frame(height: 28)
-                        .background(Color.orange.opacity(0.13), in: Capsule())
+                        .padding(.horizontal, 9)
+                        .frame(height: 30)
+                        .background(appearance.accent.opacity(0.13), in: Capsule())
+                        .overlay(Capsule().stroke(appearance.accent.opacity(0.32), lineWidth: 0.65))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableButtonStyle())
                     .accessibilityLabel("查看运行中任务")
                 }
 
@@ -1443,10 +1656,10 @@ struct ChatView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .frame(width: 34, height: 36)
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16.5, weight: .semibold))
+                        .foregroundStyle(AgyTheme.textPrimary)
+                        .frame(width: 34, height: 38)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("更多工具")
@@ -1455,18 +1668,18 @@ struct ChatView: View {
                     startNewChatAction()
                 } label: {
                     Image(systemName: "square.and.pencil")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .frame(width: 36, height: 36)
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(AgyTheme.textPrimary)
+                        .frame(width: 36, height: 38)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressableButtonStyle())
                 .accessibilityLabel("发起新对话")
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(Color(.systemBackground))
+        .padding(.vertical, 6)
+        .background(AgyTheme.canvas)
     }
 
     private func openEditor(for item: ChatItem) {
@@ -1499,284 +1712,7 @@ struct ChatView: View {
         return "编辑中：\(short)"
     }
 
-    // MARK: - 消息列表
-
-    private func unitMatchesQuery(_ unit: ChatDisplayUnit, lowerQuery kw: String) -> Bool {
-        guard !kw.isEmpty else { return false }
-        func itemMatches(_ it: ChatItem) -> Bool {
-            switch it.kind {
-            case .user(let t, _, let paths):
-                return t.lowercased().contains(kw) || paths.contains { $0.lowercased().contains(kw) }
-            case .assistant(let t), .note(let t), .thought(let t), .error(let t):
-                return t.lowercased().contains(kw)
-            case .tool(let name, let inp, let out, _, _):
-                return name.lowercased().contains(kw) || inp.lowercased().contains(kw) || (out?.lowercased().contains(kw) ?? false)
-            default:
-                return false
-            }
-        }
-        switch unit {
-        case .single(let it): return itemMatches(it)
-        case .toolGroup(_, let items, _): return items.contains(where: itemMatches)
-        }
-    }
-
-    private func messageList(readingMaxWidth: CGFloat) -> some View {
-        ScrollViewReader { proxy in
-            let units = displayUnits
-            let kw = showChatSearch ? chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : ""
-            let matchedIds: [UUID] = kw.isEmpty ? [] : units.filter { unitMatchesQuery($0, lowerQuery: kw) }.map(\.id)
-            let activeSearchId: UUID? = matchedIds.isEmpty ? nil : matchedIds[max(0, min(chatSearchIndex, matchedIds.count - 1))]
-
-            VStack(spacing: 0) {
-                if showChatSearch {
-                    HStack(spacing: 8) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                            TextField("搜索本会话内容…", text: $chatSearchQuery)
-                                .font(.system(size: 14))
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled(true)
-                                .focused($chatSearchFocused)
-                                .submitLabel(.search)
-                                .onSubmit {
-                                    chatSearchFocused = false
-                                    if let id = activeSearchId {
-                                        stickBottom = false
-                                        withAnimation(.easeInOut(duration: 0.22)) {
-                                            proxy.scrollTo(id, anchor: .center)
-                                        }
-                                    }
-                                }
-                            if !chatSearchQuery.isEmpty {
-                                Button {
-                                    chatSearchQuery = ""
-                                    chatSearchIndex = 0
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 13.5))
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                        if !kw.isEmpty {
-                            Text(matchedIds.isEmpty ? "0" : "\(min(chatSearchIndex + 1, matchedIds.count))/\(matchedIds.count)")
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(matchedIds.isEmpty ? Color.secondary : appearance.accent)
-                        }
-
-                        Button {
-                            guard !matchedIds.isEmpty else { return }
-                            chatSearchFocused = false
-                            chatSearchIndex = (chatSearchIndex - 1 + matchedIds.count) % matchedIds.count
-                            stickBottom = false
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                proxy.scrollTo(matchedIds[chatSearchIndex], anchor: .center)
-                            }
-                        } label: {
-                            Image(systemName: "chevron.up")
-                                .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 26, height: 26)
-                        }
-                        .disabled(matchedIds.isEmpty)
-
-                        Button {
-                            guard !matchedIds.isEmpty else { return }
-                            chatSearchFocused = false
-                            chatSearchIndex = (chatSearchIndex + 1) % matchedIds.count
-                            stickBottom = false
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                proxy.scrollTo(matchedIds[chatSearchIndex], anchor: .center)
-                            }
-                        } label: {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 26, height: 26)
-                        }
-                        .disabled(matchedIds.isEmpty)
-
-                        Button("完成") {
-                            chatSearchFocused = false
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                showChatSearch = false
-                                chatSearchQuery = ""
-                                chatSearchIndex = 0
-                            }
-                        }
-                        .font(.system(size: 13, weight: .medium))
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .frame(maxWidth: readingMaxWidth)
-                    .frame(maxWidth: .infinity)
-                    .background(Color(.secondarySystemBackground))
-                    .overlay(alignment: .bottom) { Divider().opacity(0.35) }
-                    .onChange(of: chatSearchQuery) { _ in
-                        chatSearchIndex = 0
-                        let nextKw = chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if !nextKw.isEmpty, let first = units.first(where: { unitMatchesQuery($0, lowerQuery: nextKw) }) {
-                            stickBottom = false
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                proxy.scrollTo(first.id, anchor: .center)
-                            }
-                        }
-                    }
-                }
-
-                List {
-                    if state.items.isEmpty {
-                        Group {
-                            if state.loadingSession != nil {
-                                loadingState
-                            } else {
-                                emptyState
-                            }
-                        }
-                        .frame(maxWidth: readingMaxWidth)
-                        .frame(maxWidth: .infinity)
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
-                    }
-
-                    let lastId = units.last?.id
-                    ForEach(units) { unit in
-                        ChatUnitRow(
-                            unit: unit,
-                            isLive: state.isCurrentTaskRunning && lastId == unit.id,
-                            canRecover: !state.isCurrentTaskRunning && lastId == unit.id,
-                            isSearchHighlighted: activeSearchId == unit.id,
-                            fontScaleRaw: appearance.fontScale.rawValue,
-                            accentThemeRaw: appearance.accentTheme.rawValue,
-                            speakingItemId: speech.speakingItemId,
-                            loadingTTSItemId: speech.loadingTTSItemId,
-                            menu: assistantMenu,
-                            onMenu: { assistantMenu = $0 },
-                            actions: rowActions
-                        )
-                        .equatable()
-                        .frame(maxWidth: readingMaxWidth, alignment: .leading)
-                        .frame(maxWidth: .infinity)
-                        .id(unit.id)
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                    }
-
-                if state.isCurrentTaskRunning {
-                    HStack(spacing: 7) {
-                        ProgressView().scaleEffect(0.7)
-                        Text(state.items.isEmpty ? "正在准备…" : "正在思考与执行…")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: readingMaxWidth, alignment: .leading)
-                    .frame(maxWidth: .infinity)
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                    .id("running")
-                }
-
-                Color.clear
-                    .frame(height: 12)
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0))
-                    .id("bottom-sentinel")
-                    .onAppear {
-                        if showBackToBottom { withAnimation(.easeOut(duration: 0.18)) { showBackToBottom = false } }
-                        stickBottom = true
-                    }
-                    .onDisappear {
-                        if !stickBottom && !showBackToBottom {
-                            withAnimation(.easeOut(duration: 0.18)) { showBackToBottom = true }
-                        }
-                    }
-            }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .environment(\.defaultMinListRowHeight, 8)
-            .background(Color(.systemBackground))
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 12)
-                    .onEnded { value in
-                        // 手指向下拉（translation.height > 0）= 页面向上翻看历史，解除自动贴底
-                        if value.translation.height > 28 {
-                            withAnimation(.easeOut(duration: 0.18)) { showBackToBottom = true }
-                            stickBottom = false
-                        } else if value.translation.height < -28 {
-                            turnCursor = -1
-                        }
-                    }
-            )
-            .id(state.currentSession?.id ?? "draft")
-            .scrollDismissesKeyboard(.immediately)
-            .overlay {
-                if state.loadingSession != nil && state.items.isEmpty {
-                    loadingState
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color(.systemBackground))
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                floatingButtons(proxy)
-                    .padding(.trailing, 12)
-                    .padding(.bottom, 10)
-                    .animation(.easeOut(duration: 0.18), value: showBackToBottom)
-            }
-            .onChange(of: state.isCurrentTaskRunning) { running in
-                if running {
-                    stickBottom = true
-                    showBackToBottom = false
-                    DispatchQueue.main.async {
-                        withAnimation(nil) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
-                    }
-                    turnCursor = -1
-                } else if stickBottom {
-                    forceScrollToBottom(proxy)
-                }
-            }
-            .onChange(of: state.streamTick) { _ in
-                guard stickBottom else { return }
-                let now = Date()
-                trailingScrollTask?.cancel()
-                if now.timeIntervalSince(lastStreamScroll) > 0.12 {
-                    lastStreamScroll = now
-                    DispatchQueue.main.async {
-                        withAnimation(nil) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
-                    }
-                } else {
-                    // 尾部补滚：绝不丢掉最后一段输出或回放结束时的滚底事件
-                    trailingScrollTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 140_000_000)
-                        guard !Task.isCancelled, stickBottom else { return }
-                        lastStreamScroll = Date()
-                        withAnimation(nil) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
-                    }
-                }
-            }
-            .onChange(of: state.currentSession?.id) { _ in
-                turnCursor = -1
-                forceScrollToBottom(proxy)
-            }
-            .onChange(of: state.loadingSession) { loading in
-                if loading == nil { forceScrollToBottom(proxy) }
-            }
-            .onAppear {
-                forceScrollToBottom(proxy)
-            }
-            }
-        }
-    }
+    // MARK: - 消息列表回调（正文列表已独立隔离至 ChatMessageListSection，打字时零重算）
 
     private var rowActions: MessageActions {
         MessageActions(
@@ -1791,7 +1727,7 @@ struct ChatView: View {
                 Task { await state.deleteFrom(itemId: it.id) }
             },
             speak: { it, text in
-                if liveVoice.isCallOngoing {
+                if RealtimeVoiceManager.shared.isCallOngoing {
                     state.showToast("实时语音通话进行中，请先挂断后再使用朗读")
                     return
                 }
@@ -1816,226 +1752,10 @@ struct ChatView: View {
         )
     }
 
-    // MARK: - 悬浮滚动按钮
-
-    private func forceScrollToBottom(_ proxy: ScrollViewProxy, immediate: Bool = false) {
-        showBackToBottom = false
-        stickBottom = true
-        let delays = immediate ? [0.02] : [0.02, 0.16, 0.42]
-        for delay in delays {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                withAnimation(nil) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func floatingButtons(_ proxy: ScrollViewProxy) -> some View {
-        if showBackToBottom {
-            VStack(spacing: 8) {
-                if !userTurns.isEmpty {
-                    let canUp = prevIndex() != nil
-                    Button {
-                        guard let i = prevIndex() else { return }
-                        turnCursor = i
-                        stickBottom = false
-                        withAnimation(.easeInOut(duration: 0.24)) {
-                            proxy.scrollTo(userTurns[i].1.id, anchor: .top)
-                        }
-                    } label: {
-                        fabIcon("chevron.up", disabled: !canUp)
-                    }
-                    .buttonStyle(PressableButtonStyle())
-                    .disabled(!canUp)
-                    .accessibilityLabel("回上一轮")
-                }
-                if turnCursor >= 0 {
-                    let canDown = nextIndex() != nil
-                    Button {
-                        guard let i = nextIndex() else { return }
-                        turnCursor = i
-                        withAnimation(.easeInOut(duration: 0.24)) {
-                            proxy.scrollTo(userTurns[i].1.id, anchor: .top)
-                        }
-                    } label: {
-                        fabIcon("chevron.down", disabled: !canDown)
-                    }
-                    .buttonStyle(PressableButtonStyle())
-                    .disabled(!canDown)
-                    .accessibilityLabel("回下一轮")
-                }
-                Button {
-                    turnCursor = -1
-                    stickBottom = true
-                    forceScrollToBottom(proxy)
-                } label: {
-                    fabIcon("arrow.down.to.line")
-                }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("回到底部")
-            }
-            .transition(.opacity.combined(with: .scale(scale: 0.9)))
-        }
-    }
-
-    private func fabIcon(_ name: String, disabled: Bool = false) -> some View {
-        Image(systemName: name)
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(disabled ? Color.secondary.opacity(0.38) : Color.primary.opacity(0.85))
-            .frame(width: 34, height: 34)
-            .background(.ultraThinMaterial, in: Circle())
-            .overlay(Circle().stroke(Color(.separator).opacity(0.32), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
-    }
-
-    private var userTurns: [(Int, ChatItem)] {
-        state.items.enumerated().compactMap { idx, item in
-            if case .user = item.kind { return (idx, item) }
-            return nil
-        }
-    }
-
-    private func prevIndex() -> Int? {
-        let users = userTurns
-        guard !users.isEmpty else { return nil }
-        let start = turnCursor < 0 ? users.count - 1 : turnCursor - 1
-        guard start >= 0, start < users.count else { return nil }
-        return start
-    }
-
-    private func nextIndex() -> Int? {
-        let users = userTurns
-        guard !users.isEmpty, turnCursor >= 0 else { return nil }
-        let start = turnCursor + 1
-        guard start >= 0, start < users.count else { return nil }
-        return start
-    }
-
     private func dismissKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                         to: nil, from: nil, for: nil)
         inputFocused = false
-    }
-
-    private var loadingState: some View {
-        VStack(spacing: 12) {
-            Spacer(minLength: 120)
-            ProgressView()
-            Text("正在载入会话…")
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 120)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 16) {
-            Spacer(minLength: 48)
-
-            ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [appearance.accent.opacity(0.16), appearance.accent.opacity(0.0)],
-                            center: .center,
-                            startRadius: 10,
-                            endRadius: 56
-                        )
-                    )
-                    .frame(width: 110, height: 110)
-
-                Image("AppLogo")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 64, height: 64)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
-                    )
-                    .shadow(color: .black.opacity(0.10), radius: 14, y: 4)
-            }
-
-            VStack(spacing: 5) {
-                Text("有什么可以帮你的？")
-                    .font(.system(size: 21, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Text("输入 / 唤出指令与终端，输入 @ 引用工作区文件")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(.secondary)
-            }
-
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                emptyQuickCard(
-                    title: "MCP 服务器",
-                    subtitle: state.enabledMCPCount > 0 ? "已启用 \(state.enabledMCPCount) 个" : "接入外部工具",
-                    icon: "point.3.connected.trianglepath.dotted",
-                    tint: .blue
-                ) { openChatSubpage(.mcp) }
-
-                emptyQuickCard(
-                    title: "环境变量",
-                    subtitle: state.enabledEnvCount > 0 ? "已配置 \(state.enabledEnvCount) 项" : "密钥与参数",
-                    icon: "key.radiowaves.forward",
-                    tint: .orange
-                ) { openChatSubpage(.env) }
-
-                emptyQuickCard(
-                    title: "记忆与设定",
-                    subtitle: "人格与 GEMINI.md",
-                    icon: "brain.head.profile",
-                    tint: .purple
-                ) { openChatSubpage(.memory) }
-
-                emptyQuickCard(
-                    title: "/ 快捷指令",
-                    subtitle: "技能、模式与命令",
-                    icon: "terminal",
-                    tint: .teal
-                ) {
-                    input = "/"
-                    inputFocused = true
-                }
-            }
-            .padding(.horizontal, 6)
-            .padding(.top, 8)
-
-            Spacer(minLength: 48)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private func emptyQuickCard(title: String, subtitle: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 30, height: 30)
-                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text(title)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 10)
-            .background(Color(.secondarySystemBackground).opacity(0.68), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .stroke(Color(.separator).opacity(0.22), lineWidth: 0.5)
-            )
-        }
-        .buttonStyle(PressableButtonStyle())
     }
 
     // MARK: - 撤回草稿转移条
@@ -2080,7 +1800,7 @@ struct ChatView: View {
 
     private func startVoiceInput() {
         guard !isStartingVoiceInput, !speech.isRecording, !speech.isTranscribing else { return }
-        if liveVoice.isCallOngoing {
+        if RealtimeVoiceManager.shared.isCallOngoing {
             state.showToast("实时语音通话进行中，请先挂断后再使用语音输入")
             return
         }
@@ -2197,14 +1917,16 @@ struct ChatView: View {
 
     private var slashMenuItems: [SlashMenuItem] {
         guard let q = activeSlashQuery else { return [] }
+        let liveConfigured = RealtimeVoiceManager.shared.isConfigured
+        let liveModelLabel = RealtimeVoiceManager.shared.config.shortModelLabel
         var all: [SlashMenuItem] = [
             SlashMenuItem(
                 id: "cmd-live",
                 trigger: "/live",
                 title: "实时语音对话 (Live)",
-                subtitle: liveVoice.isConfigured ? "当前模型：\(liveVoice.config.shortModelLabel) · 全双工自由打断" : "配置任意 Realtime 语音网关，边聊边调 Antigravity",
+                subtitle: liveConfigured ? "当前模型：\(liveModelLabel) · 全双工自由打断" : "配置任意 Realtime 语音网关，边聊边调 Antigravity",
                 icon: "waveform.and.mic",
-                tag: liveVoice.isConfigured ? "Live" : "去配置",
+                tag: liveConfigured ? "Live" : "去配置",
                 tagColor: .cyan
             ) {
                 input = ""
@@ -2355,7 +2077,7 @@ struct ChatView: View {
                 title: "语音服务设置 (Live / TTS / STT)",
                 subtitle: "配置实时语音网关、自定义朗读模型与语音转录 API",
                 icon: "waveform",
-                tag: liveVoice.isConfigured ? "Live" : (speech.activeVoiceSummaryBadge ?? "系统"),
+                tag: liveConfigured ? "Live" : (speech.activeVoiceSummaryBadge ?? "系统"),
                 tagColor: .pink
             ) {
                 input = ""
@@ -2509,14 +2231,12 @@ struct ChatView: View {
                 }
             }
             .frame(maxHeight: min(CGFloat(items.count) * 52, 224))
-            .background(Color(.secondarySystemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(AgyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(Color.primary.opacity(0.1), lineWidth: 0.8)
+                    .stroke(AgyTheme.hairlineStrong, lineWidth: 0.8)
             )
-            .shadow(color: .black.opacity(0.08), radius: 10, y: -2)
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.top, 6)
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
@@ -2670,14 +2390,12 @@ struct ChatView: View {
                     .padding(.vertical, 10)
                 }
             }
-            .background(Color(.secondarySystemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(AgyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(Color.primary.opacity(0.1), lineWidth: 0.8)
+                    .stroke(AgyTheme.hairlineStrong, lineWidth: 0.8)
             )
-            .shadow(color: .black.opacity(0.08), radius: 10, y: -2)
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.top, 6)
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
@@ -2929,17 +2647,7 @@ struct ChatView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("取消语音输入")
 
-                        let dotLevels = Array(speech.levels.suffix(14))
-                        HStack(alignment: .center, spacing: 5.5) {
-                            ForEach(Array(dotLevels.enumerated()), id: \.offset) { _, lvl in
-                                Capsule()
-                                    .fill(Color.primary.opacity(lvl > 0.22 ? 0.82 : 0.42))
-                                    .frame(width: 3, height: max(3.2, lvl * 22))
-                            }
-                        }
-                        .frame(height: 24)
-                        .frame(maxWidth: .infinity)
-                        .animation(.easeOut(duration: 0.08), value: speech.levels)
+                        VoiceWaveformDotsView()
 
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -2947,10 +2655,11 @@ struct ChatView: View {
                             _ = speech.stopRecording()
                         } label: {
                             Image(systemName: "square")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 42, height: 42)
-                                .background(Color(.tertiarySystemFill), in: Circle())
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textPrimary)
+                                .frame(width: 40, height: 40)
+                                .background(AgyTheme.surfacePill, in: Circle())
+                                .overlay(Circle().stroke(AgyTheme.hairline, lineWidth: 0.7))
                                 .contentShape(Circle())
                         }
                         .buttonStyle(PressableButtonStyle())
@@ -2969,15 +2678,15 @@ struct ChatView: View {
                                         .scaleEffect(0.75)
                                 } else {
                                     Image(systemName: state.isCurrentTaskRunning ? "bolt.fill" : "arrow.up")
-                                        .font(.system(size: 16.5, weight: .bold))
+                                        .font(.system(size: 16, weight: .bold))
                                         .foregroundStyle(state.isCurrentTaskRunning ? Color.white : appearance.onAccent)
                                 }
                             }
-                            .frame(width: 42, height: 42)
+                            .frame(width: 40, height: 40)
                             .background(
                                 state.isUploadingAttachments
                                     ? appearance.accent.opacity(0.60)
-                                    : (state.isCurrentTaskRunning ? Color.orange : appearance.accent),
+                                    : (state.isCurrentTaskRunning ? AgyTheme.amber : appearance.accent),
                                 in: Circle()
                             )
                             .contentShape(Circle())
@@ -3129,7 +2838,7 @@ struct ChatView: View {
                         }
                         .accessibilityLabel("语音输入")
 
-                        // 发送 / 排队 / 停止 / 实时语音入口键（42×42 大圆形热区，与左侧麦克风保留清晰间距）
+                        // 发送 / 排队 / 停止 / 实时语音入口键（Stitch 40×40 圆形主动作键）
                         Button {
                             if state.isUploadingAttachments { return }
                             let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3145,22 +2854,16 @@ struct ChatView: View {
                                     ProgressView()
                                         .tint(appearance.onAccent)
                                         .scaleEffect(0.75)
+                                        .frame(width: 40, height: 40)
+                                        .background(appearance.accent.opacity(0.72), in: Circle())
                                 } else if isIdleEmptyComposer {
-                                    Image(systemName: "waveform")
-                                        .font(.system(size: 17, weight: .semibold))
-                                        .foregroundStyle((liveVoice.isCallOngoing && liveVoice.isMinimized) ? .white : appearance.accent)
+                                    ComposerLiveVoiceButtonFace(accent: appearance.accent)
                                 } else {
                                     Image(systemName: isQueueMode ? "bolt.fill" : (state.isCurrentTaskRunning ? "stop.fill" : "arrow.up"))
-                                        .font(.system(size: 16.5, weight: .bold))
+                                        .font(.system(size: 16, weight: .bold))
                                         .foregroundStyle(sendButtonIconColor)
-                                }
-                            }
-                            .frame(width: 42, height: 42)
-                            .background(buttonColor)
-                            .clipShape(Circle())
-                            .overlay {
-                                if isIdleEmptyComposer && !liveVoice.isConfigured {
-                                    Circle().stroke(appearance.accent.opacity(0.38), lineWidth: 1.0)
+                                        .frame(width: 40, height: 40)
+                                        .background(buttonColor, in: Circle())
                                 }
                             }
                         }
@@ -3182,28 +2885,26 @@ struct ChatView: View {
                         }
                         .accessibilityLabel(
                             isIdleEmptyComposer
-                                ? ((liveVoice.isCallOngoing && liveVoice.isMinimized) ? "展开进行中的实时语音通话" : "开启实时语音对话")
+                                ? "实时语音对话"
                                 : (isQueueMode ? "中途插话继续" : (state.isCurrentTaskRunning ? "停止" : "发送"))
                         )
                     }
                 }
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 7)
-            .background(Color(.secondarySystemBackground).opacity(0.90))
-            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .padding(.vertical, 6.5)
+            .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .stroke(inputFocused ? appearance.accent.opacity(0.55)
-                                         : Color(.separator).opacity(0.28),
-                            lineWidth: inputFocused ? 1.2 : 0.7)
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .stroke(inputFocused ? appearance.accent.opacity(0.62)
+                                         : AgyTheme.hairline,
+                            lineWidth: inputFocused ? 1.15 : 0.75)
             )
-            .shadow(color: .black.opacity(inputFocused ? 0.07 : 0.04), radius: 12, y: 3)
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.top, 6)
             .padding(.bottom, 10)
-            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: speech.isRecording)
-            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: speech.isTranscribing)
+            .animation(.spring(response: 0.25, dampingFraction: 0.90), value: speech.isRecording)
+            .animation(.spring(response: 0.25, dampingFraction: 0.90), value: speech.isTranscribing)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24)
                     .onEnded { v in
@@ -3215,8 +2916,10 @@ struct ChatView: View {
         }
         .frame(maxWidth: readingMaxWidth)
         .frame(maxWidth: .infinity)
-        .background(Color(.systemBackground))
-        .overlay(alignment: .top) { Divider().opacity(0.18) }
+        .background(AgyTheme.canvas)
+        .overlay(alignment: .top) {
+            Rectangle().fill(AgyTheme.hairline).frame(height: 0.5)
+        }
     }
 
     private var transcribingStatusText: String {
@@ -3248,11 +2951,8 @@ struct ChatView: View {
 
     private var buttonColor: Color {
         if state.isUploadingAttachments { return appearance.accent.opacity(0.78) }
-        if isQueueMode { return .orange }
-        if state.isCurrentTaskRunning { return .red }
-        if isIdleEmptyComposer && liveVoice.isCallOngoing && liveVoice.isMinimized {
-            return Color(red: 0.12, green: 0.72, blue: 0.45)
-        }
+        if isQueueMode { return AgyTheme.amber }
+        if state.isCurrentTaskRunning { return AgyTheme.crimson }
         if isIdleEmptyComposer {
             return appearance.accent.opacity(0.14)
         }
@@ -3489,11 +3189,14 @@ struct ChatView: View {
                                     state.setReasoningEffort(opt.id)
                                 } label: {
                                     Text(opt.label)
-                                        .font(.system(size: 12, weight: selected ? .semibold : .regular, design: .monospaced))
-                                        .foregroundStyle(selected ? appearance.onAccent : .primary)
+                                        .font(.system(size: 12, weight: selected ? .semibold : .medium, design: .monospaced))
+                                        .foregroundStyle(selected ? appearance.onAccent : AgyTheme.textSecondary)
                                         .padding(.horizontal, 11)
-                                        .padding(.vertical, 5)
-                                        .background(selected ? appearance.accent : Color(.secondarySystemBackground), in: Capsule())
+                                        .padding(.vertical, 5.5)
+                                        .background(selected ? appearance.accent : AgyTheme.surface, in: Capsule())
+                                        .overlay(
+                                            Capsule().stroke(selected ? Color.clear : AgyTheme.hairline, lineWidth: 0.7)
+                                        )
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -3546,6 +3249,7 @@ struct ChatView: View {
         .task(id: "\(state.currentInstanceId)|\(state.activeAccountId ?? "")") {
             await state.refreshModels(force: false)
         }
+        .background(AgyTheme.canvas.ignoresSafeArea())
         .presentationDetents([.height(modelSheetHeight)])
         .presentationDragIndicator(.visible)
     }
@@ -3647,6 +3351,7 @@ struct ChatView: View {
         .task(id: "\(state.currentInstanceId)|\(state.activeAccountId ?? "")") {
             await state.refreshModels(force: false)
         }
+        .background(AgyTheme.canvas.ignoresSafeArea())
         .presentationDetents([.height(min(100 + CGFloat(state.modelOptions.count) * 58 + 24, 580)), .large])
         .presentationDragIndicator(.visible)
     }
@@ -3794,8 +3499,589 @@ struct ChatView: View {
         .task(id: state.currentInstanceId) {
             await state.refreshAccounts(withQuota: true, force: false)
         }
+        .background(AgyTheme.canvas.ignoresSafeArea())
         .presentationDetents([.height(min(170 + CGFloat(max(1, state.accounts.count)) * 64, 460)), .medium])
         .presentationDragIndicator(.visible)
+    }
+}
+
+// MARK: - 独立隔离的消息列表区域（彻底与输入框 draft/focus/slash 隔离，打字与点击零重算）
+
+private struct ChatMessageListSection: View {
+    @EnvironmentObject var state: AppState
+    @ObservedObject private var speech = SpeechManager.shared
+    @ObservedObject private var appearance = AppearanceSettings.shared
+
+    let readingMaxWidth: CGFloat
+    @Binding var showChatSearch: Bool
+    let callbacks: ChatListCallbacksBox
+
+    @State private var showBackToBottom = false
+    @State private var stickBottom = true
+    @State private var lastStreamScroll = Date.distantPast
+    @State private var trailingScrollTask: Task<Void, Never>?
+    @State private var turnCursor: Int = -1
+    @State private var chatSearchQuery = ""
+    @State private var chatSearchIndex = 0
+    @FocusState private var chatSearchFocused: Bool
+
+    private func isToolOrNote(_ kind: ChatItemKind) -> Bool {
+        switch kind {
+        case .tool, .note: return true
+        default: return false
+        }
+    }
+
+    private var displayUnits: [ChatDisplayUnit] {
+        let items = state.items.filter {
+            if case .usage = $0.kind { return false }
+            return true
+        }
+        let foldBoundary = items.lastIndex(where: {
+            if case .user = $0.kind { return true }
+            return false
+        }) ?? 0
+
+        var out: [ChatDisplayUnit] = []
+        out.reserveCapacity(items.count)
+        var i = 0
+        while i < items.count {
+            if isToolOrNote(items[i].kind) {
+                let inHistory = i < foldBoundary
+                let limit = inHistory ? foldBoundary : items.count
+                var j = i
+                var toolCount = 0
+                while j < limit && isToolOrNote(items[j].kind) {
+                    if case .tool = items[j].kind { toolCount += 1 }
+                    j += 1
+                }
+                if toolCount >= 2 {
+                    let slice = Array(items[i..<j])
+                    let isLiveGroup: Bool
+                    if inHistory {
+                        isLiveGroup = false
+                    } else {
+                        let hasTrailingAssistant = j < items.count && items[j...].contains {
+                            if case .assistant = $0.kind { return true }
+                            return false
+                        }
+                        isLiveGroup = state.isCurrentTaskRunning || !hasTrailingAssistant
+                    }
+                    out.append(.toolGroup(id: slice[0].id, items: slice, isLiveGroup: isLiveGroup))
+                    i = j
+                    continue
+                }
+            }
+            out.append(.single(items[i]))
+            i += 1
+        }
+        return out
+    }
+
+    private func unitMatchesQuery(_ unit: ChatDisplayUnit, lowerQuery kw: String) -> Bool {
+        guard !kw.isEmpty else { return false }
+        func itemMatches(_ it: ChatItem) -> Bool {
+            switch it.kind {
+            case .user(let t, _, let paths):
+                return t.lowercased().contains(kw) || paths.contains { $0.lowercased().contains(kw) }
+            case .assistant(let t), .note(let t), .thought(let t), .error(let t):
+                return t.lowercased().contains(kw)
+            case .tool(let name, let inp, let out, _, _):
+                return name.lowercased().contains(kw) || inp.lowercased().contains(kw) || (out?.lowercased().contains(kw) ?? false)
+            default:
+                return false
+            }
+        }
+        switch unit {
+        case .single(let it): return itemMatches(it)
+        case .toolGroup(_, let items, _): return items.contains(where: itemMatches)
+        }
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            let units = displayUnits
+            let kw = showChatSearch ? chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : ""
+            let matchedIds: [UUID] = kw.isEmpty ? [] : units.filter { unitMatchesQuery($0, lowerQuery: kw) }.map(\.id)
+            let activeSearchId: UUID? = matchedIds.isEmpty ? nil : matchedIds[max(0, min(chatSearchIndex, matchedIds.count - 1))]
+
+            VStack(spacing: 0) {
+                if showChatSearch {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13))
+                                .foregroundStyle(AgyTheme.textTertiary)
+                            TextField("搜索本会话内容…", text: $chatSearchQuery)
+                                .font(.system(size: 14))
+                                .foregroundStyle(AgyTheme.textPrimary)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled(true)
+                                .focused($chatSearchFocused)
+                                .submitLabel(.search)
+                                .onSubmit {
+                                    chatSearchFocused = false
+                                    if let id = activeSearchId {
+                                        stickBottom = false
+                                        withAnimation(.easeInOut(duration: 0.22)) {
+                                            proxy.scrollTo(id, anchor: .center)
+                                        }
+                                    }
+                                }
+                            if !chatSearchQuery.isEmpty {
+                                Button {
+                                    chatSearchQuery = ""
+                                    chatSearchIndex = 0
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 13.5))
+                                        .foregroundStyle(AgyTheme.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6.5)
+                        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(AgyTheme.hairline, lineWidth: 0.7)
+                        )
+
+                        if !kw.isEmpty {
+                            Text(matchedIds.isEmpty ? "0" : "\(min(chatSearchIndex + 1, matchedIds.count))/\(matchedIds.count)")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(matchedIds.isEmpty ? AgyTheme.textSecondary : appearance.accent)
+                        }
+
+                        Button {
+                            guard !matchedIds.isEmpty else { return }
+                            chatSearchFocused = false
+                            chatSearchIndex = (chatSearchIndex - 1 + matchedIds.count) % matchedIds.count
+                            stickBottom = false
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(matchedIds[chatSearchIndex], anchor: .center)
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 12, weight: .semibold))
+                                .frame(width: 26, height: 26)
+                        }
+                        .disabled(matchedIds.isEmpty)
+
+                        Button {
+                            guard !matchedIds.isEmpty else { return }
+                            chatSearchFocused = false
+                            chatSearchIndex = (chatSearchIndex + 1) % matchedIds.count
+                            stickBottom = false
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(matchedIds[chatSearchIndex], anchor: .center)
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 12, weight: .semibold))
+                                .frame(width: 26, height: 26)
+                        }
+                        .disabled(matchedIds.isEmpty)
+
+                        Button("完成") {
+                            chatSearchFocused = false
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                showChatSearch = false
+                                chatSearchQuery = ""
+                                chatSearchIndex = 0
+                            }
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(appearance.accent)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: readingMaxWidth)
+                    .frame(maxWidth: .infinity)
+                    .background(AgyTheme.canvas)
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(AgyTheme.hairline).frame(height: 0.6)
+                    }
+                    .onChange(of: chatSearchQuery) { _ in
+                        chatSearchIndex = 0
+                        let nextKw = chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if !nextKw.isEmpty, let first = units.first(where: { unitMatchesQuery($0, lowerQuery: nextKw) }) {
+                            stickBottom = false
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(first.id, anchor: .center)
+                            }
+                        }
+                    }
+                }
+
+                List {
+                    if state.items.isEmpty {
+                        Group {
+                            if state.loadingSession != nil {
+                                loadingState
+                            } else {
+                                emptyState
+                            }
+                        }
+                        .frame(maxWidth: readingMaxWidth)
+                        .frame(maxWidth: .infinity)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
+                    }
+
+                    let lastId = units.last?.id
+                    ForEach(units) { unit in
+                        ChatUnitRow(
+                            unit: unit,
+                            isLive: state.isCurrentTaskRunning && lastId == unit.id,
+                            canRecover: !state.isCurrentTaskRunning && lastId == unit.id,
+                            isSearchHighlighted: activeSearchId == unit.id,
+                            fontScaleRaw: appearance.fontScale.rawValue,
+                            accentThemeRaw: appearance.accentTheme.rawValue,
+                            speakingItemId: speech.speakingItemId,
+                            loadingTTSItemId: speech.loadingTTSItemId,
+                            onShowMenu: { item in callbacks.onShowMenu?(item) },
+                            actions: callbacks.rowActions
+                        )
+                        .equatable()
+                        .frame(maxWidth: readingMaxWidth, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                        .id(unit.id)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                    }
+
+                    if state.isCurrentTaskRunning {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                                .tint(appearance.accent)
+                            Text(state.items.isEmpty ? "正在准备…" : "正在思考与执行…")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(AgyTheme.textSecondary)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxWidth: readingMaxWidth, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                        .id("running")
+                    }
+
+                    Color.clear
+                        .frame(height: 12)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0))
+                        .id("bottom-sentinel")
+                        .onAppear {
+                            if showBackToBottom {
+                                withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = false }
+                            }
+                            stickBottom = true
+                        }
+                        .onDisappear {
+                            if !stickBottom && !showBackToBottom {
+                                withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = true }
+                            }
+                        }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .environment(\.defaultMinListRowHeight, 8)
+                .background(AgyTheme.canvas)
+                .simultaneousGesture(
+                    // minimumDistance=26 确保短点按（链接/工具卡片/复制/展开）绝不唤醒拖拽识别器，彻底消除点击粘滞
+                    DragGesture(minimumDistance: 26)
+                        .onEnded { value in
+                            if value.translation.height > 32 && abs(value.translation.height) > abs(value.translation.width) {
+                                if !showBackToBottom {
+                                    withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = true }
+                                }
+                                stickBottom = false
+                            } else if value.translation.height < -32 && abs(value.translation.height) > abs(value.translation.width) {
+                                turnCursor = -1
+                            }
+                        }
+                )
+                .id(state.currentSession?.id ?? "draft")
+                .scrollDismissesKeyboard(.interactively)
+                .overlay {
+                    if state.loadingSession != nil && state.items.isEmpty {
+                        loadingState
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(AgyTheme.canvas)
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    floatingButtons(proxy)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 12)
+                        .animation(.easeOut(duration: 0.16), value: showBackToBottom)
+                }
+                .onChange(of: showChatSearch) { open in
+                    if open {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                            chatSearchFocused = true
+                        }
+                    } else {
+                        chatSearchQuery = ""
+                        chatSearchIndex = 0
+                        chatSearchFocused = false
+                    }
+                }
+                .onChange(of: state.isCurrentTaskRunning) { running in
+                    if running {
+                        stickBottom = true
+                        showBackToBottom = false
+                        DispatchQueue.main.async {
+                            withAnimation(nil) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
+                        }
+                        turnCursor = -1
+                    } else if stickBottom {
+                        forceScrollToBottom(proxy)
+                    }
+                }
+                .onChange(of: state.streamTick) { _ in
+                    guard stickBottom else { return }
+                    let now = Date()
+                    trailingScrollTask?.cancel()
+                    if now.timeIntervalSince(lastStreamScroll) > 0.12 {
+                        lastStreamScroll = now
+                        DispatchQueue.main.async {
+                            withAnimation(nil) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
+                        }
+                    } else {
+                        trailingScrollTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 140_000_000)
+                            guard !Task.isCancelled, stickBottom else { return }
+                            lastStreamScroll = Date()
+                            withAnimation(nil) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
+                        }
+                    }
+                }
+                .onChange(of: state.currentSession?.id) { _ in
+                    turnCursor = -1
+                    chatSearchQuery = ""
+                    chatSearchIndex = 0
+                    forceScrollToBottom(proxy)
+                }
+                .onChange(of: state.loadingSession) { loading in
+                    if loading == nil { forceScrollToBottom(proxy) }
+                }
+                .onAppear {
+                    forceScrollToBottom(proxy)
+                }
+            }
+        }
+    }
+
+    private func forceScrollToBottom(_ proxy: ScrollViewProxy, immediate: Bool = false) {
+        showBackToBottom = false
+        stickBottom = true
+        let delays = immediate ? [0.02] : [0.02, 0.16, 0.42]
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                withAnimation(nil) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func floatingButtons(_ proxy: ScrollViewProxy) -> some View {
+        if showBackToBottom {
+            let users = userTurns
+            VStack(spacing: 8) {
+                if !users.isEmpty {
+                    let canUp = prevIndex(in: users) != nil
+                    Button {
+                        guard let i = prevIndex(in: users) else { return }
+                        turnCursor = i
+                        stickBottom = false
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            proxy.scrollTo(users[i].1.id, anchor: .top)
+                        }
+                    } label: {
+                        fabIcon("chevron.up", disabled: !canUp)
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .disabled(!canUp)
+                    .accessibilityLabel("回上一轮")
+                }
+                if turnCursor >= 0 {
+                    let canDown = nextIndex(in: users) != nil
+                    Button {
+                        guard let i = nextIndex(in: users) else { return }
+                        turnCursor = i
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            proxy.scrollTo(users[i].1.id, anchor: .top)
+                        }
+                    } label: {
+                        fabIcon("chevron.down", disabled: !canDown)
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .disabled(!canDown)
+                    .accessibilityLabel("回下一轮")
+                }
+                Button {
+                    turnCursor = -1
+                    stickBottom = true
+                    forceScrollToBottom(proxy)
+                } label: {
+                    fabIcon("arrow.down.to.line")
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("回到底部")
+            }
+            .transition(.opacity.combined(with: .scale(scale: 0.92)))
+        }
+    }
+
+    private func fabIcon(_ name: String, disabled: Bool = false) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(disabled ? AgyTheme.textTertiary.opacity(0.42) : AgyTheme.textPrimary)
+            .frame(width: 36, height: 36)
+            .background(AgyTheme.surfaceElevated, in: Circle())
+            .overlay(Circle().stroke(AgyTheme.hairlineStrong, lineWidth: 0.8))
+    }
+
+    private var userTurns: [(Int, ChatItem)] {
+        state.items.enumerated().compactMap { idx, item in
+            if case .user = item.kind { return (idx, item) }
+            return nil
+        }
+    }
+
+    private func prevIndex(in users: [(Int, ChatItem)]) -> Int? {
+        guard !users.isEmpty else { return nil }
+        let start = turnCursor < 0 ? users.count - 1 : turnCursor - 1
+        guard start >= 0, start < users.count else { return nil }
+        return start
+    }
+
+    private func nextIndex(in users: [(Int, ChatItem)]) -> Int? {
+        guard !users.isEmpty, turnCursor >= 0 else { return nil }
+        let start = turnCursor + 1
+        guard start >= 0, start < users.count else { return nil }
+        return start
+    }
+
+    private var loadingState: some View {
+        VStack(spacing: 12) {
+            Spacer(minLength: 120)
+            ProgressView()
+                .tint(appearance.accent)
+            Text("正在载入会话…")
+                .font(.system(size: 13))
+                .foregroundStyle(AgyTheme.textSecondary)
+            Spacer(minLength: 120)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 18) {
+            Spacer(minLength: 52)
+
+            Image("AppLogo")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 60, height: 60)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(AgyTheme.hairlineStrong, lineWidth: 0.85)
+                )
+
+            VStack(spacing: 5) {
+                Text("有什么可以帮你的？")
+                    .font(.system(size: 22, weight: .semibold))
+                    .tracking(-0.35)
+                    .foregroundStyle(AgyTheme.textPrimary)
+                Text("输入 / 唤出指令与终端，输入 @ 引用工作区文件")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(AgyTheme.textSecondary)
+            }
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                emptyQuickCard(
+                    title: "MCP 服务器",
+                    subtitle: state.enabledMCPCount > 0 ? "已启用 \(state.enabledMCPCount) 个" : "接入外部工具",
+                    icon: "point.3.connected.trianglepath.dotted",
+                    tint: .blue
+                ) { callbacks.onOpenSubpage?(.mcp) }
+
+                emptyQuickCard(
+                    title: "环境变量",
+                    subtitle: state.enabledEnvCount > 0 ? "已配置 \(state.enabledEnvCount) 项" : "密钥与参数",
+                    icon: "key.radiowaves.forward",
+                    tint: AgyTheme.emberCoral
+                ) { callbacks.onOpenSubpage?(.env) }
+
+                emptyQuickCard(
+                    title: "记忆与设定",
+                    subtitle: "人格与 GEMINI.md",
+                    icon: "brain.head.profile",
+                    tint: .purple
+                ) { callbacks.onOpenSubpage?(.memory) }
+
+                emptyQuickCard(
+                    title: "/ 快捷指令",
+                    subtitle: "技能、模式与命令",
+                    icon: "terminal",
+                    tint: AgyTheme.mint
+                ) {
+                    callbacks.onInsertSlash?()
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.top, 6)
+
+            Spacer(minLength: 48)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func emptyQuickCard(title: String, subtitle: String, icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 32, height: 32)
+                    .background(AgyTheme.surfacePill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(AgyTheme.hairline, lineWidth: 0.6)
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(AgyTheme.textPrimary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(AgyTheme.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(AgyTheme.hairline, lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(PressableButtonStyle())
     }
 }
 

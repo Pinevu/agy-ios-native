@@ -43,11 +43,59 @@ struct AgyApp: App {
     }
 }
 
+/// 隔离观察高频语音/声纹管理器，确保 audioLevel / recordingLevel 以 30Hz 刷新时绝不触发 RootView / ChatView 重绘
+private struct GlobalOverlaySyncBridge: View {
+    let isLoggedIn: Bool
+    let appearanceMode: String
+    let isLocked: Bool
+    let isPrivacyShieldActive: Bool
+    let appLock: AppLockManager
+
+    @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
+    @ObservedObject private var speakerVerify = SpeakerVerificationManager.shared
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .onAppear { sync() }
+            .onChange(of: isLoggedIn) { _ in sync() }
+            .onChange(of: appearanceMode) { _ in sync() }
+            .onChange(of: isLocked) { _ in sync() }
+            .onChange(of: isPrivacyShieldActive) { _ in sync() }
+            .onChange(of: liveVoice.shouldShowFloatingButton) { _ in sync() }
+            .onChange(of: speakerVerify.sensitiveGateRequest?.id) { _ in sync() }
+    }
+
+    private func sync() {
+        GlobalOverlayWindowManager.shared.updateInterfaceStyle(mode: appearanceMode)
+        let showFloatingCall = isLoggedIn
+            && !isLocked
+            && !isPrivacyShieldActive
+            && liveVoice.shouldShowFloatingButton
+        GlobalOverlayWindowManager.shared.updateFloatingVoiceCall(visible: showFloatingCall) {
+            RealtimeVoiceManager.shared.requestExpandOverlay()
+        }
+        let showVoiceprintGate = isLoggedIn
+            && !isLocked
+            && !isPrivacyShieldActive
+            && (speakerVerify.sensitiveGateRequest != nil)
+        GlobalOverlayWindowManager.shared.updateVoiceprintGate(
+            speakerVerify: speakerVerify,
+            appLock: appLock,
+            visible: showVoiceprintGate
+        )
+        GlobalOverlayWindowManager.shared.updateLockOverlay(
+            appLock: appLock,
+            showLocked: isLocked,
+            privacyShieldOnly: isPrivacyShieldActive
+        )
+    }
+}
+
 struct RootView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appLock: AppLockManager
-    @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
-    @ObservedObject private var speakerVerify = SpeakerVerificationManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var loaded = false
 
@@ -70,34 +118,18 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: appLock.isLocked)
-        .onAppear {
-            syncGlobalOverlays()
-        }
-        .onChange(of: appLock.isLocked) { _ in
-            syncGlobalOverlays()
-        }
-        .onChange(of: appLock.isPrivacyShieldActive) { _ in
-            syncGlobalOverlays()
-        }
-        .onChange(of: state.appearanceMode) { mode in
-            GlobalOverlayWindowManager.shared.updateInterfaceStyle(mode: mode)
-        }
-        .onChange(of: state.toast) { text in
-            GlobalOverlayWindowManager.shared.updateToast(text)
-        }
-        .onChange(of: state.isLoggedIn) { _ in
-            syncGlobalOverlays()
-        }
-        .onChange(of: liveVoice.shouldShowFloatingButton) { _ in
-            syncGlobalOverlays()
-        }
-        .onChange(of: speakerVerify.sensitiveGateRequest?.id) { _ in
-            syncGlobalOverlays()
+        .background {
+            GlobalOverlaySyncBridge(
+                isLoggedIn: state.isLoggedIn,
+                appearanceMode: state.appearanceMode,
+                isLocked: appLock.isLocked,
+                isPrivacyShieldActive: appLock.isPrivacyShieldActive,
+                appLock: appLock
+            )
         }
         .task {
             guard !loaded else { return }
             loaded = true
-            syncGlobalOverlays()
             await state.bootstrap()
             state.startRunningPoller()
         }
@@ -105,12 +137,10 @@ struct RootView: View {
             switch phase {
             case .inactive:
                 appLock.activatePrivacyShieldIfNeeded()
-                syncGlobalOverlays()
             case .background:
                 RealtimeVoiceManager.shared.handleAppEnteredBackground(isAppLockEnabled: appLock.isEnabled)
                 SpeakerVerificationManager.shared.handleAppEnteredBackground()
                 appLock.lockIfNeeded()
-                syncGlobalOverlays()
                 state.appEnteredBackground()
             case .active:
                 appLock.clearPrivacyShield()
@@ -119,7 +149,6 @@ struct RootView: View {
                 } else if state.isLoggedIn {
                     SpeakerVerificationManager.shared.triggerWakeVerificationIfNeeded(isAppLockActive: appLock.isLocked)
                 }
-                syncGlobalOverlays()
                 guard loaded, state.isLoggedIn else { return }
                 Task { await state.appBecameActive() }
             @unknown default:
@@ -128,42 +157,20 @@ struct RootView: View {
         }
     }
 
-    private func syncGlobalOverlays() {
-        GlobalOverlayWindowManager.shared.updateInterfaceStyle(mode: state.appearanceMode)
-        let showFloatingCall = state.isLoggedIn
-            && !appLock.isLocked
-            && !appLock.isPrivacyShieldActive
-            && liveVoice.shouldShowFloatingButton
-        GlobalOverlayWindowManager.shared.updateFloatingVoiceCall(visible: showFloatingCall) {
-            RealtimeVoiceManager.shared.requestExpandOverlay()
-        }
-        let showVoiceprintGate = state.isLoggedIn
-            && !appLock.isLocked
-            && !appLock.isPrivacyShieldActive
-            && (speakerVerify.sensitiveGateRequest != nil)
-        GlobalOverlayWindowManager.shared.updateVoiceprintGate(
-            speakerVerify: speakerVerify,
-            appLock: appLock,
-            visible: showVoiceprintGate
-        )
-        GlobalOverlayWindowManager.shared.updateLockOverlay(
-            appLock: appLock,
-            showLocked: appLock.isLocked,
-            privacyShieldOnly: appLock.isPrivacyShieldActive
-        )
-        GlobalOverlayWindowManager.shared.updateToast(state.toast)
-    }
-
     private var splash: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 16) {
             Image("AppLogo")
                 .resizable()
                 .scaledToFit()
                 .frame(width: 64, height: 64)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(AgyTheme.hairlineStrong, lineWidth: 0.8)
+                )
             ProgressView()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemBackground))
+        .background(AgyTheme.canvas.ignoresSafeArea())
     }
 }

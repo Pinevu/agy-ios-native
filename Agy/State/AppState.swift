@@ -124,7 +124,8 @@ final class AppState: ObservableObject {
     /// 按实例隔离的「会话 ID -> 所选模型 ID」记忆表（持久化到 UserDefaults）
     var sessionModels: [String: String] = [:]
     var hasLoadedRemoteModels = false
-    @Published var toast: String?
+    /// Toast 直接驱动独立顶层 UIWindow，避免每次弹窗触发全局 AppState 视图刷新
+    var toast: String?
     private var toastSeq: Int = 0
     @Published var loadingSession: String?
 

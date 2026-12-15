@@ -1,18 +1,15 @@
 import SwiftUI
 import UIKit
 
-// MARK: - 富文本渲染
+// MARK: - 富文本渲染（Stitch Obsidian Studio 排版 + 零订阅 O(1) 富文本缓存）
 
 struct MarkdownView: View {
     let text: String
     /// 正在流式输出：用 SwiftUI 渲染保证高度同步、贴底跟手；结束后再切 UIKit 提供选择
     var isLive: Bool = false
-    @ObservedObject private var appearance = AppearanceSettings.shared
+    var appearance: AppearanceSnapshot = .default
 
     var body: some View {
-        // MarkdownParser.parse 内置 O(1) NSCache 缓存；直接同步读取可彻底消除
-        // 「isLive 从 true 变 false 时 blocks 仍为 [] 导致整条回复瞬间白屏」与
-        // 「LazyVStack 滚动缓存未命中先 0 高度占位再撑开导致的整页空白」两类白屏。
         let shown = MarkdownParser.parse(text)
         VStack(alignment: .leading, spacing: 11) {
             ForEach(Array(shown.enumerated()), id: \.offset) { _, block in
@@ -26,64 +23,78 @@ struct MarkdownView: View {
     private func blockView(_ block: MDBlock) -> some View {
         switch block {
         case .heading(let level, let t):
-            ParagraphView(text: t, isLive: isLive, baseFontSize: headingSize(level), baseBold: level <= 2)
-                .padding(.top, level <= 2 ? 14 : 10)
+            ParagraphView(
+                text: t,
+                isLive: isLive,
+                baseFontSize: appearance.headingSize(level),
+                baseBold: level <= 2,
+                appearance: appearance
+            )
+            .padding(.top, level <= 2 ? 12 : 8)
 
         case .paragraph(let t):
             if let callout = Callout.parse(t) {
-                CalloutView(isLive: isLive, callout: callout)
+                CalloutView(isLive: isLive, callout: callout, appearance: appearance)
             } else {
-                ParagraphView(text: t, isLive: isLive)
+                ParagraphView(text: t, isLive: isLive, appearance: appearance)
             }
 
         case .bullets(let arr):
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 9) {
                 ForEach(Array(arr.enumerated()), id: \.offset) { _, item in
                     HStack(alignment: .firstTextBaseline, spacing: 9) {
                         Circle()
-                            .fill(Color.secondary.opacity(0.55))
-                            .frame(width: 5.5, height: 5.5)
+                            .fill(AgyTheme.textTertiary)
+                            .frame(width: 5, height: 5)
                             .offset(y: -3)
-                        ParagraphView(text: item, isLive: isLive)
+                        ParagraphView(text: item, isLive: isLive, appearance: appearance)
                     }
                 }
             }
 
         case .numbered(let start, let arr):
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 9) {
                 ForEach(Array(arr.enumerated()), id: \.offset) { idx, item in
                     HStack(alignment: .firstTextBaseline, spacing: 9) {
                         Text("\(start + idx).")
-                            .font(.system(size: appearance.bodySize, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 20, alignment: .leading)
-                        ParagraphView(text: item, isLive: isLive)
+                            .font(.system(size: appearance.bodySize - 0.5, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(AgyTheme.textSecondary)
+                            .frame(minWidth: 22, alignment: .leading)
+                        ParagraphView(text: item, isLive: isLive, appearance: appearance)
                     }
                 }
             }
 
         case .quote(let t):
             if let callout = Callout.parse(t) {
-                CalloutView(isLive: isLive, callout: callout)
+                CalloutView(isLive: isLive, callout: callout, appearance: appearance)
             } else {
                 HStack(alignment: .top, spacing: 10) {
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(appearance.accent.opacity(0.6))
-                        .frame(width: 3)
-                    ParagraphView(text: t, isLive: isLive, textUIColor: .secondaryLabel)
-                        .foregroundStyle(.secondary)
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(appearance.accent.opacity(0.65))
+                        .frame(width: 2.5)
+                    ParagraphView(
+                        text: t,
+                        isLive: isLive,
+                        textUIColor: AgyTheme.textSecondaryUI,
+                        textColorTag: "sec",
+                        appearance: appearance
+                    )
+                    .foregroundStyle(AgyTheme.textSecondary)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 2)
             }
 
         case .code(let lang, let code):
-            CodeBlockView(lang: lang, code: code)
+            CodeBlockView(lang: lang, code: code, appearance: appearance)
 
         case .math(let tex):
             if LatexToUnicode.canSimplify(tex) {
                 Text(LatexToUnicode.convert(tex))
                     .font(.system(size: appearance.mathSize, design: .serif))
+                    .foregroundStyle(AgyTheme.textPrimary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 6)
@@ -93,15 +104,14 @@ struct MarkdownView: View {
             }
 
         case .table(let headers, let rows):
-            TableBlockView(headers: headers, rows: rows)
+            TableBlockView(headers: headers, rows: rows, appearance: appearance)
 
         case .rule:
-            Divider().opacity(0.4).padding(.vertical, 4)
+            Rectangle()
+                .fill(AgyTheme.hairline)
+                .frame(height: 0.6)
+                .padding(.vertical, 6)
         }
-    }
-
-    private func headingSize(_ level: Int) -> CGFloat {
-        appearance.headingSize(level)
     }
 }
 
@@ -118,7 +128,7 @@ struct Callout {
     static func parse(_ raw: String) -> Callout? {
         let lines = raw.components(separatedBy: "\n")
         guard let first = lines.first?.trimmingCharacters(in: .whitespaces) else { return nil }
-        guard first.hasPrefix("[!") , first.hasSuffix("]") else { return nil }
+        guard first.hasPrefix("[!"), first.hasSuffix("]") else { return nil }
         let kind = String(first.dropFirst(2).dropLast()).uppercased()
         guard ["TIP", "NOTE", "WARNING", "IMPORTANT", "CAUTION"].contains(kind) else { return nil }
 
@@ -135,11 +145,11 @@ struct Callout {
 
         switch kind {
         case "TIP":
-            return Callout(kind: kind, title: title, body: body, useAccent: true, fixedColor: .blue, icon: "lightbulb")
+            return Callout(kind: kind, title: title, body: body, useAccent: true, fixedColor: AgyTheme.emberCoral, icon: "lightbulb")
         case "WARNING", "CAUTION":
-            return Callout(kind: kind, title: title, body: body, useAccent: false, fixedColor: .orange, icon: "exclamationmark.triangle")
+            return Callout(kind: kind, title: title, body: body, useAccent: false, fixedColor: AgyTheme.amber, icon: "exclamationmark.triangle")
         case "IMPORTANT":
-            return Callout(kind: kind, title: title, body: body, useAccent: false, fixedColor: .red, icon: "exclamationmark.circle")
+            return Callout(kind: kind, title: title, body: body, useAccent: false, fixedColor: AgyTheme.crimson, icon: "exclamationmark.circle")
         default:
             return Callout(kind: kind, title: title, body: body, useAccent: false, fixedColor: .blue, icon: "info.circle")
         }
@@ -149,7 +159,7 @@ struct Callout {
 struct CalloutView: View {
     var isLive: Bool = false
     let callout: Callout
-    @ObservedObject private var appearance = AppearanceSettings.shared
+    var appearance: AppearanceSnapshot = .default
 
     private var tintColor: Color {
         callout.useAccent ? appearance.accent : callout.fixedColor
@@ -157,11 +167,11 @@ struct CalloutView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            RoundedRectangle(cornerRadius: 1.5)
-                .fill(tintColor.opacity(0.75))
-                .frame(width: 3)
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(tintColor.opacity(0.85))
+                .frame(width: 2.5)
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 5) {
                     Image(systemName: callout.icon)
                         .font(.system(size: 11, weight: .semibold))
@@ -172,17 +182,36 @@ struct CalloutView: View {
                 .foregroundStyle(tintColor)
 
                 if !callout.body.isEmpty {
-                    ParagraphView(text: callout.body, isLive: isLive, textUIColor: .secondaryLabel)
-                        .foregroundStyle(.secondary)
+                    ParagraphView(
+                        text: callout.body,
+                        isLive: isLive,
+                        textUIColor: AgyTheme.textSecondaryUI,
+                        textColorTag: "sec",
+                        appearance: appearance
+                    )
+                    .foregroundStyle(AgyTheme.textSecondary)
                 }
             }
-            .padding(.vertical, 2)
+            .padding(.vertical, 1)
         }
-        .padding(10)
+        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground).opacity(0.75))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(AgyTheme.hairline, lineWidth: 0.7)
+        )
     }
+}
+
+/// 段落富文本缓存：避免历史消息滚动/重绘时重复构建 NSAttributedString 与 UIFontDescriptor
+private enum ParagraphAttrCache {
+    static let cache: NSCache<NSString, NSAttributedString> = {
+        let c = NSCache<NSString, NSAttributedString>()
+        c.countLimit = 600
+        c.totalCostLimit = 10 * 1024 * 1024
+        return c
+    }()
 }
 
 /// 段落：原生 UIKit NSAttributedString 完整保留粗体/标题字重/行内代码/行内公式，混排图片不丢失
@@ -191,8 +220,9 @@ struct ParagraphView: View {
     var isLive: Bool = false
     var baseFontSize: CGFloat? = nil
     var baseBold: Bool = false
-    var textUIColor: UIColor = .label
-    @ObservedObject private var appearance = AppearanceSettings.shared
+    var textUIColor: UIColor = AgyTheme.textPrimaryUI
+    var textColorTag: String = "pri"
+    var appearance: AppearanceSnapshot = .default
 
     private enum ParagraphRun {
         case inline([InlineSeg])
@@ -201,13 +231,7 @@ struct ParagraphView: View {
 
     private var effectiveBodySize: CGFloat { baseFontSize ?? appearance.bodySize }
 
-    private var segs: [InlineSeg] { InlineParser.parse(text) }
-
-    private var hasImage: Bool {
-        segs.contains { if case .image = $0 { return true } else { return false } }
-    }
-
-    private var runs: [ParagraphRun] {
+    private func buildRuns(from segs: [InlineSeg]) -> [ParagraphRun] {
         var out: [ParagraphRun] = []
         var buf: [InlineSeg] = []
         func flush() {
@@ -244,11 +268,11 @@ struct ParagraphView: View {
         for seg in inputSegs {
             switch seg {
             case .text(let t, let bold, let code):
-                var a = AttributedString(t)
+                var a = AttributedString(code ? " \(t) " : t)
                 if code {
-                    a.font = .system(size: codePt, design: .monospaced)
+                    a.font = .system(size: codePt, weight: .medium, design: .monospaced)
                     a.foregroundColor = accent
-                    a.backgroundColor = Color(.secondarySystemBackground)
+                    a.backgroundColor = AgyTheme.inlineCodeBg
                 } else {
                     let weight: Font.Weight = baseBold ? .bold : (bold ? .semibold : .regular)
                     a.font = .system(size: bodyPt, weight: weight)
@@ -265,41 +289,53 @@ struct ParagraphView: View {
         return out
     }
 
-    /// 直接构建原生 UIKit NSMutableAttributedString，彻底避免 SwiftUI AttributedString 转 NSAttributedString 丢失字重/代码/公式样式
-    private func makeNSAttributed(_ inputSegs: [InlineSeg], lineGap: CGFloat = 6) -> NSAttributedString {
+    private func cacheKey(for rawKey: String) -> String {
+        let bp = Int((effectiveBodySize * 10).rounded())
+        return "\(bp)|\(baseBold ? 1 : 0)|\(appearance.fontScale.rawValue)|\(appearance.accentTheme.rawValue)|\(textColorTag)|\(rawKey)"
+    }
+
+    /// 直接构建原生 UIKit NSMutableAttributedString（带 O(1) 缓存），保留全部字重/行内代码/公式样式并自适应深浅色
+    private func makeNSAttributed(_ inputSegs: [InlineSeg], cacheKey: String?, lineGap: CGFloat = 5.5) -> NSAttributedString {
+        if let cacheKey, let hit = ParagraphAttrCache.cache.object(forKey: cacheKey as NSString) {
+            return hit
+        }
+
         let out = NSMutableAttributedString()
         let bodyPt = effectiveBodySize
         let codePt = appearance.inlineCodeSize
         let mathPt = appearance.mathSize
         let accentUI = appearance.accentUIColor
-        let codeBgUI = UIColor.secondarySystemBackground
+        let codeBgUI = AgyTheme.inlineCodeBgUI
 
-        let baseSerifDesc = UIFont.systemFont(ofSize: mathPt).fontDescriptor
-        let serifDesc = baseSerifDesc.withDesign(.serif) ?? baseSerifDesc
-        let mathFont = UIFont(descriptor: serifDesc, size: mathPt)
-        let codeFont = UIFont.monospacedSystemFont(ofSize: codePt, weight: .regular)
+        let regularFont = UIFont.systemFont(ofSize: bodyPt, weight: baseBold ? .bold : .regular)
+        let boldFont = UIFont.systemFont(ofSize: bodyPt, weight: baseBold ? .bold : .semibold)
+        let codeFont = UIFont.monospacedSystemFont(ofSize: codePt, weight: .medium)
+        var mathFont: UIFont? = nil
 
         for seg in inputSegs {
             switch seg {
             case .text(let t, let bold, let code):
                 if code {
-                    out.append(NSAttributedString(string: t, attributes: [
+                    out.append(NSAttributedString(string: " \(t) ", attributes: [
                         .font: codeFont,
                         .foregroundColor: accentUI,
                         .backgroundColor: codeBgUI,
                     ]))
                 } else {
-                    let weight: UIFont.Weight = baseBold ? .bold : (bold ? .semibold : .regular)
-                    let font = UIFont.systemFont(ofSize: bodyPt, weight: weight)
                     out.append(NSAttributedString(string: t, attributes: [
-                        .font: font,
+                        .font: bold ? boldFont : regularFont,
                         .foregroundColor: textUIColor,
                     ]))
                 }
             case .math(let tex):
+                if mathFont == nil {
+                    let baseSerifDesc = UIFont.systemFont(ofSize: mathPt).fontDescriptor
+                    let serifDesc = baseSerifDesc.withDesign(.serif) ?? baseSerifDesc
+                    mathFont = UIFont(descriptor: serifDesc, size: mathPt)
+                }
                 let uni = LatexToUnicode.convert(tex)
                 out.append(NSAttributedString(string: uni, attributes: [
-                    .font: mathFont,
+                    .font: mathFont!,
                     .foregroundColor: textUIColor,
                 ]))
             case .image:
@@ -310,79 +346,66 @@ struct ParagraphView: View {
         if lineGap > 0 && out.length > 0 {
             let style = NSMutableParagraphStyle()
             style.lineSpacing = lineGap
-            style.paragraphSpacing = 7
+            style.paragraphSpacing = 6
             out.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: out.length))
         }
-        return out
+
+        let immutable = NSAttributedString(attributedString: out)
+        if let cacheKey {
+            ParagraphAttrCache.cache.setObject(immutable, forKey: cacheKey as NSString, cost: out.length * 4)
+        }
+        return immutable
     }
 
     @ViewBuilder
-    private func inlineRunView(_ runSegs: [InlineSeg]) -> some View {
+    private func inlineRunView(_ runSegs: [InlineSeg], rawCacheSource: String?) -> some View {
         if isLive {
             Text(makeSwiftUIAttributed(runSegs))
-                .lineSpacing(6)
+                .foregroundStyle(Color(uiColor: textUIColor))
+                .lineSpacing(5.5)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
+            let key = rawCacheSource.map { cacheKey(for: $0) }
             SelectableText(
-                attributed: makeNSAttributed(runSegs, lineGap: 6),
+                attributed: makeNSAttributed(runSegs, cacheKey: key, lineGap: 5.5),
                 fallbackFontSize: effectiveBodySize,
-                tintColor: appearance.accentUIColor
+                tintColor: appearance.accentUIColor,
+                isPreNormalized: true,
+                measurementCacheKey: (rawCacheSource?.count ?? 9999) <= 1800 ? key : nil
             )
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     var body: some View {
-        if hasImage {
+        let parsedSegs = InlineParser.parse(text)
+        let containsImg = parsedSegs.contains { if case .image = $0 { return true } else { return false } }
+        if containsImg {
+            let runs = buildRuns(from: parsedSegs)
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(runs.enumerated()), id: \.offset) { _, run in
+                ForEach(Array(runs.enumerated()), id: \.offset) { idx, run in
                     switch run {
                     case .inline(let runSegs):
-                        inlineRunView(runSegs)
+                        inlineRunView(runSegs, rawCacheSource: "\(text)#\(idx)")
                     case .image(let path):
-                        AuthImage(path: path, maxWidth: 260, maxHeight: 320, corner: 10)
+                        AuthImage(path: path, maxWidth: 260, maxHeight: 320, corner: 12)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            inlineRunView(segs)
-        }
-    }
-
-    @ViewBuilder
-    private func segView(_ seg: InlineSeg) -> some View {
-        switch seg {
-        case .text(let t, let bold, let code):
-            if code {
-                Text(t)
-                    .font(.system(size: appearance.inlineCodeSize, design: .monospaced))
-                    .foregroundStyle(appearance.accent)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            } else {
-                Text(t)
-                    .font(.system(size: effectiveBodySize, weight: (bold || baseBold) ? .semibold : .regular))
-            }
-
-        case .math(let tex):
-            MathView(latex: tex, display: false, fontSize: appearance.mathSize)
-
-        case .image(let path):
-            AuthImage(path: path, maxWidth: 260, maxHeight: 320, corner: 10)
+            inlineRunView(parsedSegs, rawCacheSource: text)
         }
     }
 }
 
-// MARK: - 代码块
+// MARK: - 代码块（Stitch 单框双层结构：大写等宽语言顶栏 + 高对比代码体 + 一键复制/预览）
 
 struct CodeBlockView: View {
     let lang: String
     let code: String
-    @ObservedObject private var appearance = AppearanceSettings.shared
+    var appearance: AppearanceSnapshot = .default
     @State private var copied = false
     @State private var previewContent: WebPreviewContent? = nil
 
@@ -403,58 +426,64 @@ struct CodeBlockView: View {
             HStack(spacing: 10) {
                 Text(lang.isEmpty ? "CODE" : lang.uppercased())
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .tracking(0.6)
+                    .foregroundStyle(AgyTheme.textSecondary)
                 Spacer()
                 if let p = previewKind {
                     Button {
                         previewContent = p
                     } label: {
                         HStack(spacing: 3.5) {
-                            Image(systemName: "play.rectangle.fill")
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 8.5, weight: .bold))
                             Text("预览")
                         }
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(appearance.accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(appearance.accent.opacity(0.12), in: Capsule())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(appearance.accent.opacity(0.13), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
                 Button {
                     UIPasteboard.general.string = code
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { copied = false }
                 } label: {
-                    HStack(spacing: 3.5) {
+                    HStack(spacing: 4) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10.5, weight: .medium))
                         Text(copied ? "已复制" : "复制")
                     }
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(copied ? Color.green : Color.secondary)
+                    .foregroundStyle(copied ? AgyTheme.mint : AgyTheme.textSecondary)
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color.primary.opacity(0.035))
+            .padding(.horizontal, 13)
+            .padding(.vertical, 9)
+            .background(AgyTheme.surfaceCodeHeader)
 
-            Divider().opacity(0.35)
+            Rectangle()
+                .fill(AgyTheme.hairline)
+                .frame(height: 0.6)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
                     .font(.system(size: appearance.codeBlockSize, design: .monospaced))
-                    .lineSpacing(3)
-                    .foregroundStyle(.primary)
+                    .lineSpacing(3.5)
+                    .foregroundStyle(AgyTheme.textPrimary)
                     .textSelection(.enabled)
-                    .padding(12)
+                    .padding(13)
             }
+            .background(AgyTheme.surfaceCodeBody)
         }
-        .background(Color(.secondarySystemBackground).opacity(0.75))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color(.separator).opacity(0.24), lineWidth: 0.5)
+                .stroke(AgyTheme.hairline, lineWidth: 0.75)
         )
         .sheet(item: $previewContent) { c in
             WebPreviewSheet(content: c)
@@ -491,7 +520,7 @@ struct AuthImage: View {
             .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .stroke(Color.primary.opacity(0.06), lineWidth: 0.5)
+                    .stroke(AgyTheme.hairline, lineWidth: 0.7)
             )
             .contentShape(Rectangle())
             .onTapGesture { showFull = true }
@@ -515,9 +544,13 @@ struct AuthImage: View {
                 imagePreview(img)
             } else if loading {
                 RoundedRectangle(cornerRadius: corner, style: .continuous)
-                    .fill(Color(.secondarySystemBackground))
+                    .fill(AgyTheme.surface)
                     .frame(maxWidth: maxWidth == .infinity ? 220 : maxWidth, alignment: .leading)
                     .frame(height: 120)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: corner, style: .continuous)
+                            .stroke(AgyTheme.hairline, lineWidth: 0.6)
+                    )
                     .overlay(ProgressView().scaleEffect(0.85))
             } else {
                 HStack(spacing: 6) {
@@ -527,16 +560,18 @@ struct AuthImage: View {
                         .truncationMode(.middle)
                 }
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AgyTheme.textSecondary)
                 .padding(.horizontal, 10)
                 .frame(height: 46)
-                .background(Color(.secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(AgyTheme.hairline, lineWidth: 0.6)
+                )
             }
         }
         .task(id: "\(APIClient.shared.baseURLString)|\(taskId ?? "")|\(path)") {
             let currentBase = APIClient.shared.baseURLString
-            // 内存缓存命中：同步取出，不闪 loading
             if let hit = ImageCache.shared.get(path, taskId: taskId, base: currentBase) {
                 image = hit
                 loading = false
@@ -574,8 +609,9 @@ struct AuthImage: View {
                             Image(systemName: "square.and.arrow.down")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(.ultraThinMaterial, in: Circle())
+                                .frame(width: 36, height: 36)
+                                .background(Color.white.opacity(0.14), in: Circle())
+                                .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
                         }
                         .padding(.leading, 16)
                         .padding(.top, 10)
@@ -584,8 +620,9 @@ struct AuthImage: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(.ultraThinMaterial, in: Circle())
+                                .frame(width: 36, height: 36)
+                                .background(Color.white.opacity(0.14), in: Circle())
+                                .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
                         }
                         .padding(.trailing, 16)
                         .padding(.top, 10)
@@ -602,7 +639,7 @@ struct AuthImage: View {
 struct TableBlockView: View {
     let headers: [String]
     let rows: [[String]]
-    @ObservedObject private var appearance = AppearanceSettings.shared
+    var appearance: AppearanceSnapshot = .default
 
     private var cellFontSize: CGFloat {
         (13.5 * appearance.scale).rounded(.toNearestOrAwayFromZero)
@@ -615,40 +652,40 @@ struct TableBlockView: View {
                     ForEach(Array(headers.enumerated()), id: \.offset) { idx, cell in
                         Text(cell)
                             .font(.system(size: cellFontSize, weight: .semibold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(AgyTheme.textPrimary)
                             .frame(minWidth: 96, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8.5)
                         if idx < headers.count - 1 {
-                            Divider().opacity(0.35)
+                            Rectangle().fill(AgyTheme.hairline).frame(width: 0.6)
                         }
                     }
                 }
-                .background(Color(.secondarySystemBackground))
+                .background(AgyTheme.surfaceCodeHeader)
 
                 ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-                    Divider().opacity(0.35)
+                    Rectangle().fill(AgyTheme.hairline).frame(height: 0.6)
                     HStack(alignment: .top, spacing: 0) {
                         ForEach(0..<headers.count, id: \.self) { cIdx in
                             let val = cIdx < row.count ? row[cIdx] : ""
                             Text(val)
                                 .font(.system(size: cellFontSize))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(AgyTheme.textPrimary)
                                 .frame(minWidth: 96, alignment: .leading)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 7.5)
                             if cIdx < headers.count - 1 {
-                                Divider().opacity(0.25)
+                                Rectangle().fill(AgyTheme.hairline.opacity(0.7)).frame(width: 0.6)
                             }
                         }
                     }
-                    .background(rIdx % 2 == 1 ? Color(.secondarySystemBackground).opacity(0.35) : Color.clear)
+                    .background(rIdx % 2 == 1 ? AgyTheme.surface : AgyTheme.surfaceCodeBody)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color(.separator).opacity(0.35), lineWidth: 0.6)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(AgyTheme.hairline, lineWidth: 0.75)
             )
         }
     }

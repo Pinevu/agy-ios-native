@@ -2,17 +2,32 @@ import SwiftUI
 import UIKit
 
 /// UIKit 文本视图：选择和复制由系统处理，不跟外层滚动手势抢。
-/// SwiftUI 的 textSelection 在 ScrollView 里选区不跟手，所以纯文本段落走这里。
+/// 性能优化：
+/// 1. 仅当段落包含链接特征时才启用 NSDataDetector，避免 95% 纯文本段落滚动时同步跑链接正则；
+/// 2. 已预规范化的富文本跳过二次 NSMutableAttributedString 拷贝与双遍属性枚举；
+/// 3. 全局有界行高缓存（按样式键 + 宽度），复用 List Cell 时实现 O(1) 尺寸回传。
 struct SelectableText: UIViewRepresentable {
     let attributed: NSAttributedString
-    var fallbackFontSize: CGFloat = 16.5
+    var fallbackFontSize: CGFloat = 15.5
     var tintColor: UIColor? = nil
+    var isPreNormalized: Bool = false
+    var measurementCacheKey: String? = nil
+
+    private static let heightCache: NSCache<NSString, NSNumber> = {
+        let c = NSCache<NSString, NSNumber>()
+        c.countLimit = 800
+        return c
+    }()
+
+    private static func mayContainLink(_ str: String) -> Bool {
+        str.contains("://") || str.contains("www.") || str.contains("mailto:")
+    }
 
     func makeUIView(context: Context) -> SelectableLabel {
         let v = SelectableLabel()
         v.backgroundColor = .clear
         v.font = .systemFont(ofSize: fallbackFontSize)
-        v.textColor = .label
+        v.textColor = AgyTheme.textPrimaryUI
         if let tc = tintColor { v.tintColor = tc }
         v.isEditable = false
         v.isSelectable = true
@@ -20,7 +35,7 @@ struct SelectableText: UIViewRepresentable {
         v.textContainerInset = .zero
         v.textContainer.lineFragmentPadding = 0
         v.textContainer.lineBreakMode = .byWordWrapping
-        v.dataDetectorTypes = [.link]
+        v.dataDetectorTypes = Self.mayContainLink(attributed.string) ? [.link] : []
         v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return v
     }
@@ -29,8 +44,12 @@ struct SelectableText: UIViewRepresentable {
         if let tc = tintColor, uiView.tintColor != tc {
             uiView.tintColor = tc
         }
+        let wantLinks: UIDataDetectorTypes = Self.mayContainLink(attributed.string) ? [.link] : []
+        if uiView.dataDetectorTypes != wantLinks {
+            uiView.dataDetectorTypes = wantLinks
+        }
         if let cached = context.coordinator.cachedSource,
-           cached.isEqual(to: attributed),
+           (cached === attributed || cached.isEqual(to: attributed)),
            context.coordinator.cachedFallbackSize == fallbackFontSize,
            context.coordinator.matchesLastApplied(uiView) {
             return
@@ -38,8 +57,11 @@ struct SelectableText: UIViewRepresentable {
         context.coordinator.cachedSource = attributed
         context.coordinator.cachedFallbackSize = fallbackFontSize
 
-        let normalized = Self.normalized(attributed, fallbackSize: fallbackFontSize)
-        if uiView.attributedText.isEqual(to: normalized) { return }
+        let normalized = isPreNormalized ? attributed : Self.normalized(attributed, fallbackSize: fallbackFontSize)
+        if uiView.attributedText.isEqual(to: normalized) {
+            context.coordinator.applied = normalized
+            return
+        }
         uiView.attributedText = normalized
         context.coordinator.applied = normalized
         context.coordinator.invalidateMeasurement()
@@ -60,20 +82,35 @@ struct SelectableText: UIViewRepresentable {
         if c.measuredWidth == width,
            c.measuredFallbackSize == fallbackFontSize,
            let src = c.measuredSource,
-           src.isEqual(to: attributed),
+           (src === attributed || src.isEqual(to: attributed)),
            let h = c.measuredHeight {
             return CGSize(width: width, height: h)
         }
 
-        let rect = Self.normalized(attributed, fallbackSize: fallbackFontSize)
+        let widthBucket = Int((width * 2).rounded())
+        let fullCacheKey: NSString? = measurementCacheKey.map { "\($0)|w\(widthBucket)" as NSString }
+        if let key = fullCacheKey, let cachedHeight = Self.heightCache.object(forKey: key) {
+            let h = CGFloat(cachedHeight.doubleValue)
+            c.measuredSource = attributed
+            c.measuredWidth = width
+            c.measuredFallbackSize = fallbackFontSize
+            c.measuredHeight = h
+            return CGSize(width: width, height: h)
+        }
+
+        let targetAttr = isPreNormalized ? attributed : Self.normalized(attributed, fallbackSize: fallbackFontSize)
+        let rect = targetAttr
             .boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
                           options: [.usesLineFragmentOrigin, .usesFontLeading],
                           context: nil)
-        let h = max(22, ceil(rect.height) + 4)
+        let h = max(21, ceil(rect.height) + 4)
         c.measuredSource = attributed
         c.measuredWidth = width
         c.measuredFallbackSize = fallbackFontSize
         c.measuredHeight = h
+        if let key = fullCacheKey {
+            Self.heightCache.setObject(NSNumber(value: Double(h)), forKey: key)
+        }
         return CGSize(width: width, height: h)
     }
 
@@ -88,7 +125,7 @@ struct SelectableText: UIViewRepresentable {
         }
         out.enumerateAttribute(.foregroundColor, in: full, options: []) { value, range, _ in
             if value == nil {
-                out.addAttribute(.foregroundColor, value: UIColor.label, range: range)
+                out.addAttribute(.foregroundColor, value: AgyTheme.textPrimaryUI, range: range)
             }
         }
         return out
@@ -114,7 +151,7 @@ struct SelectableText: UIViewRepresentable {
 
         func matchesLastApplied(_ view: UITextView) -> Bool {
             guard let applied else { return false }
-            return view.attributedText.isEqual(to: applied)
+            return view.attributedText === applied || view.attributedText.isEqual(to: applied)
         }
     }
 }

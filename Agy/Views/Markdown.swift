@@ -29,12 +29,33 @@ enum MDBlock: Identifiable {
     }
 }
 
+/// 预编译静态正则，避免在主线程滚动/解析循环中反复编译 NSRegularExpression
+private enum MarkdownRegex {
+    static let mathCommand = try! NSRegularExpression(pattern: "\\\\[a-zA-Z]{2,}")
+    static let mathOperator = try! NSRegularExpression(pattern: "[\\^_=<>±×÷≤≥≠∞∑∫√]")
+    static let mathSingleLetter = try! NSRegularExpression(pattern: "^[a-zA-Z]$")
+    static let mathSmallInt = try! NSRegularExpression(pattern: "^[0-9]{1,4}$")
+    static let orderedPrefix = try! NSRegularExpression(pattern: #"^\d+\.\s"#)
+    static let orderedDigits = try! NSRegularExpression(pattern: #"^\d+"#)
+
+    static func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.firstMatch(in: text, options: [], range: range) != nil
+    }
+
+    static func firstRange(_ regex: NSRegularExpression, in text: String) -> Range<String.Index>? {
+        let nsRange = NSRange(location: 0, length: (text as NSString).length)
+        guard let m = regex.firstMatch(in: text, options: [], range: nsRange) else { return nil }
+        return Range(m.range, in: text)
+    }
+}
+
 /// 判断一段 $...$ 是否真的像公式，避免把价格、普通美元符号喂给渲染器（会崩）
 func looksLikeMath(_ tex: String) -> Bool {
     let t = tex.trimmingCharacters(in: .whitespacesAndNewlines)
     if t.isEmpty || t.count > 240 { return false }
     // 有反斜杠命令 = 一定是公式（哪怕里面夹了中文，如 \text{ 或 }）
-    if t.range(of: "\\\\[a-zA-Z]{2,}", options: .regularExpression) != nil { return true }
+    if MarkdownRegex.matches(MarkdownRegex.mathCommand, in: t) { return true }
 
     // 没有命令时才把中文当误判
     for sc in t.unicodeScalars {
@@ -42,12 +63,17 @@ func looksLikeMath(_ tex: String) -> Bool {
         if (0x4E00...0x9FFF).contains(v) || (0x3040...0x30FF).contains(v) { return false }
     }
     // 括号必须配对，否则渲染器可能直接崩
-    if t.filter({ $0 == "{" }).count != t.filter({ $0 == "}" }).count { return false }
+    var openBraces = 0
+    var closeBraces = 0
+    for ch in t {
+        if ch == "{" { openBraces += 1 }
+        else if ch == "}" { closeBraces += 1 }
+    }
+    if openBraces != closeBraces { return false }
     if t.contains("\\begin") && !t.contains("\\end") { return false }
-    if t.range(of: "\\\\[a-zA-Z]{2,}", options: .regularExpression) != nil { return true }
-    if t.range(of: "[\\^_=<>±×÷≤≥≠∞∑∫√]", options: .regularExpression) != nil { return true }
-    if t.range(of: "^[a-zA-Z]$", options: .regularExpression) != nil { return true }
-    if t.range(of: "^[0-9]{1,4}$", options: .regularExpression) != nil { return true }
+    if MarkdownRegex.matches(MarkdownRegex.mathOperator, in: t) { return true }
+    if MarkdownRegex.matches(MarkdownRegex.mathSingleLetter, in: t) { return true }
+    if MarkdownRegex.matches(MarkdownRegex.mathSmallInt, in: t) { return true }
     return false
 }
 
@@ -222,7 +248,7 @@ enum MarkdownParser {
                                 && !l.hasPrefix("- ") && !l.hasPrefix("* ")
                                 && !l.hasPrefix("+ ") && !l.hasPrefix(">")
                                 && !l.hasPrefix("#") && !l.hasPrefix("```")
-                                && l.range(of: #"^\d+\.\s"#, options: .regularExpression) == nil {
+                                && !MarkdownRegex.matches(MarkdownRegex.orderedPrefix, in: l) {
                         acc[acc.count - 1] += "\n" + l
                         i += 1
                     } else {
@@ -234,17 +260,17 @@ enum MarkdownParser {
             }
 
             // 有序列表
-            if let _ = line.range(of: #"^\d+\.\s"#, options: .regularExpression) {
+            if MarkdownRegex.matches(MarkdownRegex.orderedPrefix, in: line) {
                 flushParagraph(&para)
                 var acc: [String] = []
                 // 取这一组第一个条目的源码编号，保证「1. 2.」连续不打回 1
                 var start = 1
-                if let sp = line.range(of: #"^\d+"#, options: .regularExpression) {
+                if let sp = MarkdownRegex.firstRange(MarkdownRegex.orderedDigits, in: line) {
                     start = Int(line[sp]) ?? 1
                 }
                 while i < lines.count {
                     let l = lines[i].trimmingCharacters(in: .whitespaces)
-                    if let r = l.range(of: #"^\d+\.\s"#, options: .regularExpression) {
+                    if let r = MarkdownRegex.firstRange(MarkdownRegex.orderedPrefix, in: l) {
                         acc.append(String(l[r.upperBound...]))
                         i += 1
                     } else if l.isEmpty {
@@ -315,7 +341,27 @@ enum InlineSeg: Identifiable {
 }
 
 enum InlineParser {
+    private final class CacheBox: NSObject {
+        let segs: [InlineSeg]
+        init(_ s: [InlineSeg]) { segs = s }
+    }
+
+    private static let cache: NSCache<NSString, CacheBox> = {
+        let c = NSCache<NSString, CacheBox>()
+        c.countLimit = 600
+        c.totalCostLimit = 8 * 1024 * 1024
+        return c
+    }()
+
     static func parse(_ s: String) -> [InlineSeg] {
+        let key = s as NSString
+        if let hit = cache.object(forKey: key) { return hit.segs }
+        let out = parseUncached(s)
+        cache.setObject(CacheBox(out), forKey: key, cost: s.utf8.count)
+        return out
+    }
+
+    private static func parseUncached(_ s: String) -> [InlineSeg] {
         var segs: [InlineSeg] = []
         var buf = ""
         let chars = Array(s)

@@ -10,24 +10,28 @@ struct AppLockOverlay: View {
 
     var body: some View {
         ZStack {
-            Color(.systemBackground).ignoresSafeArea()
+            AgyTheme.canvas.ignoresSafeArea()
             VStack(spacing: 20) {
                 Image("AppLogo")
                     .resizable()
                     .scaledToFit()
                     .frame(width: 72, height: 72)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .shadow(color: .black.opacity(0.10), radius: 12, y: 3)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(AgyTheme.hairlineStrong, lineWidth: 0.85)
+                    )
 
                 Text(privacyShieldOnly ? "Antigravity 隐私保护中" : "Antigravity 已锁定")
                     .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(.primary)
+                    .tracking(-0.3)
+                    .foregroundStyle(AgyTheme.textPrimary)
 
                 if !privacyShieldOnly {
                     if let err = appLock.errorText {
                         Text(err)
                             .font(.system(size: 13))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(AgyTheme.crimson)
                     }
 
                     Button {
@@ -35,9 +39,9 @@ struct AppLockOverlay: View {
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: appLock.biometryIcon)
-                                .font(.system(size: 17, weight: .semibold))
+                                .font(.system(size: 16.5, weight: .semibold))
                             Text("使用 \(appLock.biometryTitle) 解锁")
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.system(size: 15.5, weight: .semibold))
                         }
                         .foregroundStyle(appearance.onAccent)
                         .padding(.horizontal, 26)

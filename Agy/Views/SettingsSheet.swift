@@ -16,13 +16,82 @@ private enum SettingsRoute: Hashable {
     case voiceprint
 }
 
-/// 统一设置中心（收纳所有 AI Agent 扩展功能、用量配额、语音服务、外观与隐私安全设置）
+/// 隔离观察语音服务状态，避免最小化实时语音通话时 30Hz audioLevel 带动整张设置表重绘
+private struct SettingsVoiceRow: View {
+    @ObservedObject private var speech = SpeechManager.shared
+    @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
+
+    private var summaryBadge: String {
+        var tags: [String] = []
+        if liveVoice.isConfigured { tags.append("Live") }
+        if let legacy = speech.activeVoiceSummaryBadge { tags.append(legacy) }
+        return tags.isEmpty ? "系统" : tags.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "waveform")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.pink)
+                .frame(width: 29, height: 29)
+                .background(AgyTheme.surfacePill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AgyTheme.hairline, lineWidth: 0.6))
+
+            Text("语音服务 (Live / TTS / STT)")
+                .font(.system(size: 15))
+                .foregroundStyle(AgyTheme.textPrimary)
+
+            Spacer(minLength: 4)
+
+            Text(summaryBadge)
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(AgyTheme.textSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(AgyTheme.surfacePill, in: Capsule())
+                .lineLimit(1)
+        }
+        .padding(.vertical, 1)
+    }
+}
+
+/// 隔离观察声纹门禁状态，避免声纹测试/录制高频电平刷新整张设置页
+private struct SettingsVoiceprintRow: View {
+    @ObservedObject private var speakerVerify = SpeakerVerificationManager.shared
+
+    var body: some View {
+        let active = speakerVerify.isEffectivelyActive
+        let badge = active ? "已开启" : (speakerVerify.isEnrolled ? "已录制" : "首次录制")
+        HStack(spacing: 12) {
+            Image(systemName: active ? "checkmark.shield.fill" : "person.wave.2.fill")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(active ? AgyTheme.mint : .indigo)
+                .frame(width: 29, height: 29)
+                .background(AgyTheme.surfacePill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AgyTheme.hairline, lineWidth: 0.6))
+
+            Text("机主声纹门禁")
+                .font(.system(size: 15))
+                .foregroundStyle(AgyTheme.textPrimary)
+
+            Spacer(minLength: 4)
+
+            Text(badge)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(active ? AgyTheme.mint : AgyTheme.textSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(active ? AgyTheme.mint.opacity(0.13) : AgyTheme.surfacePill, in: Capsule())
+                .lineLimit(1)
+        }
+        .padding(.vertical, 1)
+    }
+}
+
+/// 统一设置中心（Stitch Obsidian Studio 卡片分组 + 零主线程磁盘 I/O 与隔离观察）
 struct SettingsSheet: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appLock: AppLockManager
-    @ObservedObject private var speech = SpeechManager.shared
-    @ObservedObject private var liveVoice = RealtimeVoiceManager.shared
-    @ObservedObject private var speakerVerify = SpeakerVerificationManager.shared
     @ObservedObject private var localNotify = LocalNotificationManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
     @Environment(\.dismiss) private var dismiss
@@ -44,13 +113,19 @@ struct SettingsSheet: View {
     }
 
     private func refreshCacheSize() {
-        let bytes = ImageCache.shared.diskCacheSizeBytes()
-        if bytes < 1024 {
-            cacheSizeText = "0 KB"
-        } else {
-            let fmt = ByteCountFormatter()
-            fmt.countStyle = .file
-            cacheSizeText = fmt.string(fromByteCount: Int64(bytes))
+        Task.detached(priority: .utility) {
+            let bytes = ImageCache.shared.diskCacheSizeBytes()
+            let formatted: String
+            if bytes < 1024 {
+                formatted = "0 KB"
+            } else {
+                let fmt = ByteCountFormatter()
+                fmt.countStyle = .file
+                formatted = fmt.string(fromByteCount: Int64(bytes))
+            }
+            await MainActor.run {
+                cacheSizeText = formatted
+            }
         }
     }
 
@@ -86,26 +161,32 @@ struct SettingsSheet: View {
                                 .clipShape(Circle())
                                 .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(state.currentInstance.name)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.primary)
+                            VStack(alignment: .leading, spacing: 2.5) {
+                                HStack(spacing: 6) {
+                                    Text(state.currentInstance.name)
+                                        .font(.system(size: 15.5, weight: .semibold))
+                                        .foregroundStyle(AgyTheme.textPrimary)
+                                    Circle()
+                                        .fill(AgyTheme.mint)
+                                        .frame(width: 6.5, height: 6.5)
+                                }
                                 Text(state.currentInstance.url.replacingOccurrences(of: "https://", with: ""))
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(AgyTheme.textSecondary)
                                     .lineLimit(1)
                             }
 
                             Spacer(minLength: 4)
 
                             Text("切换")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(appearance.accent)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.tertiary)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textPrimary)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5.5)
+                                .background(AgyTheme.surfacePill, in: Capsule())
+                                .overlay(Capsule().stroke(AgyTheme.hairlineStrong, lineWidth: 0.6))
                         }
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 3)
                     }
                     .buttonStyle(.borderless)
 
@@ -204,12 +285,7 @@ struct SettingsSheet: View {
                 // 3. 语音与外观
                 Section("语音与外观") {
                     NavigationLink(value: SettingsRoute.voice) {
-                        settingsRow(
-                            title: "语音服务 (Live / TTS / STT)",
-                            icon: "waveform",
-                            tint: .pink,
-                            badge: voiceSummaryBadge
-                        )
+                        SettingsVoiceRow()
                     }
 
                     Picker(selection: $state.appearanceMode) {
@@ -236,49 +312,76 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            settingsRow(
-                                title: "主题强调色",
-                                icon: "paintpalette.fill",
-                                tint: appearance.accentTheme.color,
-                                iconColor: appearance.onAccent,
-                                badge: appearance.accentTheme.label
-                            )
-                        }
-                        HStack(spacing: 12) {
-                            ForEach(AccentTheme.allCases) { theme in
-                                let selected = appearance.accentTheme == theme
-                                Button {
-                                    appearance.accentTheme = theme
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                } label: {
-                                    ZStack {
-                                        Circle()
-                                            .fill(theme.color)
-                                            .frame(width: 28, height: 28)
-                                        if selected {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 12, weight: .bold))
-                                                .foregroundStyle(theme == .graphite ? Color(.systemBackground) : .white)
+                    VStack(alignment: .leading, spacing: 11) {
+                        settingsRow(
+                            title: "主题强调色",
+                            icon: "paintpalette.fill",
+                            tint: appearance.accentTheme.color,
+                            badge: appearance.accentTheme.label
+                        )
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 11) {
+                                ForEach(AccentTheme.allCases) { theme in
+                                    let selected = appearance.accentTheme == theme
+                                    Button {
+                                        appearance.accentTheme = theme
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    } label: {
+                                        ZStack {
+                                            Circle()
+                                                .fill(theme.color)
+                                                .frame(width: 28, height: 28)
+                                            if selected {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 11.5, weight: .bold))
+                                                    .foregroundStyle(theme == .graphite ? AgyTheme.canvas : .white)
+                                            }
                                         }
+                                        .padding(2.5)
+                                        .overlay(
+                                            Circle().stroke(selected ? theme.color : AgyTheme.hairline, lineWidth: selected ? 1.8 : 0.7)
+                                        )
                                     }
-                                    .padding(2)
-                                    .overlay(
-                                        Circle().stroke(selected ? theme.color : Color.clear, lineWidth: 2)
-                                    )
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(theme.label)
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(theme.label)
                             }
-                            Spacer()
+                            .padding(.vertical, 2)
                         }
                         .padding(.leading, 40)
 
-                        Text("字号预览：Antigravity 实时排版效果")
-                            .font(.system(size: appearance.bodySize))
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, 40)
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack {
+                                Text("PREVIEW")
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .tracking(0.6)
+                                    .foregroundStyle(AgyTheme.textTertiary)
+                                Spacer()
+                                Text(appearance.accentTheme.label)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(appearance.accent)
+                            }
+                            HStack(spacing: 0) {
+                                Text("Agent 已完成检查，耗时 ")
+                                    .foregroundStyle(AgyTheme.textPrimary)
+                                Text("1.42s")
+                                    .font(.system(size: appearance.bodySize - 1, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(appearance.accent)
+                                Text(" · 排版效果实时预览")
+                                    .foregroundStyle(AgyTheme.textSecondary)
+                            }
+                            .font(.system(size: appearance.bodySize - 1))
+                            .lineLimit(2)
+                        }
+                        .padding(11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AgyTheme.surfaceCodeBody, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(AgyTheme.hairline, lineWidth: 0.7)
+                        )
+                        .padding(.leading, 40)
                     }
                     .padding(.vertical, 4)
                 }
@@ -345,14 +448,7 @@ struct SettingsSheet: View {
                     }
 
                     NavigationLink(value: SettingsRoute.voiceprint) {
-                        settingsRow(
-                            title: "机主声纹门禁",
-                            icon: speakerVerify.isEffectivelyActive ? "checkmark.shield.fill" : "person.wave.2.fill",
-                            tint: speakerVerify.isEffectivelyActive ? .teal : .indigo,
-                            badge: speakerVerify.isEffectivelyActive
-                                ? "已开启"
-                                : (speakerVerify.isEnrolled ? "已录制" : "首次录制")
-                        )
+                        SettingsVoiceprintRow()
                     }
                 } header: {
                     Text("灵动岛与隐私安全")
@@ -502,8 +598,9 @@ struct SettingsSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .background(AgyTheme.canvasGrouped.ignoresSafeArea())
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: SettingsRoute.self) { route in
@@ -581,19 +678,9 @@ struct SettingsSheet: View {
         }
     }
 
-    private var voiceSummaryBadge: String {
-        var tags: [String] = []
-        if liveVoice.isConfigured {
-            tags.append("Live")
-        }
-        if let legacy = speech.activeVoiceSummaryBadge {
-            tags.append(legacy)
-        }
-        return tags.isEmpty ? "系统" : tags.joined(separator: " · ")
-    }
-
     private func exportConfigBackup() {
         let rt = RealtimeVoiceManager.shared.config
+        let speech = SpeechManager.shared
         let tts = speech.ttsConfig
         let stt = speech.sttConfig
         let payload: [String: Any] = [
@@ -700,11 +787,11 @@ struct SettingsSheet: View {
                     restoredSettings += 1
                 }
                 if let loc = obj["speech_locale"] as? String, (loc == "zh-CN" || loc == "en-US") {
-                    speech.localeId = loc
+                    SpeechManager.shared.localeId = loc
                     restoredSettings += 1
                 }
                 if let ttsObj = obj["custom_tts"] as? [String: Any] {
-                    var cfg = speech.ttsConfig
+                    var cfg = SpeechManager.shared.ttsConfig
                     var changed = false
                     if let m = ttsObj["mode"] as? String, let mode = VoiceProviderMode(rawValue: m) { cfg.mode = mode; changed = true }
                     if let u = ttsObj["base_url"] as? String { cfg.baseURL = u; changed = true }
@@ -715,12 +802,12 @@ struct SettingsSheet: View {
                     if let ins = ttsObj["instructions"] as? String { cfg.instructions = ins; changed = true }
                     if let fb = ttsObj["fallback_to_system"] as? Bool { cfg.fallbackToSystem = fb; changed = true }
                     if changed {
-                        speech.ttsConfig = cfg
+                        SpeechManager.shared.ttsConfig = cfg
                         restoredSettings += 1
                     }
                 }
                 if let sttObj = obj["custom_stt"] as? [String: Any] {
-                    var cfg = speech.sttConfig
+                    var cfg = SpeechManager.shared.sttConfig
                     var changed = false
                     if let m = sttObj["mode"] as? String, let mode = VoiceProviderMode(rawValue: m) { cfg.mode = mode; changed = true }
                     if let u = sttObj["base_url"] as? String { cfg.baseURL = u; changed = true }
@@ -728,7 +815,7 @@ struct SettingsSheet: View {
                     if let lang = sttObj["language"] as? String, !lang.isEmpty { cfg.language = lang; changed = true }
                     if let pr = sttObj["prompt"] as? String { cfg.prompt = pr; changed = true }
                     if changed {
-                        speech.sttConfig = cfg
+                        SpeechManager.shared.sttConfig = cfg
                         restoredSettings += 1
                     }
                 }
@@ -804,37 +891,45 @@ struct SettingsSheet: View {
     }
 
     private func capTag(_ title: String, active: Bool) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 4.5) {
             Circle()
-                .fill(active ? Color.green : Color.gray.opacity(0.45))
+                .fill(active ? AgyTheme.mint : AgyTheme.textTertiary.opacity(0.45))
                 .frame(width: 6, height: 6)
             Text(title)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(active ? .primary : .secondary)
+                .foregroundStyle(active ? AgyTheme.textPrimary : AgyTheme.textSecondary)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(Color(.tertiarySystemFill), in: Capsule())
+        .padding(.horizontal, 9.5)
+        .padding(.vertical, 4.5)
+        .background(AgyTheme.surfacePill, in: Capsule())
+        .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.6))
     }
 
-    private func settingsRow(title: String, icon: String, tint: Color, iconColor: Color = .white, badge: String? = nil) -> some View {
+    private func settingsRow(title: String, icon: String, tint: Color, iconColor: Color? = nil, badge: String? = nil) -> some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(iconColor)
-                .frame(width: 28, height: 28)
-                .background(tint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(iconColor ?? tint)
+                .frame(width: 29, height: 29)
+                .background(AgyTheme.surfacePill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(AgyTheme.hairline, lineWidth: 0.6)
+                )
 
             Text(title)
-                .font(.system(size: 15.5))
-                .foregroundStyle(.primary)
+                .font(.system(size: 15))
+                .foregroundStyle(AgyTheme.textPrimary)
 
             Spacer(minLength: 4)
 
             if let badge, !badge.isEmpty, badge != "-" {
                 Text(badge)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(AgyTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(AgyTheme.surfacePill, in: Capsule())
                     .lineLimit(1)
             }
         }

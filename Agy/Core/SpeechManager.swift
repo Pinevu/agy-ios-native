@@ -73,16 +73,34 @@ struct CustomSTTConfig: Codable, Equatable {
     }
 }
 
+/// 隔离高频录音电平数据（~25Hz），防止语音录入时驱动整个 ChatView/消息列表重绘
+@MainActor
+final class SpeechMeterStore: ObservableObject {
+    @Published var levels: [CGFloat] = Array(repeating: 0.14, count: 32)
+
+    func reset() {
+        levels = Array(repeating: 0.14, count: 32)
+    }
+
+    func push(_ value: CGFloat) {
+        var next = levels
+        if !next.isEmpty { next.removeFirst() }
+        next.append(value)
+        levels = next
+    }
+}
+
 /// 原生语音识别（实时 32 段波形）+ 自定义 STT 转录 + 系统 / 自定义 TTS 消息朗读管理器
 @MainActor
 final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     static let shared = SpeechManager()
 
+    let meter = SpeechMeterStore()
+
     // MARK: - 实时状态
     @Published var isRecording = false
     @Published var isTranscribing = false
-    @Published var transcript = ""
-    @Published var levels: [CGFloat] = Array(repeating: 0.14, count: 32)
+    var transcript = ""
     @Published var errorMessage: String?
 
     @Published var speakingItemId: UUID?
@@ -303,7 +321,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             onLiveUpdate = onUpdate
             onFinishCallback = onFinish
             transcript = ""
-            levels = Array(repeating: 0.14, count: 32)
+            meter.reset()
 
             let inputNode = audioEngine.inputNode
             inputNode.removeTap(onBus: 0)
@@ -313,8 +331,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 let amp = Self.rmsLevel(from: processed)
                 Task { @MainActor [weak self] in
                     guard let self, self.isRecording else { return }
-                    self.levels.removeFirst()
-                    self.levels.append(amp)
+                    self.meter.push(amp)
                 }
             }
 
@@ -410,7 +427,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             onLiveUpdate = onUpdate
             onFinishCallback = onFinish
             transcript = ""
-            levels = Array(repeating: 0.14, count: 32)
+            meter.reset()
             isRecording = true
 
             meterTimer?.invalidate()
@@ -421,8 +438,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                     let power = rec.averagePower(forChannel: 0) // -160 .. 0 dB
                     let clamped = max(-52.0, min(-4.0, Double(power)))
                     let norm = CGFloat((clamped + 52.0) / 48.0)
-                    self.levels.removeFirst()
-                    self.levels.append(max(0.12, min(1.0, norm)))
+                    self.meter.push(max(0.12, min(1.0, norm)))
                 }
             }
         } catch {
@@ -596,7 +612,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             audioRecorder = recorder
             recordedAudioURL = fileURL
             recordStartTime = Date()
-            levels = Array(repeating: 0.14, count: 32)
+            meter.reset()
             isRecording = true
             return true
         } catch {

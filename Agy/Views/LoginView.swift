@@ -10,53 +10,41 @@ struct LoginView: View {
 
     var body: some View {
         ZStack {
-            Color(.systemGroupedBackground).ignoresSafeArea()
+            AgyTheme.canvas.ignoresSafeArea()
 
             ScrollView {
                 VStack(spacing: 0) {
-                    Spacer(minLength: 56)
+                    Spacer(minLength: 64)
 
-                    // Logo 与柔和光晕
-                    ZStack {
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [appearance.accent.opacity(0.18), appearance.accent.opacity(0.0)],
-                                    center: .center,
-                                    startRadius: 12,
-                                    endRadius: 62
-                                )
-                            )
-                            .frame(width: 120, height: 120)
-
-                        Image("AppLogo")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 68, height: 68)
-                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.6)
-                            )
-                            .shadow(color: .black.opacity(0.12), radius: 14, y: 4)
-                    }
-                    .padding(.bottom, 10)
+                    // 极简 Stitch 徽标框（零模糊光晕与重阴影）
+                    Image("AppLogo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 66, height: 66)
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .stroke(AgyTheme.hairlineStrong, lineWidth: 0.9)
+                        )
+                        .padding(.bottom, 16)
 
                     Text("Antigravity")
-                        .font(.system(size: 24, weight: .bold))
-                        .padding(.bottom, 4)
+                        .font(.system(size: 25, weight: .bold))
+                        .tracking(-0.4)
+                        .foregroundStyle(AgyTheme.textPrimary)
+                        .padding(.bottom, 5)
 
                     Text("连接你的专属 AI Agent 工作台")
                         .font(.system(size: 13.5))
-                        .foregroundStyle(.secondary)
-                        .padding(.bottom, 26)
+                        .foregroundStyle(AgyTheme.textSecondary)
+                        .padding(.bottom, 28)
 
                     // 登录卡片
                     VStack(spacing: 14) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 9) {
                             Image(systemName: "lock")
                                 .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(AgyTheme.textTertiary)
 
                             Group {
                                 if showPassword {
@@ -68,6 +56,7 @@ struct LoginView: View {
                                 }
                             }
                             .font(.system(size: 15.5))
+                            .foregroundStyle(AgyTheme.textPrimary)
                             .focused($focused)
                             .submitLabel(.go)
                             .onSubmit { submit() }
@@ -77,17 +66,16 @@ struct LoginView: View {
                             } label: {
                                 Image(systemName: showPassword ? "eye.slash" : "eye")
                                     .font(.system(size: 14))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(AgyTheme.textSecondary)
                             }
                             .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 14)
                         .frame(height: 48)
-                        .background(Color(.tertiarySystemGroupedBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .background(AgyTheme.surfaceCodeBody, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .stroke(focused ? appearance.accent.opacity(0.75) : Color(.separator).opacity(0.35), lineWidth: focused ? 1.2 : 0.6)
+                                .stroke(focused ? appearance.accent.opacity(0.75) : AgyTheme.hairline, lineWidth: focused ? 1.15 : 0.75)
                         )
 
                         if let err = state.loginError {
@@ -97,7 +85,7 @@ struct LoginView: View {
                                 Text(err)
                                     .font(.footnote)
                             }
-                            .foregroundStyle(.red)
+                            .foregroundStyle(AgyTheme.crimson)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
@@ -107,29 +95,28 @@ struct LoginView: View {
                                     ProgressView().tint(appearance.onAccent)
                                 } else {
                                     Text("登 录")
-                                        .font(.system(size: 16, weight: .semibold))
+                                        .font(.system(size: 15.5, weight: .semibold))
                                 }
                             }
                             .frame(maxWidth: .infinity)
                             .frame(height: 48)
                             .background(
                                 (state.isLoggingIn || password.isEmpty)
-                                    ? appearance.accent.opacity(0.45)
-                                    : appearance.accent
+                                    ? appearance.accent.opacity(0.42)
+                                    : appearance.accent,
+                                in: RoundedRectangle(cornerRadius: 13, style: .continuous)
                             )
                             .foregroundStyle(appearance.onAccent)
-                            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                         }
                         .buttonStyle(PressableButtonStyle())
                         .disabled(state.isLoggingIn || password.isEmpty)
                     }
                     .padding(18)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .stroke(Color(.separator).opacity(0.20), lineWidth: 0.5)
+                            .stroke(AgyTheme.hairline, lineWidth: 0.75)
                     )
-                    .shadow(color: .black.opacity(0.04), radius: 14, y: 4)
 
                     // 当前实例 + 切换微胶囊
                     Button {
@@ -138,24 +125,24 @@ struct LoginView: View {
                     } label: {
                         HStack(spacing: 7) {
                             Circle()
-                                .fill(Color.green.opacity(0.8))
+                                .fill(AgyTheme.mint)
                                 .frame(width: 6.5, height: 6.5)
                             Text(state.currentInstance.name)
                                 .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(AgyTheme.textPrimary)
                                 .lineLimit(1)
                             Text("·")
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(AgyTheme.textTertiary)
                             Text("切换服务器")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(appearance.accent)
                         }
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                        .overlay(Capsule().stroke(Color(.separator).opacity(0.22), lineWidth: 0.5))
+                        .padding(.vertical, 8.5)
+                        .background(AgyTheme.surface, in: Capsule())
+                        .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.75))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableButtonStyle())
                     .padding(.top, 20)
 
                     Spacer(minLength: 40)

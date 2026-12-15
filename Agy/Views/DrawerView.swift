@@ -14,24 +14,57 @@ enum FullScreenSubpage: Equatable {
     case music
 }
 
-/// 原生全屏右侧滑入 + 左边缘跟手右滑返回容器（纯 GPU 位移合成，消除 .transition 卸载卡顿与全屏阴影离屏渲染）
+/// 稳定的关闭句柄：让子页面只构建一次，彻底杜绝侧滑过程中每帧重建 SettingsSheet / MusicPlayerView 等重视图
+@MainActor
+private final class SideSlideDismissBox: ObservableObject {
+    var closeHandler: (() -> Void)?
+}
+
+/// 原生全屏右侧滑入 + 左边缘 1:1 跟手右滑返回容器：
+/// 1. 外层仅构建一次子视图并作为稳定值传入内层 MotionShell，滑动 120 帧期间子页面 body 零重算；
+/// 2. 左边缘独立 28pt 捕获条（避开顶栏返回键）专享 DragGesture，不与页面内 ScrollView / List / 点击争抢手势；
+/// 3. 零动态阴影、零逐帧渐变重建，纯 GPU offset 合成锁定满帧。
 struct SideSlideFullScreenContainer<Content: View>: View {
     var swipeBackEnabled: Bool = true
     let onDismissed: () -> Void
     @ViewBuilder let content: (@escaping () -> Void) -> Content
 
+    @StateObject private var dismissBox = SideSlideDismissBox()
+
+    var body: some View {
+        let built = content {
+            dismissBox.closeHandler?()
+        }
+        SideSlideMotionShell(
+            swipeBackEnabled: swipeBackEnabled,
+            dismissBox: dismissBox,
+            onDismissed: onDismissed,
+            inner: built
+        )
+    }
+}
+
+@MainActor
+private struct SideSlideMotionShell<Inner: View>: View {
+    let swipeBackEnabled: Bool
+    let dismissBox: SideSlideDismissBox
+    let onDismissed: () -> Void
+    let inner: Inner
+
     @State private var offsetX: CGFloat = 0
     @State private var didSlideIn: Bool = false
     @State private var isClosing: Bool = false
+    @State private var isEdgeDragging: Bool = false
 
     private func triggerClose(width: CGFloat) {
         guard !isClosing else { return }
         isClosing = true
+        isEdgeDragging = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.98)) {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.96)) {
             offsetX = width
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.23) {
             var tx = Transaction()
             tx.disablesAnimations = true
             withTransaction(tx) {
@@ -47,77 +80,229 @@ struct SideSlideFullScreenContainer<Content: View>: View {
             let progress = max(0.0, min(1.0, 1.0 - Double(effectiveOffsetX / containerWidth)))
 
             ZStack(alignment: .leading) {
-                Color.black.opacity(0.16 * progress)
+                Color.black.opacity(0.24 * progress)
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
 
-                content { triggerClose(width: containerWidth) }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(.systemGroupedBackground).ignoresSafeArea())
-                    .overlay(alignment: .leading) {
-                        Rectangle()
-                            .fill(Color(.separator).opacity(0.32))
-                            .frame(width: 0.5)
-                            .ignoresSafeArea()
-                    }
-                    .background(alignment: .leading) {
-                        LinearGradient(
-                            colors: [.clear, .black.opacity(0.09 * progress * min(1.0, Double(effectiveOffsetX) / 12.0))],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                        .frame(width: 10)
-                        .offset(x: -10)
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                    }
-                    .offset(x: effectiveOffsetX)
-                    .allowsHitTesting(!isClosing)
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 16)
-                            .onChanged { v in
-                                guard swipeBackEnabled,
-                                      !isClosing,
-                                      v.startLocation.x < 48,
-                                      v.translation.width > 0,
-                                      abs(v.translation.width) > abs(v.translation.height) * 1.15 else { return }
-                                offsetX = v.translation.width
-                            }
-                            .onEnded { v in
-                                guard !isClosing, offsetX > 0 else { return }
-                                if v.translation.width > 86 || v.predictedEndTranslation.width > 175 {
-                                    triggerClose(width: containerWidth)
-                                } else {
-                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.96)) {
-                                        offsetX = 0
+                ZStack(alignment: .leading) {
+                    inner
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(AgyTheme.canvasGrouped.ignoresSafeArea())
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(AgyTheme.hairlineStrong)
+                                .frame(width: 0.6)
+                                .ignoresSafeArea()
+                                .allowsHitTesting(false)
+                        }
+
+                    // 独立左边缘返回手势条：避开顶部导航栏返回按钮，且仅在允许侧滑返回时启用
+                    if swipeBackEnabled && !isClosing {
+                        Color.clear
+                            .frame(width: 28)
+                            .frame(maxHeight: .infinity)
+                            .padding(.top, 56)
+                            .contentShape(Rectangle())
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                                    .onChanged { v in
+                                        guard !isClosing else { return }
+                                        if !isEdgeDragging {
+                                            guard v.translation.width > 4,
+                                                  abs(v.translation.width) >= abs(v.translation.height) * 0.9 else { return }
+                                            isEdgeDragging = true
+                                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                        }
+                                        offsetX = max(0, v.translation.width)
                                     }
-                                }
-                            }
-                    )
+                                    .onEnded { v in
+                                        guard !isClosing, isEdgeDragging || offsetX > 0 else { return }
+                                        isEdgeDragging = false
+                                        if v.translation.width > 78 || v.predictedEndTranslation.width > 165 {
+                                            triggerClose(width: containerWidth)
+                                        } else {
+                                            withAnimation(.spring(response: 0.24, dampingFraction: 0.94)) {
+                                                offsetX = 0
+                                            }
+                                        }
+                                    }
+                            )
+                    }
+                }
+                .offset(x: effectiveOffsetX)
+                .allowsHitTesting(!isClosing)
             }
             .onAppear {
+                dismissBox.closeHandler = {
+                    triggerClose(width: containerWidth)
+                }
                 offsetX = containerWidth
                 didSlideIn = true
                 DispatchQueue.main.async {
-                    withAnimation(.spring(response: 0.29, dampingFraction: 0.96)) {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.95)) {
                         offsetX = 0
                     }
+                }
+            }
+            .onChange(of: containerWidth) { newWidth in
+                dismissBox.closeHandler = {
+                    triggerClose(width: newWidth)
                 }
             }
         }
     }
 }
 
-/// 增强版侧边栏：最近活跃、可折叠置顶、自定义分组、标题/全文搜索、多选批量操作、导出与侧滑全屏功能页
+// MARK: - 侧边栏单行 Equatable 记忆化视图（避免轮询与点选时整表重绘）
+
+private struct DrawerSessionRowView: View, Equatable {
+    let sessionId: String
+    let title: String
+    let dateText: String
+    let groupColorHex: String?
+    let groupName: String?
+    let isCurrent: Bool
+    let isPinned: Bool
+    let isRunning: Bool
+    let isUnread: Bool
+    let batchMode: Bool
+    let isSelected: Bool
+    let accent: Color
+    let showLiveVoiceButton: Bool
+    let onTap: () -> Void
+    let onStartLiveVoice: (() -> Void)?
+
+    static func == (lhs: DrawerSessionRowView, rhs: DrawerSessionRowView) -> Bool {
+        lhs.sessionId == rhs.sessionId
+            && lhs.title == rhs.title
+            && lhs.dateText == rhs.dateText
+            && lhs.groupColorHex == rhs.groupColorHex
+            && lhs.groupName == rhs.groupName
+            && lhs.isCurrent == rhs.isCurrent
+            && lhs.isPinned == rhs.isPinned
+            && lhs.isRunning == rhs.isRunning
+            && lhs.isUnread == rhs.isUnread
+            && lhs.batchMode == rhs.batchMode
+            && lhs.isSelected == rhs.isSelected
+            && lhs.showLiveVoiceButton == rhs.showLiveVoiceButton
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onTap) {
+                HStack(spacing: 9) {
+                    if batchMode {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 18))
+                            .foregroundStyle(isSelected ? accent : AgyTheme.textTertiary)
+                    } else if isRunning {
+                        Circle()
+                            .fill(AgyTheme.emberCoral)
+                            .frame(width: 7, height: 7)
+                    } else if isUnread {
+                        Circle()
+                            .fill(accent)
+                            .frame(width: 7, height: 7)
+                    } else if let hex = groupColorHex {
+                        Circle()
+                            .fill(Color(agyHex: hex))
+                            .frame(width: 7, height: 7)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.system(size: 15, weight: isCurrent ? .semibold : .regular))
+                            .foregroundStyle(isCurrent ? AgyTheme.textPrimary : AgyTheme.textPrimary.opacity(0.92))
+                            .lineLimit(1)
+
+                        if let gName = groupName, !gName.isEmpty {
+                            HStack(spacing: 5) {
+                                Text(gName)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(AgyTheme.textTertiary)
+                                    .lineLimit(1)
+                                Text("·")
+                                    .foregroundStyle(AgyTheme.textTertiary)
+                                Text(dateText)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(AgyTheme.textTertiary)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if isPinned && !batchMode {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(AgyTheme.textTertiary)
+                    }
+
+                    if groupName == nil || groupName?.isEmpty == true {
+                        Text(dateText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(AgyTheme.textTertiary)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showLiveVoiceButton, let onStartLiveVoice {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onStartLiveVoice()
+                } label: {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .frame(width: 30, height: 30)
+                        .background(accent.opacity(0.14), in: Circle())
+                        .overlay(Circle().stroke(accent.opacity(0.32), lineWidth: 0.7))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(PressableButtonStyle())
+                .accessibilityLabel("使用实时语音续聊此会话")
+            }
+        }
+        .padding(.leading, isCurrent ? 14 : 12)
+        .padding(.trailing, 11)
+        .frame(minHeight: 46)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isCurrent ? AgyTheme.surfaceElevated : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(isCurrent ? AgyTheme.hairline : Color.clear, lineWidth: 0.75)
+        )
+        .overlay(alignment: .leading) {
+            if isCurrent {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(accent)
+                    .frame(width: 3, height: 24)
+                    .padding(.leading, 3)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 1.5)
+    }
+}
+
+/// 增强版 Stitch Obsidian Studio 侧边栏：单遍 O(N) 分组过滤、Equatable 会话行、流畅多选与全屏侧滑子页
 struct DrawerView: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var appLock: AppLockManager
-    @ObservedObject private var speech = SpeechManager.shared
     @ObservedObject private var appearance = AppearanceSettings.shared
     @Binding var isPresented: Bool
     @Binding var subpageOpen: Bool
     /// iPad 宽屏双栏常驻侧边栏模式：切换会话不收起侧栏，子页面委托给外层全窗展示
     var isSidebarEmbedded: Bool = false
+    var onRequestClose: (() -> Void)? = nil
     var onOpenExternalSubpage: ((FullScreenSubpage) -> Void)? = nil
     var onStartLiveVoice: ((Session) -> Void)? = nil
 
@@ -140,42 +325,107 @@ struct DrawerView: View {
     @State private var renameText = ""
     @State private var exportURL: URL?
 
-    // MARK: - 过滤与分组数据
-
-    private var filteredSessions: [Session] {
-        let kw = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let base = state.sessions.filter { s in
-            if let gid = selectedGroupId, state.groupId(for: s) != gid { return false }
-            if !fullTextMode && !kw.isEmpty {
-                return state.title(of: s).lowercased().contains(kw)
+    private func dismissDrawer() {
+        if let onRequestClose {
+            onRequestClose()
+        } else {
+            withAnimation(.easeOut(duration: 0.22)) {
+                isPresented = false
             }
-            return true
-        }
-        return base.sorted { a, b in
-            let pa = state.isPinned(a), pb = state.isPinned(b)
-            if pa != pb { return pa }
-            return (a.updated ?? a.started) > (b.updated ?? b.started)
         }
     }
 
-    private var recentActive: [Session] {
-        guard query.isEmpty && selectedGroupId == nil && !batchMode else { return [] }
+    // MARK: - 单遍 O(N) 过滤与分组快照
+
+    private struct DrawerBuckets {
+        let recentActive: [Session]
+        let pinned: [Session]
+        let others: [Session]
+        let pinnedSet: Set<String>
+        let groupMap: [String: SessionGroup]
+        let todayStart: TimeInterval
+    }
+
+    private static let timeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let dayTimeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "M/d HH:mm"
+        return f
+    }()
+
+    private func formattedDate(for s: Session, todayStart: TimeInterval) -> String {
+        let ts = s.updated ?? s.started
+        let d = Date(timeIntervalSince1970: ts)
+        return (ts >= todayStart ? Self.timeFmt : Self.dayTimeFmt).string(from: d)
+    }
+
+    private func buildBuckets() -> DrawerBuckets {
+        let pinnedSet = Set(state.pinnedIds)
+        var groupMap: [String: SessionGroup] = [:]
+        groupMap.reserveCapacity(state.sessionMeta.groups.count)
+        for g in state.sessionMeta.groups { groupMap[g.id] = g }
+
+        let kw = query.trimmingCharacters(in: .whitespaces).lowercased()
         let cutoff = Date().timeIntervalSince1970 - 3600
-        return state.sessions.filter { s in
-            !state.isPinned(s) && (state.isSessionRunning(s) || state.isUnread(s) || (s.updated ?? s.started) > cutoff)
-        }
-        .sorted { ($0.updated ?? $0.started) > ($1.updated ?? $1.started) }
-        .prefix(5)
-        .map { $0 }
-    }
+        let todayStart = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970
+        let allowRecent = kw.isEmpty && selectedGroupId == nil && !batchMode
 
-    private var pinned: [Session] { filteredSessions.filter { state.isPinned($0) } }
-    private var others: [Session] {
-        let recentIds = Set(recentActive.map(\.id))
-        return filteredSessions.filter { !state.isPinned($0) && !recentIds.contains($0.id) }
+        var recentCandidates: [Session] = []
+        var pinnedList: [Session] = []
+        var unpinnedFiltered: [Session] = []
+        pinnedList.reserveCapacity(pinnedSet.count)
+        unpinnedFiltered.reserveCapacity(state.sessions.count)
+
+        for s in state.sessions {
+            let isPin = pinnedSet.contains(s.id) || (s.pinned == true)
+            let stamp = s.updated ?? s.started
+
+            if allowRecent && !isPin && (state.isSessionRunning(s) || state.isUnread(s) || stamp > cutoff) {
+                recentCandidates.append(s)
+            }
+
+            if let gid = selectedGroupId, state.groupId(for: s) != gid { continue }
+            if !fullTextMode && !kw.isEmpty {
+                if !state.title(of: s).lowercased().contains(kw) { continue }
+            }
+
+            if isPin {
+                pinnedList.append(s)
+            } else {
+                unpinnedFiltered.append(s)
+            }
+        }
+
+        pinnedList.sort { ($0.updated ?? $0.started) > ($1.updated ?? $1.started) }
+        recentCandidates.sort { ($0.updated ?? $0.started) > ($1.updated ?? $1.started) }
+        let recent = Array(recentCandidates.prefix(5))
+        let recentIds = Set(recent.map(\.id))
+
+        unpinnedFiltered.sort { ($0.updated ?? $0.started) > ($1.updated ?? $1.started) }
+        let others = recentIds.isEmpty
+            ? unpinnedFiltered
+            : unpinnedFiltered.filter { !recentIds.contains($0.id) }
+
+        return DrawerBuckets(
+            recentActive: recent,
+            pinned: pinnedList,
+            others: others,
+            pinnedSet: pinnedSet,
+            groupMap: groupMap,
+            todayStart: todayStart
+        )
     }
 
     var body: some View {
+        let buckets = buildBuckets()
+
         ZStack {
             VStack(spacing: 0) {
                 header
@@ -191,122 +441,134 @@ struct DrawerView: View {
                         } else {
                             if !batchMode {
                                 Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     state.newSession()
                                     if !isSidebarEmbedded {
-                                        isPresented = false
+                                        dismissDrawer()
                                     }
                                 } label: {
                                     HStack(spacing: 11) {
-                                        Image(systemName: "square.and.pencil")
-                                            .font(.system(size: 14, weight: .semibold))
+                                        Image(systemName: "plus")
+                                            .font(.system(size: 14, weight: .bold))
                                             .foregroundStyle(appearance.onAccent)
                                             .frame(width: 28, height: 28)
-                                            .background(appearance.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .background(appearance.accent, in: Circle())
                                         Text("发起新对话")
-                                            .font(.system(size: 15.5, weight: .semibold))
-                                            .foregroundStyle(.primary)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(AgyTheme.textPrimary)
                                         Spacer(minLength: 0)
                                         Image(systemName: "chevron.right")
                                             .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(.quaternary)
+                                            .foregroundStyle(AgyTheme.textTertiary)
                                     }
                                     .padding(.horizontal, 12)
                                     .frame(height: 46)
-                                    .background(Color(.secondarySystemBackground).opacity(0.75), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                    .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                            .stroke(Color(.separator).opacity(0.22), lineWidth: 0.5)
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(AgyTheme.hairline, lineWidth: 0.75)
                                     )
                                 }
                                 .buttonStyle(PressableButtonStyle())
-                                .padding(.horizontal, 14)
+                                .padding(.horizontal, 12)
                                 .padding(.top, 4)
-                                .padding(.bottom, 6)
+                                .padding(.bottom, 8)
                             }
 
-                        if !recentActive.isEmpty && !batchMode {
-                            sectionHeader("最近活跃", icon: "bolt.fill", iconColor: .orange)
-                            ForEach(recentActive) { s in
-                                sessionRow(s).id("recent-\(s.id)")
-                            }
-                        }
-
-                        if !pinned.isEmpty {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.16)) { state.togglePinnedCollapsed() }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(.secondary)
-                                    Text("已置顶 (\(pinned.count))")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                    Image(systemName: state.sessionMeta.collapsedPinned ? "chevron.right" : "chevron.down")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(.tertiary)
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 20)
-                                .padding(.top, 16)
-                                .padding(.bottom, 5)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            if !state.sessionMeta.collapsedPinned {
-                                ForEach(pinned) { s in
-                                    sessionRow(s).id("pin-\(s.id)")
+                            if !buckets.recentActive.isEmpty && !batchMode {
+                                sectionHeader("最近活跃", icon: "bolt.fill", iconColor: AgyTheme.emberCoral, count: buckets.recentActive.count)
+                                ForEach(buckets.recentActive) { s in
+                                    sessionRow(s, buckets: buckets).id("recent-\(s.id)")
                                 }
                             }
-                        }
 
-                        if !others.isEmpty || (recentActive.isEmpty && pinned.isEmpty) {
-                            allSectionHeader
-                            if others.isEmpty {
-                                Text(query.isEmpty ? "还没有对话" : "没有匹配的对话")
-                                    .font(.system(size: 15))
-                                    .foregroundStyle(.tertiary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 22)
-                                    .padding(.top, 14)
-                            } else {
-                                ForEach(others) { s in
-                                    sessionRow(s).id("all-\(s.id)")
+                            if !buckets.pinned.isEmpty {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.16)) { state.togglePinnedCollapsed() }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "pin.fill")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(AgyTheme.textTertiary)
+                                        Text("已置顶")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .tracking(0.4)
+                                            .foregroundStyle(AgyTheme.textSecondary)
+                                        Text("\(buckets.pinned.count)")
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(AgyTheme.textSecondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(AgyTheme.surfacePill, in: Capsule())
+                                        Spacer()
+                                        Image(systemName: state.sessionMeta.collapsedPinned ? "chevron.right" : "chevron.down")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(AgyTheme.textTertiary)
+                                    }
+                                    .padding(.horizontal, 18)
+                                    .padding(.top, 16)
+                                    .padding(.bottom, 6)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if !state.sessionMeta.collapsedPinned {
+                                    ForEach(buckets.pinned) { s in
+                                        sessionRow(s, buckets: buckets).id("pin-\(s.id)")
+                                    }
+                                }
+                            }
+
+                            if !buckets.others.isEmpty || (buckets.recentActive.isEmpty && buckets.pinned.isEmpty) {
+                                allSectionHeader(count: buckets.others.count)
+                                if buckets.others.isEmpty {
+                                    Text(query.isEmpty ? "还没有对话" : "没有匹配的对话")
+                                        .font(.system(size: 14.5))
+                                        .foregroundStyle(AgyTheme.textTertiary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 20)
+                                        .padding(.top, 14)
+                                } else {
+                                    ForEach(buckets.others) { s in
+                                        sessionRow(s, buckets: buckets).id("all-\(s.id)")
+                                    }
                                 }
                             }
                         }
                     }
+                    .padding(.bottom, 20)
                 }
-                .padding(.bottom, 20)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .refreshable {
-                async let s: Void = state.refreshSessions()
-                async let m: Void = state.syncSessionMeta()
-                async let r: Void = state.syncRunning()
-                async let a: Void = state.refreshAccounts(withQuota: false, force: false)
-                _ = await (s, m, r, a)
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            }
-            .task {
-                if state.accounts.isEmpty {
-                    await state.refreshAccounts(withQuota: false, force: false)
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    async let s: Void = state.refreshSessions()
+                    async let m: Void = state.syncSessionMeta()
+                    async let r: Void = state.syncRunning()
+                    async let a: Void = state.refreshAccounts(withQuota: false, force: false)
+                    _ = await (s, m, r, a)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 }
-            }
+                .task {
+                    if state.accounts.isEmpty {
+                        await state.refreshAccounts(withQuota: false, force: false)
+                    }
+                }
 
-            if batchMode {
-                batchToolbar
-            } else {
-                footer
+                if batchMode {
+                    batchToolbar
+                } else {
+                    footer
+                }
             }
-        }
-        .frame(maxHeight: .infinity)
-        .background(isSidebarEmbedded ? Color(.secondarySystemBackground).opacity(0.45) : Color(.systemBackground))
-        .allowsHitTesting(activeSubpage == nil)
-        .overlay(alignment: isSidebarEmbedded ? .trailing : .leading) {
-            Rectangle().fill(Color(.separator).opacity(isSidebarEmbedded ? 0.42 : 0.3)).frame(width: 0.5)
-        }
+            .frame(maxHeight: .infinity)
+            .background(isSidebarEmbedded ? AgyTheme.sidebarCanvas : AgyTheme.canvas)
+            .allowsHitTesting(activeSubpage == nil)
+            .overlay(alignment: .trailing) {
+                Rectangle()
+                    .fill(AgyTheme.hairline)
+                    .frame(width: 0.6)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
 
             if let page = activeSubpage {
                 SideSlideFullScreenContainer(
@@ -323,18 +585,18 @@ struct DrawerView: View {
                             onOpenSession: { sid in
                                 closeSubpageImmediate()
                                 Task { await state.openSessionById(sid) }
-                                isPresented = false
+                                dismissDrawer()
                             },
                             onLogout: {
                                 closeSubpageImmediate()
-                                isPresented = false
+                                dismissDrawer()
                             }
                         )
                     case .jobs:
                         JobsSheet(onClose: closeSlide) { sid in
                             closeSubpageImmediate()
                             Task { await state.openSessionById(sid) }
-                            isPresented = false
+                            dismissDrawer()
                         }
                     case .skills:
                         SkillsSheet(onClose: closeSlide)
@@ -418,7 +680,7 @@ struct DrawerView: View {
             Button("创建") {
                 let n = newGroupName
                 newGroupName = ""
-                let palette = ["#FF7A45", "#1677FF", "#52C41A", "#722ED1", "#EB2F96", "#13C2C2"]
+                let palette = ["#F26B3A", "#34C98E", "#3B82F6", "#E8A23B", "#A855F7", "#EC4899"]
                 let color = palette[state.sessionMeta.groups.count % palette.count]
                 Task { await state.createGroup(name: n, color: color) }
             }
@@ -428,63 +690,86 @@ struct DrawerView: View {
     // MARK: - 顶部 & 搜索栏 & 分组条
 
     private var header: some View {
-        HStack(spacing: isSidebarEmbedded ? 10 : 14) {
-            Text("Antigravity")
-                .font(.system(size: isSidebarEmbedded ? 21 : 25, weight: .semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+        VStack(spacing: 0) {
+            HStack(spacing: isSidebarEmbedded ? 8 : 10) {
+                Image("AppLogo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 26, height: 26)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(AgyTheme.hairlineStrong, lineWidth: 0.6)
+                    )
 
-            Spacer(minLength: 0)
+                Text("Antigravity")
+                    .font(.system(size: isSidebarEmbedded ? 18.5 : 20, weight: .bold))
+                    .tracking(-0.3)
+                    .foregroundStyle(AgyTheme.textPrimary)
+                    .lineLimit(1)
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) { showSearch.toggle() }
-                if !showSearch {
-                    query = ""
-                    state.searchResults = []
-                }
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: isSidebarEmbedded ? 16.5 : 18, weight: .regular))
-                    .foregroundStyle(showSearch ? appearance.accent : .primary)
-                    .frame(width: 30, height: 30)
-            }
-            .buttonStyle(.plain)
+                Spacer(minLength: 0)
 
-            Button {
-                showNewGroup = true
-            } label: {
-                Image(systemName: "folder.badge.plus")
-                    .font(.system(size: isSidebarEmbedded ? 16.5 : 18, weight: .regular))
-                    .foregroundStyle(.primary)
-                    .frame(width: 30, height: 30)
-            }
-            .buttonStyle(.plain)
-
-            if !isSidebarEmbedded {
                 Button {
-                    isPresented = false
+                    withAnimation(.easeOut(duration: 0.16)) { showSearch.toggle() }
+                    if !showSearch {
+                        query = ""
+                        state.searchResults = []
+                    }
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 18, weight: .regular))
-                        .foregroundStyle(.primary)
-                        .frame(width: 30, height: 30)
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 15.5, weight: .medium))
+                        .foregroundStyle(showSearch ? appearance.accent : AgyTheme.textSecondary)
+                        .frame(width: 34, height: 34)
+                        .background(showSearch ? appearance.accent.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+
+                Button {
+                    showNewGroup = true
+                } label: {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 15.5, weight: .medium))
+                        .foregroundStyle(AgyTheme.textSecondary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if !isSidebarEmbedded {
+                    Button {
+                        dismissDrawer()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(AgyTheme.textSecondary)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
+            .padding(.horizontal, isSidebarEmbedded ? 14 : 16)
+            .padding(.top, isSidebarEmbedded ? 10 : 12)
+            .padding(.bottom, 10)
+
+            Rectangle()
+                .fill(AgyTheme.hairline)
+                .frame(height: 0.5)
+                .padding(.bottom, 8)
         }
-        .padding(.horizontal, isSidebarEmbedded ? 16 : 20)
-        .padding(.top, isSidebarEmbedded ? 12 : 14)
-        .padding(.bottom, 10)
     }
 
     private var searchBar: some View {
         VStack(spacing: 8) {
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 14))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(AgyTheme.textTertiary)
                 TextField(fullTextMode ? "全文搜索历史对话内容…" : "搜索对话标题", text: $query)
-                    .font(.system(size: 15.5))
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(AgyTheme.textPrimary)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .onChange(of: query) { val in
@@ -497,15 +782,18 @@ struct DrawerView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 14))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(AgyTheme.textTertiary)
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .frame(height: 38)
-            .background(Color(.secondarySystemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .stroke(AgyTheme.hairline, lineWidth: 0.75)
+            )
 
             Picker("搜索范围", selection: $fullTextMode) {
                 Text("标题").tag(false)
@@ -516,7 +804,7 @@ struct DrawerView: View {
                 if on && !query.isEmpty { triggerFullTextSearch(query) }
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
         .padding(.bottom, 8)
     }
 
@@ -547,26 +835,39 @@ struct DrawerView: View {
                     }
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 12)
             .padding(.bottom, 8)
         }
     }
 
     private func groupChip(title: String, colorHex: String?, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 5.5) {
                 if let hex = colorHex {
                     Circle()
                         .fill(Color(agyHex: hex))
-                        .frame(width: 7, height: 7)
+                        .frame(width: 6.5, height: 6.5)
+                } else if selected {
+                    Circle()
+                        .fill(appearance.accent)
+                        .frame(width: 6.5, height: 6.5)
                 }
                 Text(title)
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
             }
-            .foregroundStyle(selected ? appearance.onAccent : .primary)
+            .foregroundStyle(selected ? appearance.accent : AgyTheme.textSecondary)
             .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .background(selected ? appearance.accent : Color(.secondarySystemBackground), in: Capsule())
+            .padding(.vertical, 5.5)
+            .background(
+                selected ? appearance.accent.opacity(0.13) : AgyTheme.surface,
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().stroke(
+                    selected ? appearance.accent.opacity(0.45) : AgyTheme.hairline,
+                    lineWidth: 0.75
+                )
+            )
         }
         .buttonStyle(.plain)
     }
@@ -580,27 +881,27 @@ struct DrawerView: View {
                 ProgressView().scaleEffect(0.8)
                 Text("正在检索对话内容…")
                     .font(.system(size: 13.5))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AgyTheme.textSecondary)
             }
             .padding(.top, 24)
         } else if state.searchResults.isEmpty {
             Text("未在历史内容中找到「\(query)」")
                 .font(.system(size: 14.5))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(AgyTheme.textTertiary)
                 .padding(.top, 24)
         } else {
             ForEach(state.searchResults) { res in
                 Button {
-                    Task { await state.openSessionById(res.id) }
                     if !isSidebarEmbedded {
-                        isPresented = false
+                        dismissDrawer()
                     }
+                    Task { await state.openSessionById(res.id) }
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(res.title)
-                                .font(.system(size: 15.5, weight: .semibold))
-                                .foregroundStyle(.primary)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textPrimary)
                                 .lineLimit(1)
                             Spacer()
                             if let c = res.matchCount {
@@ -612,17 +913,20 @@ struct DrawerView: View {
                         if let sn = res.snippet, !sn.isEmpty {
                             Text(sn)
                                 .font(.system(size: 12.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AgyTheme.textSecondary)
                                 .lineLimit(2)
                         }
                     }
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, 18)
                     .padding(.vertical, 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                Divider().opacity(0.3).padding(.leading, 20)
+                Rectangle()
+                    .fill(AgyTheme.hairline)
+                    .frame(height: 0.5)
+                    .padding(.leading, 18)
             }
         }
     }
@@ -668,164 +972,120 @@ struct DrawerView: View {
         }
     }
 
-    // MARK: - 常规行与会话行
+    // MARK: - 分组标题与会话行
 
-    private func menuRow(_ title: String, icon: String, badge: String? = nil, chevron: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 16) {
-                Image(systemName: icon)
-                    .font(.system(size: 18, weight: .regular))
-                    .frame(width: 24)
-                Text(title)
-                    .font(.system(size: 16.5))
-                Spacer(minLength: 0)
-                if let badge {
-                    Text(badge)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color(.secondarySystemBackground), in: Capsule())
-                }
-                if chevron {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-            }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 22)
-            .frame(height: 48)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func sectionHeader(_ title: String, icon: String? = nil, iconColor: Color = .secondary) -> some View {
-        HStack(spacing: 5) {
+    private func sectionHeader(_ title: String, icon: String? = nil, iconColor: Color = AgyTheme.textSecondary, count: Int? = nil) -> some View {
+        HStack(spacing: 6) {
             if let icon {
                 Image(systemName: icon)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(iconColor)
             }
             Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, weight: .semibold))
+                .tracking(0.4)
+                .foregroundStyle(AgyTheme.textSecondary)
+            if let count, count > 0 {
+                Text("\(count)")
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(iconColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(iconColor.opacity(0.14), in: Capsule())
+            }
             Spacer()
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 16)
-        .padding(.bottom, 5)
+        .padding(.horizontal, 18)
+        .padding(.top, 14)
+        .padding(.bottom, 6)
     }
 
-    private var allSectionHeader: some View {
-        HStack(spacing: 8) {
+    private func allSectionHeader(count: Int) -> some View {
+        HStack(spacing: 6) {
             Text(selectedGroupId == nil ? "全部对话" : "分组内会话")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, weight: .semibold))
+                .tracking(0.4)
+                .foregroundStyle(AgyTheme.textSecondary)
+            if count > 0 {
+                Text("\(count)")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(AgyTheme.textTertiary)
+            }
             Spacer(minLength: 0)
             Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(.easeOut(duration: 0.15)) {
                     batchMode.toggle()
                     selectedIds.removeAll()
                 }
             } label: {
                 Text(batchMode ? "完成" : "多选")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(batchMode ? appearance.accent : .secondary)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(batchMode ? appearance.accent : AgyTheme.textSecondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        batchMode ? appearance.accent.opacity(0.12) : AgyTheme.surface,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().stroke(
+                            batchMode ? appearance.accent.opacity(0.35) : AgyTheme.hairline,
+                            lineWidth: 0.65
+                        )
+                    )
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 18)
-        .padding(.bottom, 5)
+        .padding(.horizontal, 18)
+        .padding(.top, 16)
+        .padding(.bottom, 6)
     }
 
-    private func sessionRow(_ s: Session) -> some View {
+    private func sessionRow(_ s: Session, buckets: DrawerBuckets) -> some View {
         let isSelected = selectedIds.contains(s.id)
         let isCurrent = state.currentSession?.id == s.id && !batchMode
-        let grp = state.group(for: s)
+        let gid = state.groupId(for: s)
+        let grp = gid.flatMap { buckets.groupMap[$0] }
         let runningNow = state.isSessionRunning(s)
         let unread = state.isUnread(s)
+        let isPinned = buckets.pinnedSet.contains(s.id) || (s.pinned == true)
 
-        return HStack(spacing: 6) {
-            Button {
+        return DrawerSessionRowView(
+            sessionId: s.id,
+            title: state.title(of: s),
+            dateText: formattedDate(for: s, todayStart: buckets.todayStart),
+            groupColorHex: grp?.color,
+            groupName: grp?.name,
+            isCurrent: isCurrent,
+            isPinned: isPinned,
+            isRunning: runningNow,
+            isUnread: unread,
+            batchMode: batchMode,
+            isSelected: isSelected,
+            accent: appearance.accent,
+            showLiveVoiceButton: isCurrent && !batchMode && onStartLiveVoice != nil,
+            onTap: {
                 if batchMode {
                     if isSelected { selectedIds.remove(s.id) } else { selectedIds.insert(s.id) }
                 } else {
-                    Task { await state.open(s) }
-                    if !isSidebarEmbedded {
-                        withAnimation(.easeOut(duration: 0.22)) { isPresented = false }
-                    }
-                }
-            } label: {
-                HStack(spacing: 9) {
-                    if batchMode {
-                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: 18))
-                            .foregroundStyle(isSelected ? appearance.accent : .secondary)
-                    }
-
-                    if let g = grp {
-                        Circle()
-                            .fill(Color(agyHex: g.color))
-                            .frame(width: 7, height: 7)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(state.title(of: s))
-                            .font(.system(size: 15.5, weight: isCurrent ? .semibold : .regular))
-                            .foregroundStyle(isCurrent ? appearance.accent : Color.primary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 6)
-
-                    if runningNow {
-                        Circle().fill(Color.orange).frame(width: 6.5, height: 6.5)
-                    } else if unread {
-                        Circle().fill(appearance.accent).frame(width: 6.5, height: 6.5)
-                    }
-
-                    if state.isPinned(s) {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                    }
-
-                    Text(s.displayDate)
-                        .font(.system(size: 11.5))
-                        .monospacedDigit()
-                        .foregroundStyle(.tertiary)
-                }
-                .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if isCurrent && !batchMode, let startLive = onStartLiveVoice {
-                Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    startLive(s)
-                } label: {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(appearance.accent)
-                        .frame(width: 28, height: 28)
-                        .background(appearance.accent.opacity(0.15), in: Circle())
+                    if !isSidebarEmbedded {
+                        dismissDrawer()
+                        // 让抽屉先启动 120fps 收起首帧，避免点击瞬间与重列表重建抢占同一帧导致点击卡顿
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 55_000_000)
+                            await state.open(s)
+                        }
+                    } else {
+                        Task { await state.open(s) }
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("使用实时语音续聊此会话")
+            },
+            onStartLiveVoice: onStartLiveVoice.map { startLive in
+                { startLive(s) }
             }
-        }
-        .padding(.horizontal, 12)
-        .frame(height: 46)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(isCurrent ? appearance.accent.opacity(0.10) : Color.clear)
         )
-        .padding(.horizontal, 10)
+        .equatable()
         .contextMenu {
             if let startLive = onStartLiveVoice {
                 Button {
@@ -838,8 +1098,8 @@ struct DrawerView: View {
             Button {
                 state.togglePin(s)
             } label: {
-                Label(state.isPinned(s) ? "取消置顶" : "置顶",
-                      systemImage: state.isPinned(s) ? "pin.slash" : "pin")
+                Label(isPinned ? "取消置顶" : "置顶",
+                      systemImage: isPinned ? "pin.slash" : "pin")
             }
             Button {
                 renameText = state.title(of: s)
@@ -887,18 +1147,18 @@ struct DrawerView: View {
 
     private var batchToolbar: some View {
         VStack(spacing: 0) {
-            Divider().opacity(0.35)
+            Rectangle().fill(AgyTheme.hairline).frame(height: 0.6)
             HStack(spacing: 14) {
                 Text("已选 \(selectedIds.count) 项")
                     .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AgyTheme.textSecondary)
                 Spacer()
                 if !state.sessionMeta.groups.isEmpty {
                     Button {
                         showBatchGroupPicker = true
                     } label: {
                         Label("分组", systemImage: "folder")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 13.5, weight: .medium))
                     }
                     .disabled(selectedIds.isEmpty)
                 }
@@ -911,17 +1171,17 @@ struct DrawerView: View {
                     }
                 } label: {
                     Label("删除", systemImage: "trash")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                 }
                 .disabled(selectedIds.isEmpty)
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 18)
             .padding(.vertical, 12)
         }
-        .background(Color(.systemBackground))
+        .background(isSidebarEmbedded ? AgyTheme.sidebarCanvas : AgyTheme.canvas)
     }
 
-    // MARK: - 底部账户切换与设置入口
+    // MARK: - 底部账户切换与设置入口（Stitch 紧凑停靠底栏）
 
     private var footer: some View {
         let acctTitle = state.activeAccount?.displayLabel ?? state.currentInstance.name
@@ -929,48 +1189,48 @@ struct DrawerView: View {
             ?? state.currentInstance.url.replacingOccurrences(of: "https://", with: "")
 
         return VStack(spacing: 0) {
-            Divider().opacity(0.22)
-            HStack(spacing: 12) {
+            Rectangle().fill(AgyTheme.hairline).frame(height: 0.6)
+            HStack(spacing: 9) {
                 Button {
                     SpeakerVerificationManager.shared.requestSensitiveAccess(target: .accounts) {
                         showAccounts = true
                     }
                 } label: {
-                    HStack(spacing: 11) {
+                    HStack(spacing: 10) {
                         ZStack(alignment: .bottomTrailing) {
                             Image("AppLogo")
                                 .resizable()
                                 .scaledToFill()
-                                .frame(width: 38, height: 38)
+                                .frame(width: 36, height: 36)
                                 .clipShape(Circle())
-                                .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.6))
+                                .overlay(Circle().stroke(AgyTheme.hairlineStrong, lineWidth: 0.7))
                             if state.activeAccount != nil {
                                 Circle()
-                                    .fill(Color.green)
+                                    .fill(AgyTheme.mint)
                                     .frame(width: 9, height: 9)
-                                    .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
+                                    .overlay(Circle().stroke(isSidebarEmbedded ? AgyTheme.sidebarCanvas : AgyTheme.canvas, lineWidth: 1.6))
                             }
                         }
 
                         VStack(alignment: .leading, spacing: 1.5) {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 Text(acctTitle)
-                                    .font(.system(size: 15.5, weight: .semibold))
-                                    .foregroundStyle(.primary)
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(AgyTheme.textPrimary)
                                     .lineLimit(1)
                                 if state.isSwitchingAccount {
                                     ProgressView()
-                                        .scaleEffect(0.65)
+                                        .scaleEffect(0.62)
                                         .frame(width: 12, height: 12)
                                 } else {
                                     Image(systemName: "chevron.up.chevron.down")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                        .foregroundStyle(.tertiary)
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(AgyTheme.textTertiary)
                                 }
                             }
                             Text(acctSubtitle)
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(AgyTheme.textSecondary)
                                 .lineLimit(1)
                         }
                     }
@@ -1003,7 +1263,7 @@ struct DrawerView: View {
                     }
                 }
 
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
 
                 DrawerMusicButton {
                     openSubpage(.music)
@@ -1014,22 +1274,22 @@ struct DrawerView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "gearshape")
-                            .font(.system(size: 15.5, weight: .medium))
+                            .font(.system(size: 14.5, weight: .medium))
                         Text("设置")
-                            .font(.system(size: 13.5, weight: .medium))
+                            .font(.system(size: 13, weight: .semibold))
                     }
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(AgyTheme.textPrimary)
                     .padding(.horizontal, 12)
                     .frame(height: 34)
-                    .background(Color(.secondarySystemBackground).opacity(0.85), in: Capsule())
-                    .overlay(Capsule().stroke(Color(.separator).opacity(0.22), lineWidth: 0.5))
+                    .background(AgyTheme.surface, in: Capsule())
+                    .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.75))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressableButtonStyle())
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
-        .background(Color(.systemBackground))
+        .background(isSidebarEmbedded ? AgyTheme.sidebarCanvas : AgyTheme.canvas)
     }
 }
 
@@ -1042,14 +1302,14 @@ private struct DrawerMusicButton: View {
         Button(action: action) {
             ZStack {
                 Image(systemName: music.isPlaying ? "waveform" : "music.note")
-                    .font(.system(size: 14.5, weight: .semibold))
-                    .foregroundStyle(music.currentTrack != nil ? Color(red: 0.96, green: 0.16, blue: 0.22) : .primary)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(music.currentTrack != nil ? AgyTheme.emberCoral : AgyTheme.textPrimary)
             }
             .frame(width: 34, height: 34)
-            .background(Color(.secondarySystemBackground).opacity(0.85), in: Circle())
-            .overlay(Circle().stroke(Color(.separator).opacity(0.22), lineWidth: 0.5))
+            .background(AgyTheme.surface, in: Circle())
+            .overlay(Circle().stroke(AgyTheme.hairline, lineWidth: 0.75))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
         .accessibilityLabel("音乐播放器")
     }
 }
@@ -1067,13 +1327,13 @@ private extension Color {
             g = Double((int >> 8) & 0xFF) / 255.0
             b = Double(int & 0xFF) / 255.0
         } else {
-            r = 1.0; g = 0.48; b = 0.27
+            r = 0.95; g = 0.42; b = 0.23
         }
         self.init(red: r, green: g, blue: b)
     }
 }
 
-// MARK: - 配额面板（对齐官方 antigravity.google.com Usage 环形卡片风格：含周限额 + 5h + Argon）
+// MARK: - 配额面板（Stitch Obsidian Studio 环形卡片风格）
 
 struct QuotaSheet: View {
     @EnvironmentObject var state: AppState
@@ -1086,6 +1346,16 @@ struct QuotaSheet: View {
     @State private var refreshing = false
     @State private var loadError: String?
     @State private var showAccountSwitcher = false
+
+    private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoPlain: ISO8601DateFormatter = {
+        ISO8601DateFormatter()
+    }()
 
     private var displayedQuota: QuotaResponse? {
         quota ?? state.lastQuotaSnapshot
@@ -1107,214 +1377,213 @@ struct QuotaSheet: View {
     }
 
     private var quotaBody: some View {
-            ScrollView {
-                if let q = displayedQuota, hasQuotaContent(q) {
-                    VStack(alignment: .leading, spacing: 16) {
+        ScrollView {
+            if let q = displayedQuota, hasQuotaContent(q) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 6) {
+                        if let plan = q.plan, !plan.isEmpty, plan != "-" {
+                            Image(systemName: "star.circle.fill")
+                                .foregroundStyle(appearance.accent)
+                            Text(plan)
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textPrimary)
+                        }
+                        Text(state.currentInstance.name)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(AgyTheme.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(AgyTheme.surface, in: Capsule())
+                            .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.6))
+                        Spacer()
+                        if let wk = q.week, (wk.calls ?? 0) > 0 {
+                            Text("近 7 天 \(wk.calls ?? 0) 次任务")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(AgyTheme.textSecondary)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+
+                    if let accEmail = q.accountEmail ?? state.activeAccount?.email, !accEmail.isEmpty {
                         HStack(spacing: 6) {
-                            if let plan = q.plan, !plan.isEmpty, plan != "-" {
-                                Image(systemName: "star.circle.fill")
-                                    .foregroundStyle(appearance.accent)
-                                Text(plan)
-                                    .font(.system(size: 14.5, weight: .semibold))
-                            }
-                            Text(state.currentInstance.name)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                            Image(systemName: "person.crop.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(appearance.accent)
+                            Text(accEmail)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(AgyTheme.textSecondary)
+                                .lineLimit(1)
                             Spacer()
-                            if let wk = q.week, (wk.calls ?? 0) > 0 {
-                                Text("近 7 天 \(wk.calls ?? 0) 次任务")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
+                            if state.accounts.count > 1 {
+                                Button {
+                                    showAccountSwitcher = true
+                                } label: {
+                                    Text("切换账号")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(appearance.accent)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 3.5)
+                                        .background(appearance.accent.opacity(0.13), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                         .padding(.horizontal, 2)
+                        .padding(.top, -6)
+                    }
 
-                        if let accEmail = q.accountEmail ?? state.activeAccount?.email, !accEmail.isEmpty {
-                            HStack(spacing: 6) {
-                                Image(systemName: "person.crop.circle.fill")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.indigo)
-                                Text(accEmail)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                Spacer()
-                                if state.accounts.count > 1 {
-                                    Button {
-                                        showAccountSwitcher = true
-                                    } label: {
-                                        Text("切换账号")
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundStyle(appearance.accent)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(appearance.accent.opacity(0.12), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.horizontal, 2)
-                            .padding(.top, -8)
-                        }
-
-                        if let groups = q.groups, !groups.isEmpty {
-                            ForEach(groups) { g in
-                                VStack(alignment: .leading, spacing: 0) {
-                                    HStack(alignment: .firstTextBaseline) {
-                                        Text(localizedGroupName(g.name))
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        if let c = g.count, c > 0 {
-                                            Text("\(c) 个模型")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(.tertiary)
-                                        }
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.top, 12)
-                                    .padding(.bottom, 8)
-
-                                    let validWins = g.windows.filter { $0.remaining != nil || $0.resetAt != nil }
-                                    ForEach(Array(validWins.enumerated()), id: \.element.id) { idx, w in
-                                        if idx > 0 {
-                                            Divider().opacity(0.35).padding(.leading, 14)
-                                        }
-                                        quotaWindowRow(w)
-                                    }
-
-                                    if let desc = g.desc, !desc.isEmpty {
-                                        Text(shortGroupDesc(desc))
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.tertiary)
-                                            .padding(.horizontal, 14)
-                                            .padding(.top, 2)
-                                            .padding(.bottom, 10)
-                                    }
-                                }
-                                .background(Color(.secondarySystemGroupedBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .stroke(Color(.separator).opacity(0.22), lineWidth: 0.6)
-                                )
-                            }
-                        } else if let buckets = q.buckets, !buckets.isEmpty {
-                            // 兼容旧版后端实例（仅返回 buckets 未返回 groups）
+                    if let groups = q.groups, !groups.isEmpty {
+                        ForEach(groups) { g in
                             VStack(alignment: .leading, spacing: 0) {
-                                HStack {
-                                    Text("模型 5 小时配额")
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(.secondary)
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(localizedGroupName(g.name))
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(AgyTheme.textSecondary)
                                     Spacer()
-                                    Text("\(buckets.count) 个模型")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.tertiary)
+                                    if let c = g.count, c > 0 {
+                                        Text("\(c) 个模型")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(AgyTheme.textTertiary)
+                                    }
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.top, 12)
                                 .padding(.bottom, 8)
 
-                                ForEach(Array(buckets.enumerated()), id: \.element.id) { idx, b in
+                                let validWins = g.windows.filter { $0.remaining != nil || $0.resetAt != nil }
+                                ForEach(Array(validWins.enumerated()), id: \.element.id) { idx, w in
                                     if idx > 0 {
-                                        Divider().opacity(0.35).padding(.leading, 14)
+                                        Rectangle().fill(AgyTheme.hairline).frame(height: 0.6).padding(.leading, 14)
                                     }
-                                    quotaWindowRow(QuotaWindow(
-                                        window: "5h",
-                                        label: b.label,
-                                        remaining: b.remaining,
-                                        resetAt: b.resetAt,
-                                        desc: nil
-                                    ))
+                                    quotaWindowRow(w)
+                                }
+
+                                if let desc = g.desc, !desc.isEmpty {
+                                    Text(shortGroupDesc(desc))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(AgyTheme.textTertiary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.top, 2)
+                                        .padding(.bottom, 10)
                                 }
                             }
-                            .background(Color(.secondarySystemGroupedBackground))
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(Color(.separator).opacity(0.22), lineWidth: 0.6)
+                                    .stroke(AgyTheme.hairline, lineWidth: 0.75)
                             )
                         }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                } else if loading {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                        Text("正在获取 \(state.currentInstance.name) 用量…")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 80)
-                } else {
-                    VStack(spacing: 10) {
-                        Text(loadError ?? displayedQuota?.error ?? "当前实例暂未返回用量数据")
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        Button("重试") {
-                            Task { await load(force: true) }
-                        }
-                        .font(.system(size: 14, weight: .medium))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 80)
-                    .padding(.horizontal, 24)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
-            .refreshable { await load(force: true) }
-            .navigationTitle("用量")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if !embedded {
-                    ToolbarItem(placement: .navigationBarLeading) {
-                        Button {
-                            closeSelf()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: 15, weight: .semibold))
-                                Text("返回")
+                    } else if let buckets = q.buckets, !buckets.isEmpty {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack {
+                                Text("模型 5 小时配额")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(AgyTheme.textSecondary)
+                                Spacer()
+                                Text("\(buckets.count) 个模型")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(AgyTheme.textTertiary)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.top, 12)
+                            .padding(.bottom, 8)
+
+                            ForEach(Array(buckets.enumerated()), id: \.element.id) { idx, b in
+                                if idx > 0 {
+                                    Rectangle().fill(AgyTheme.hairline).frame(height: 0.6).padding(.leading, 14)
+                                }
+                                quotaWindowRow(QuotaWindow(
+                                    window: "5h",
+                                    label: b.label,
+                                    remaining: b.remaining,
+                                    resetAt: b.resetAt,
+                                    desc: nil
+                                ))
                             }
                         }
+                        .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(AgyTheme.hairline, lineWidth: 0.75)
+                        )
                     }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+            } else if loading {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("正在获取 \(state.currentInstance.name) 用量…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(AgyTheme.textSecondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 80)
+            } else {
+                VStack(spacing: 10) {
+                    Text(loadError ?? displayedQuota?.error ?? "当前实例暂未返回用量数据")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(AgyTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                    Button("重试") {
                         Task { await load(force: true) }
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 80)
+                .padding(.horizontal, 24)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AgyTheme.canvasGrouped.ignoresSafeArea())
+        .refreshable { await load(force: true) }
+        .navigationTitle("用量")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !embedded {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        closeSelf()
                     } label: {
-                        if refreshing {
-                            ProgressView().scaleEffect(0.75)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 15, weight: .semibold))
+                            Text("返回")
                         }
                     }
-                    .disabled(refreshing)
                 }
             }
-            .task(id: "\(state.currentInstanceId)|\(state.activeAccountId ?? "")") {
-                quota = nil
-                loadError = nil
-                if state.lastQuotaSnapshot?.accountId == state.activeAccountId && state.lastQuotaSnapshot != nil {
-                    try? await Task.sleep(nanoseconds: 360_000_000)
-                    guard !Task.isCancelled else { return }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    Task { await load(force: true) }
+                } label: {
+                    if refreshing {
+                        ProgressView().scaleEffect(0.75)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
                 }
-                await load(force: false)
+                .disabled(refreshing)
             }
-            .sheet(isPresented: $showAccountSwitcher) {
-                AccountsSheet(dismissOnSwitch: true)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+        }
+        .task(id: "\(state.currentInstanceId)|\(state.activeAccountId ?? "")") {
+            quota = nil
+            loadError = nil
+            if state.lastQuotaSnapshot?.accountId == state.activeAccountId && state.lastQuotaSnapshot != nil {
+                try? await Task.sleep(nanoseconds: 360_000_000)
+                guard !Task.isCancelled else { return }
             }
-            .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
-                Task { await load(force: false) }
-            }
+            await load(force: false)
+        }
+        .sheet(isPresented: $showAccountSwitcher) {
+            AccountsSheet(dismissOnSwitch: true)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
+            Task { await load(force: false) }
+        }
     }
 
     private func hasQuotaContent(_ q: QuotaResponse) -> Bool {
@@ -1331,31 +1600,31 @@ struct QuotaSheet: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(w.label)
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(AgyTheme.textPrimary)
                 if let reset = resetText(w.resetAt), pct < 100 {
                     Text(reset)
                         .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AgyTheme.textSecondary)
                 } else if let reset = resetText(w.resetAt) {
                     Text("满额 · \(reset)")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(AgyTheme.textTertiary)
                 }
             }
             Spacer(minLength: 8)
             if w.remaining != nil {
                 HStack(spacing: 8) {
                     Text("\(pct)%")
-                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .font(.system(size: 15, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(AgyTheme.textPrimary)
                     QuotaRingView(progress: frac, color: ringColor)
                         .frame(width: 22, height: 22)
                 }
             } else {
                 Text("未提供")
                     .font(.system(size: 12.5))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(AgyTheme.textTertiary)
             }
         }
         .padding(.horizontal, 14)
@@ -1407,18 +1676,12 @@ struct QuotaSheet: View {
     }
 
     private func color(for r: Double) -> Color {
-        r < 0.2 ? .red : (r < 0.5 ? .orange : Color(red: 0.27, green: 0.68, blue: 0.32))
+        r < 0.2 ? AgyTheme.crimson : (r < 0.5 ? AgyTheme.amber : AgyTheme.mint)
     }
 
     private func resetText(_ iso: String?) -> String? {
         guard let iso else { return nil }
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        var date = f.date(from: iso)
-        if date == nil {
-            let f2 = ISO8601DateFormatter()
-            date = f2.date(from: iso)
-        }
+        let date = Self.isoFractional.date(from: iso) ?? Self.isoPlain.date(from: iso)
         guard let d = date else { return nil }
         let diff = d.timeIntervalSinceNow
         if diff <= 0 { return "即将重置" }
@@ -1438,7 +1701,7 @@ private struct QuotaRingView: View {
     var body: some View {
         ZStack {
             Circle()
-                .stroke(Color(.tertiarySystemFill), lineWidth: 3)
+                .stroke(AgyTheme.surfacePill, lineWidth: 3)
             Circle()
                 .trim(from: 0, to: max(0.02, min(1, progress)))
                 .stroke(color, style: StrokeStyle(lineWidth: 3, lineCap: .round))

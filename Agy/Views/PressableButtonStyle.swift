@@ -1,11 +1,14 @@
 import SwiftUI
 
-/// 按压态：点击瞬间轻微缩小，给「点到了」的反馈
+/// Stitch 触感按压态：仅驱动纯 GPU transform/opacity，0.09s 即时反馈无黏滞回弹
 struct PressableButtonStyle: ButtonStyle {
+    var pressedScale: CGFloat = 0.96
+    var pressedOpacity: Double = 0.84
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.86 : 1)
-            .opacity(configuration.isPressed ? 0.75 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? pressedScale : 1)
+            .opacity(configuration.isPressed ? pressedOpacity : 1)
+            .animation(.easeOut(duration: 0.09), value: configuration.isPressed)
     }
 }
