@@ -151,6 +151,16 @@ func scoreTop2(_ q: [Float], cent: [Float], tpls: [[Float]]) -> Float {
     return 0.60 * c + 0.40 * max(c, sorted.first ?? c)
 }
 
+func padR(_ s: String, _ w: Int) -> String {
+    if s.count >= w { return s }
+    return s + String(repeating: " ", count: w - s.count)
+}
+
+func padL(_ s: String, _ w: Int) -> String {
+    if s.count >= w { return s }
+    return String(repeating: " ", count: w - s.count) + s
+}
+
 func directorySizeMB(_ url: URL) -> Double {
     let fm = FileManager.default
     var isDir: ObjCBool = false
@@ -372,7 +382,7 @@ func embedWith(_ model: MLModel, spec: ModelSpec, samples: [Float], targetFrames
         multi = try MLMultiArray(shape: [1, NSNumber(value: targetFrames), 80], dataType: .float32)
         let dst = multi.dataPointer.assumingMemoryBound(to: Float.self)
         buf.withUnsafeBufferPointer {
-            memcpy(dst, $0.baseAddress!, targetFrames * bins * MemoryLayout<Float>.size)
+            _ = memcpy(dst, $0.baseAddress!, targetFrames * bins * MemoryLayout<Float>.size)
         }
     } else {
         let targetN = samplesForReDimFrames(targetFrames)
@@ -380,7 +390,7 @@ func embedWith(_ model: MLModel, spec: ModelSpec, samples: [Float], targetFrames
         multi = try MLMultiArray(shape: [1, NSNumber(value: targetN)], dataType: .float32)
         let dst = multi.dataPointer.assumingMemoryBound(to: Float.self)
         buf.withUnsafeBufferPointer {
-            memcpy(dst, $0.baseAddress!, targetN * MemoryLayout<Float>.size)
+            _ = memcpy(dst, $0.baseAddress!, targetN * MemoryLayout<Float>.size)
         }
     }
 
@@ -461,7 +471,7 @@ for u in allWavFiles {
     wavs[key] = trimmed
     var rms: Float = 0
     vDSP_rmsqv(trimmed, 1, &rms, vDSP_Length(trimmed.count))
-    print(String(format: "  %-20s : %.2fs (%d samples) rms=%.4f", (key as NSString).utf8String!, Double(trimmed.count)/16000.0, trimmed.count, rms))
+    print("  \(padR(key, 20)) : \(String(format: "%.2fs (%d samples) rms=%.4f", Double(trimmed.count)/16000.0, trimmed.count, rms))")
 }
 
 let enrollKeys = ["a1", "a2", "a3"].filter { wavs[$0] != nil }
@@ -551,11 +561,15 @@ for spec in specs {
         let (s1Avg, s1P95) = try benchMs(spec.s1Frames)
         let (s2Avg, s2P95) = try benchMs(spec.s2Frames)
         let (fAvg, fP95) = try benchMs(spec.fullFrames)
-        print(String(format: "    %-9s | parity(clean)=%.5f parity(quiet)=%.5f nan=%-3s | S1(%.2fs): %5.1fms(p95:%5.1f) | S2(%.2fs): %5.1fms(p95:%5.1f) | Full(1.6s): %5.1fms(p95:%5.1f)",
-                     (uLabel as NSString).utf8String!, pClean, pQuiet, hasNaN ? "YES" : "NO",
-                     Double(spec.s1Frames) * 0.01, s1Avg, s1P95,
-                     Double(spec.s2Frames) * 0.01, s2Avg, s2P95,
-                     fAvg, fP95))
+        let nanStr = padR(hasNaN ? "YES" : "NO", 3)
+        let uPad = padR(uLabel, 9)
+        print("    \(uPad) | " + String(
+            format: "parity(clean)=%.5f parity(quiet)=%.5f nan=%@ | S1(%.2fs): %5.1fms(p95:%5.1f) | S2(%.2fs): %5.1fms(p95:%5.1f) | Full(1.6s): %5.1fms(p95:%5.1f)",
+            pClean, pQuiet, nanStr,
+            Double(spec.s1Frames) * 0.01, s1Avg, s1P95,
+            Double(spec.s2Frames) * 0.01, s2Avg, s2P95,
+            fAvg, fP95
+        ))
 
         // Select fastest compute unit that has NO NaN and parity >= 0.995
         if !hasNaN && pClean >= 0.995 && pQuiet >= 0.995 {
@@ -609,8 +623,10 @@ for spec in specs {
         }
         let meanDiff = impostorKeys.isEmpty ? 0 : sumDiff / Float(impostorKeys.count)
         let gap = sSame - worstDiff
-        print(String(format: "    %-28s | SAME=%.4f | WORST_DIFF=%.4f (%-14s) | MEAN_DIFF=%.4f | GAP=%+.4f",
-                     (label as NSString).utf8String!, sSame, worstDiff, (worstName as NSString).utf8String!, meanDiff, gap))
+        print("    \(padR(label, 28)) | " + String(
+            format: "SAME=%.4f | WORST_DIFF=%.4f (%@) | MEAN_DIFF=%.4f | GAP=%+.4f",
+            sSame, worstDiff, padR(worstName, 14), meanDiff, gap
+        ))
         return (sSame, worstDiff, gap, worstName)
     }
 
@@ -622,7 +638,7 @@ for spec in specs {
     if let fk = queryFastKey {
         let need = max(samplesForReDimFrames(spec.s2Frames), 400 + (spec.s2Frames - 1) * 160)
         let eFast = try embedWith(evalModel, spec: spec, samples: highPass65Hz(Array(wavs[fk]!.prefix(min(need, wavs[fk]!.count)))), targetFrames: spec.s2Frames)
-        print(String(format: "    %-28s | SAME_FAST=%.4f", "Fast Speech S2 (0.80s)", scoreTop2(eFast, cent: centA, tpls: tplsA)))
+        print("    \(padR("Fast Speech S2 (0.80s)", 28)) | " + String(format: "SAME_FAST=%.4f", scoreTop2(eFast, cent: centA, tpls: tplsA)))
     }
 
     let (_, _, quietGap, _) = try evalScenario("Quiet -36dBFS S2 (0.80s)", frames: spec.s2Frames) {
@@ -651,14 +667,16 @@ for spec in specs {
             let cd = cosSim(eEnroll, eqDiff)
             let g = cs - cd
             if fr == spec.s2Frames { humanGapS2 = g }
-            print(String(format: "    %-28s | SAME=%.4f | DIFF=%.4f | GAP=%+.4f", (lbl as NSString).utf8String!, cs, cd, g))
+            print("    \(padR(lbl, 28)) | " + String(format: "SAME=%.4f | DIFF=%.4f | GAP=%+.4f", cs, cd, g))
         }
         // Human under Car Noise (0.80s)
         let need80 = max(samplesForReDimFrames(spec.s2Frames), 400 + (spec.s2Frames - 1) * 160)
         let hCarSame = try embedWith(evalModel, spec: spec, samples: highPass65Hz(addCarCabinNoise(Array(s1b.prefix(min(need80, s1b.count))), snrDB: 8.0, rumbleAmp: 0.10)), targetFrames: spec.s2Frames)
         let hCarDiff = try embedWith(evalModel, spec: spec, samples: highPass65Hz(addCarCabinNoise(Array(s2a.prefix(min(need80, s2a.count))), snrDB: 8.0, rumbleAmp: 0.10)), targetFrames: spec.s2Frames)
-        print(String(format: "    %-28s | SAME=%.4f | DIFF=%.4f | GAP=%+.4f", "Human Car Noise S2 (0.80s)",
-                     cosSim(eEnroll, hCarSame), cosSim(eEnroll, hCarDiff), cosSim(eEnroll, hCarSame) - cosSim(eEnroll, hCarDiff)))
+        print("    \(padR("Human Car Noise S2 (0.80s)", 28)) | " + String(
+            format: "SAME=%.4f | DIFF=%.4f | GAP=%+.4f",
+            cosSim(eEnroll, hCarSame), cosSim(eEnroll, hCarDiff), cosSim(eEnroll, hCarSame) - cosSim(eEnroll, hCarDiff)
+        ))
     }
 
     // 4) Second Speaker Cross-Check (Meijia or Sinji enrolled -> test same vs Tingting)
@@ -693,15 +711,16 @@ for spec in specs {
 // MARK: - Final Side-by-Side Scorecard
 
 print("\n\n============================ FINAL HEAD-TO-HEAD SCORECARD ============================")
-print(String(format: "%-26s | %5s | %6s | %-9s | %6s | %6s | %6s | %7s | %7s | %7s | %7s | %7s | %7s | %7s",
-             "Model", "Param", "SizeMB", "BestUnit", "S1_ms", "S2_ms", "F_ms",
-             "S1_Gap", "S2_Gap", "F_Gap", "QuietG", "CarGap", "VPIOG", "HumanG"))
+print("\(padR("Model", 26)) | \(padL("Param", 5)) | \(padL("SizeMB", 6)) | \(padR("BestUnit", 9)) | \(padL("S1_ms", 6)) | \(padL("S2_ms", 6)) | \(padL("F_ms", 6)) | \(padL("S1_Gap", 7)) | \(padL("S2_Gap", 7)) | \(padL("F_Gap", 7)) | \(padL("QuietG", 7)) | \(padL("CarGap", 7)) | \(padL("VPIOG", 7)) | \(padL("HumanG", 7))")
 print(String(repeating: "-", count: 148))
 for r in scorecard {
     let hg = r.humanGap.map { String(format: "%+.4f", $0) } ?? "   n/a "
-    print(String(format: "%-26s | %4.1fM | %5.1fM | %-9s | %5.1f  | %5.1f  | %5.1f  | %+.4f | %+.4f | %+.4f | %+.4f | %+.4f | %+.4f | %7s",
-                 (r.name as NSString).utf8String!, r.paramsM, r.compiledMB, (r.bestUnits as NSString).utf8String!,
-                 r.s1Ms, r.s2Ms, r.fullMs,
-                 r.s1Gap, r.s2Gap, r.fullGap, r.quietGap, r.carGap, r.vpioGap, (hg as NSString).utf8String!))
+    let nums = String(
+        format: "%4.1fM | %5.1fM | %@ | %5.1f  | %5.1f  | %5.1f  | %+.4f | %+.4f | %+.4f | %+.4f | %+.4f | %+.4f | %@",
+        r.paramsM, r.compiledMB, padR(r.bestUnits, 9),
+        r.s1Ms, r.s2Ms, r.fullMs,
+        r.s1Gap, r.s2Gap, r.fullGap, r.quietGap, r.carGap, r.vpioGap, padL(hg, 7)
+    )
+    print("\(padR(r.name, 26)) | \(nums)")
 }
 print("======================================================================================\n")

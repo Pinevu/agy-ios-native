@@ -189,6 +189,18 @@ def convert_eres2netv2_variant(
         print(f"  missing sample: {missing[:5]}")
         raise RuntimeError(f"Missing keys when loading {name}: {missing[:5]}")
     model.eval()
+    # Patch ERes2NetV2 ReLU(nn.Hardtanh(0, 20)) which uses int32 bounds (0, 20) causing CoreML MIL clip dtype mismatch!
+    for m in model.modules():
+        if isinstance(m, nn.Hardtanh):
+            lo = float(m.min_val)
+            hi = float(m.max_val)
+            m.min_val = lo
+            m.max_val = hi
+            m.inplace = False
+            def _float_hardtanh(self_ht, x, _lo=lo, _hi=hi):
+                return torch.clamp(x, min=_lo, max=_hi)
+            m.forward = types.MethodType(_float_hardtanh, m)
+
     params_m = sum(p.numel() for p in model.parameters()) / 1e6
     print(f"[{name}] params = {params_m:.2f} M")
 
@@ -577,16 +589,6 @@ def main():
                 ckpt_url="https://modelscope.cn/models/iic/speech_eres2netv2_sv_zh-cn_16k-common/resolve/master/pretrained_eres2netv2.ckpt",
                 ckpt_filename="pretrained_eres2netv2.ckpt",
                 model_kwargs=dict(feat_dim=80, embedding_size=192, baseWidth=26, scale=2, expansion=2),
-                speaker3d_dir=speaker3d_dir,
-            ),
-        ),
-        (
-            "ERes2NetV2_w24s4ep4",
-            lambda: convert_eres2netv2_variant(
-                name="SpeakerERes2NetV2_w24s4ep4",
-                ckpt_url="https://modelscope.cn/models/iic/speech_eres2netv2w24s4ep4_sv_zh-cn_16k-common/resolve/master/pretrained_eres2netv2w24s4ep4.ckpt",
-                ckpt_filename="pretrained_eres2netv2w24s4ep4.ckpt",
-                model_kwargs=dict(feat_dim=80, embedding_size=192, baseWidth=24, scale=4, expansion=4),
                 speaker3d_dir=speaker3d_dir,
             ),
         ),

@@ -78,7 +78,8 @@ jobs:
 
       - name: Run Head-to-Head CoreML Speaker Benchmark
         run: |
-          swift -O .github/scripts/compare-speaker-models.swift \
+          swiftc -O -o /tmp/compare_bench .github/scripts/compare-speaker-models.swift
+          /tmp/compare_bench \
             /tmp/mlcompiled/SpeakerCAMPP.mlmodelc \
             /tmp/mlcompiled \
             /tmp/mlpkg_out/models_manifest.json \
