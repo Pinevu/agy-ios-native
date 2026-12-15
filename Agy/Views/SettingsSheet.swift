@@ -312,7 +312,7 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    VStack(alignment: .leading, spacing: 11) {
+                    VStack(alignment: .leading, spacing: 12) {
                         settingsRow(
                             title: "主题强调色",
                             icon: "paintpalette.fill",
@@ -320,68 +320,76 @@ struct SettingsSheet: View {
                             badge: appearance.accentTheme.label
                         )
 
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 11) {
-                                ForEach(AccentTheme.allCases) { theme in
-                                    let selected = appearance.accentTheme == theme
-                                    Button {
-                                        appearance.accentTheme = theme
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    } label: {
-                                        ZStack {
-                                            Circle()
-                                                .fill(theme.color)
-                                                .frame(width: 28, height: 28)
-                                            if selected {
-                                                Image(systemName: "checkmark")
-                                                    .font(.system(size: 11.5, weight: .bold))
-                                                    .foregroundStyle(theme == .graphite ? AgyTheme.canvas : .white)
-                                            }
+                        HStack(spacing: 0) {
+                            ForEach(AccentTheme.allCases) { theme in
+                                let selected = appearance.accentTheme == theme
+                                Button {
+                                    appearance.accentTheme = theme
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                } label: {
+                                    ZStack {
+                                        Circle()
+                                            .fill(theme.color)
+                                            .frame(width: 28, height: 28)
+                                        if selected {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 11.5, weight: .bold))
+                                                .foregroundStyle(theme == .graphite ? AgyTheme.canvas : .white)
                                         }
-                                        .padding(2.5)
-                                        .overlay(
-                                            Circle().stroke(selected ? theme.color : AgyTheme.hairline, lineWidth: selected ? 1.8 : 0.7)
-                                        )
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel(theme.label)
+                                    .padding(3)
+                                    .overlay(
+                                        Circle().stroke(
+                                            selected ? theme.color : Color.clear,
+                                            lineWidth: 2
+                                        )
+                                    )
+                                    .frame(maxWidth: .infinity)
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(theme.label)
                             }
-                            .padding(.vertical, 2)
                         }
-                        .padding(.leading, 40)
+                        .padding(.vertical, 2)
 
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack {
-                                Text("PREVIEW")
-                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .tracking(0.6)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(appearance.accent)
+                                    .frame(width: 6, height: 6)
+                                Text("效果预览")
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(AgyTheme.textTertiary)
                                 Spacer()
                                 Text(appearance.accentTheme.label)
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(appearance.accent)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(appearance.accent.opacity(0.12), in: Capsule())
                             }
-                            HStack(spacing: 0) {
+
+                            (
                                 Text("Agent 已完成检查，耗时 ")
-                                    .foregroundStyle(AgyTheme.textPrimary)
-                                Text("1.42s")
+                                    .foregroundColor(AgyTheme.textPrimary)
+                                + Text("1.42s")
                                     .font(.system(size: appearance.bodySize - 1, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(appearance.accent)
-                                Text(" · 排版效果实时预览")
-                                    .foregroundStyle(AgyTheme.textSecondary)
-                            }
+                                    .foregroundColor(appearance.accent)
+                                + Text(" · 排版效果实时预览")
+                                    .foregroundColor(AgyTheme.textSecondary)
+                            )
                             .font(.system(size: appearance.bodySize - 1))
-                            .lineLimit(2)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(11)
+                        .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(AgyTheme.surfaceCodeBody, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .background(AgyTheme.surfaceCodeBody, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .stroke(AgyTheme.hairline, lineWidth: 0.7)
                         )
-                        .padding(.leading, 40)
                     }
                     .padding(.vertical, 4)
                 }

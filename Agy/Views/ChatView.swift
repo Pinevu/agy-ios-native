@@ -17,12 +17,40 @@ private enum FileImportHelper {
     static let maxUploadBytes = 100 * 1024 * 1024
     static let importImageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "gif"]
 
+    private static func sniffImageExtension(_ data: Data) -> String? {
+        guard data.count >= 12 else { return nil }
+        let b = [UInt8](data.prefix(12))
+        if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return "png" }
+        if b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return "jpg" }
+        if b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38 { return "gif" }
+        if b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+           b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 { return "webp" }
+        // ISO BMFF ftyp box (HEIC / HEIF / AVIF)
+        if b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70 {
+            let brand = String(bytes: b[8..<12], encoding: .ascii)?.lowercased() ?? ""
+            if brand.hasPrefix("hei") || brand.hasPrefix("hev") || brand == "mif1" || brand == "msf1" {
+                return "heic"
+            }
+        }
+        return nil
+    }
+
+    private static func replaceExtension(of fileName: String, with newExt: String) -> String {
+        let stem = (fileName as NSString).deletingPathExtension
+        let safeStem = stem.isEmpty ? "photo" : stem
+        return "\(safeStem).\(newExt)"
+    }
+
     static func normalizedImageData(_ raw: Data, fileName: String) -> (data: Data, name: String) {
-        let ext = (fileName as NSString).pathExtension.lowercased()
-        if ext == "gif" { return (raw, fileName) }
-        let needsConvert = (ext == "heic" || ext == "heif" || raw.count > 4 * 1024 * 1024)
+        let sniffed = sniffImageExtension(raw)
+        let ext = sniffed ?? (fileName as NSString).pathExtension.lowercased()
+        if ext == "gif" {
+            return (raw, replaceExtension(of: fileName, with: "gif"))
+        }
+        let needsConvert = (ext == "heic" || ext == "heif" || sniffed == nil || raw.count > 4 * 1024 * 1024)
         guard needsConvert, let img = UIImage(data: raw) else {
-            return (raw, fileName)
+            let matchedExt = (ext == "jpeg") ? "jpg" : (ext.isEmpty ? "jpg" : ext)
+            return (raw, replaceExtension(of: fileName, with: matchedExt))
         }
         let maxEdge: CGFloat = 2400
         let pixelW = img.size.width * img.scale
@@ -43,16 +71,10 @@ private enum FileImportHelper {
             targetImage = img
         }
         guard let jpg = targetImage.jpegData(compressionQuality: 0.85) else {
-            return (raw, fileName)
+            let fallbackExt = sniffed ?? ((ext == "jpeg" || ext.isEmpty) ? "jpg" : ext)
+            return (raw, replaceExtension(of: fileName, with: fallbackExt))
         }
-        let finalName: String
-        if ext == "heic" || ext == "heif" {
-            let stem = (fileName as NSString).deletingPathExtension
-            finalName = stem.isEmpty ? "photo.jpg" : "\(stem).jpg"
-        } else {
-            finalName = fileName
-        }
-        return (jpg, finalName)
+        return (jpg, replaceExtension(of: fileName, with: "jpg"))
     }
 
     static func importFiles(from urls: [URL], moveIfInTemporaryInbox: Bool = true) -> (imported: [ImportedFilePayload], errors: [String]) {
@@ -425,7 +447,7 @@ private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
     @State private var isDraggingClose = false
 
     private var drawerWidth: CGFloat {
-        min(352, max(312, containerWidth * 0.88))
+        max(1, containerWidth)
     }
 
     var body: some View {
@@ -487,34 +509,15 @@ private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
             }
 
             if !isTwoColumn && isDrawerMounted, let drawer {
-                // 右侧半透明暗幕：点按或左滑立即 1:1 收起抽屉
+                // 抽屉滑动时的底层轻暗幕（全屏展开后由 drawer 完全覆盖，滑动过程提供层次感）
                 Color.black
-                    .opacity(0.46 * Double(clamped))
+                    .opacity(0.28 * Double(clamped))
                     .ignoresSafeArea()
                     .allowsHitTesting(clamped > 0.02)
                     .transition(.identity)
                     .onTapGesture {
                         isOpen = false
                     }
-                    .gesture(
-                        DragGesture(minimumDistance: 6, coordinateSpace: .global)
-                            .onChanged { v in
-                                guard !drawerSubpageOpen, v.translation.width < 0 else { return }
-                                isDraggingClose = true
-                                progress = max(0, min(1, 1 + v.translation.width / dw))
-                            }
-                            .onEnded { v in
-                                guard isDraggingClose else { return }
-                                isDraggingClose = false
-                                if v.translation.width < -52 || v.predictedEndTranslation.width < -140 {
-                                    isOpen = false
-                                } else {
-                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.94)) {
-                                        progress = 1
-                                    }
-                                }
-                            }
-                    )
                     .zIndex(3)
 
                 drawer
@@ -523,15 +526,15 @@ private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
                     .offset(x: -dw * (1 - clamped))
                     .transition(.identity)
                     .simultaneousGesture(
-                        DragGesture(minimumDistance: 18, coordinateSpace: .global)
+                        DragGesture(minimumDistance: 14, coordinateSpace: .global)
                             .onChanged { v in
                                 guard isOpen, !drawerSubpageOpen else { return }
                                 if !isDraggingClose {
-                                    guard v.translation.width < -14,
-                                          abs(v.translation.width) > abs(v.translation.height) * 1.55 else { return }
+                                    guard v.translation.width < -12,
+                                          abs(v.translation.width) > abs(v.translation.height) * 1.35 else { return }
                                     isDraggingClose = true
                                 }
-                                progress = max(0, min(1, 1 + (v.translation.width + 14) / dw))
+                                progress = max(0, min(1, 1 + (v.translation.width + 12) / dw))
                             }
                             .onEnded { v in
                                 guard isDraggingClose else { return }
@@ -1498,28 +1501,33 @@ struct ChatView: View {
 
     private func header(isTwoColumn: Bool) -> some View {
         HStack(spacing: 8) {
-            // 左侧：极简侧栏按钮（宽屏双栏下支持折叠/展开常驻侧边栏，窄屏下打开 1:1 抽屉）
+            // 左侧：统一 36pt 圆形质感按钮（与模型胶囊、右侧工具胶囊保持同一视觉高度与细线轮廓）
             Button {
                 toggleSidebarOrDrawer(isTwoColumn: isTwoColumn)
             } label: {
+                let sidebarActive = isTwoColumn && isSidebarVisible
                 Image(systemName: isTwoColumn ? "sidebar.left" : "line.3.horizontal")
-                    .font(.system(size: isTwoColumn ? 17.5 : 17, weight: .medium))
-                    .foregroundStyle(isTwoColumn && isSidebarVisible ? appearance.accent : AgyTheme.textPrimary)
-                    .frame(width: 38, height: 38)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(sidebarActive ? appearance.accent : AgyTheme.textPrimary)
+                    .frame(width: 36, height: 36)
                     .background(
-                        (isTwoColumn && isSidebarVisible)
-                            ? appearance.accent.opacity(0.12)
-                            : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        sidebarActive ? appearance.accent.opacity(0.12) : AgyTheme.surface,
+                        in: Circle()
                     )
-                    .contentShape(Rectangle())
+                    .overlay(
+                        Circle().stroke(
+                            sidebarActive ? appearance.accent.opacity(0.32) : AgyTheme.hairline,
+                            lineWidth: 0.75
+                        )
+                    )
+                    .contentShape(Circle())
             }
             .buttonStyle(PressableButtonStyle())
             .accessibilityLabel(isTwoColumn ? (isSidebarVisible ? "收起侧栏" : "展开侧栏") : "打开侧栏")
 
             Spacer(minLength: 4)
 
-            // 中央：Stitch Obsidian Studio 模型选择胶囊（含状态点、模型名、Plan/Effort 微标签）
+            // 中央：等高 36pt 模型选择胶囊，优先分配宽度并平滑微缩避免长模型名生硬截断
             Button { showModelPicker = true } label: {
                 HStack(spacing: 6) {
                     Circle()
@@ -1527,15 +1535,17 @@ struct ChatView: View {
                         .frame(width: 6.5, height: 6.5)
 
                     Text(state.currentModelName)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(AgyTheme.textPrimary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.84)
+                        .allowsTightening(true)
 
                     if state.agentMode == "plan" {
                         Text("Plan")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(.indigo)
-                            .padding(.horizontal, 5.5)
+                            .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
                             .background(Color.indigo.opacity(0.14), in: Capsule())
                     }
@@ -1543,7 +1553,7 @@ struct ChatView: View {
                         Text(eff)
                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(AgyTheme.textSecondary)
-                            .padding(.horizontal, 5.5)
+                            .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
                             .background(AgyTheme.surfacePill, in: Capsule())
                     }
@@ -1560,11 +1570,12 @@ struct ChatView: View {
                 )
             }
             .buttonStyle(PressableButtonStyle())
+            .layoutPriority(1)
 
             Spacer(minLength: 4)
 
-            // 右侧：运行态胶囊 + 工具菜单 + 新建对话
-            HStack(spacing: 2) {
+            // 右侧：运行态微胶囊 + 统一 36pt 工具组合胶囊（更多 | 新对话）
+            HStack(spacing: 6) {
                 if state.runningCount > 0 {
                     Button {
                         showRunningList = true
@@ -1574,111 +1585,121 @@ struct ChatView: View {
                                 .fill(appearance.accent)
                                 .frame(width: 6.5, height: 6.5)
                             Text("\(state.runningCount)")
-                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundStyle(appearance.accent)
                         }
-                        .padding(.horizontal, 9)
-                        .frame(height: 30)
-                        .background(appearance.accent.opacity(0.13), in: Capsule())
-                        .overlay(Capsule().stroke(appearance.accent.opacity(0.32), lineWidth: 0.65))
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                        .background(appearance.accent.opacity(0.12), in: Capsule())
+                        .overlay(Capsule().stroke(appearance.accent.opacity(0.32), lineWidth: 0.75))
                     }
                     .buttonStyle(PressableButtonStyle())
                     .accessibilityLabel("查看运行中任务")
                 }
 
-                Menu {
-                    Button {
-                        presentLiveVoice(fromMenu: true)
-                    } label: {
-                        Label("实时语音对话 (Live)", systemImage: "waveform.and.mic")
-                    }
-
-                    Button {
-                        openChatSubpage(.music)
-                    } label: {
-                        Label("音乐播放器", systemImage: "music.note.list")
-                    }
-
-                    Button {
-                        toggleChatSearchAction()
-                    } label: {
-                        Label(showChatSearch ? "关闭会话搜索" : "搜索本会话", systemImage: "magnifyingglass")
-                    }
-
-                    Button {
-                        dismissKeyboard()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                            chatToolSheet = .fileBrowser
-                        }
-                    } label: {
-                        Label("VPS 文件浏览器", systemImage: "folder")
-                    }
-
-                    Button {
-                        dismissKeyboard()
-                        SpeakerVerificationManager.shared.requestSensitiveAccess(target: .terminal) {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                                chatToolSheet = .terminal
-                            }
-                        }
-                    } label: {
-                        Label("VPS 远程终端", systemImage: "terminal")
-                    }
-
-                    Divider()
-
-                    Button {
-                        dismissKeyboard()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                            chatToolSheet = .sessionUsage
-                        }
-                    } label: {
-                        Label("本会话统计", systemImage: "chart.bar.xaxis")
-                    }
-
-                    Button {
-                        dismissKeyboard()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-                            chatToolSheet = .shareCard
-                        }
-                    } label: {
-                        Label("生成分享长图", systemImage: "photo.on.rectangle.angled")
-                    }
-
-                    if let s = state.currentSession {
+                HStack(spacing: 0) {
+                    Menu {
                         Button {
-                            Task {
-                                exportFileURL = await state.exportSession(s, format: "md")
+                            presentLiveVoice(fromMenu: true)
+                        } label: {
+                            Label("实时语音对话 (Live)", systemImage: "waveform.and.mic")
+                        }
+
+                        Button {
+                            openChatSubpage(.music)
+                        } label: {
+                            Label("音乐播放器", systemImage: "music.note.list")
+                        }
+
+                        Button {
+                            toggleChatSearchAction()
+                        } label: {
+                            Label(showChatSearch ? "关闭会话搜索" : "搜索本会话", systemImage: "magnifyingglass")
+                        }
+
+                        Button {
+                            dismissKeyboard()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                                chatToolSheet = .fileBrowser
                             }
                         } label: {
-                            Label("导出 Markdown", systemImage: "square.and.arrow.up")
+                            Label("VPS 文件浏览器", systemImage: "folder")
                         }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 16.5, weight: .semibold))
-                        .foregroundStyle(AgyTheme.textPrimary)
-                        .frame(width: 34, height: 38)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("更多工具")
 
-                Button {
-                    startNewChatAction()
-                } label: {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(AgyTheme.textPrimary)
-                        .frame(width: 36, height: 38)
-                        .contentShape(Rectangle())
+                        Button {
+                            dismissKeyboard()
+                            SpeakerVerificationManager.shared.requestSensitiveAccess(target: .terminal) {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                                    chatToolSheet = .terminal
+                                }
+                            }
+                        } label: {
+                            Label("VPS 远程终端", systemImage: "terminal")
+                        }
+
+                        Divider()
+
+                        Button {
+                            dismissKeyboard()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                                chatToolSheet = .sessionUsage
+                            }
+                        } label: {
+                            Label("本会话统计", systemImage: "chart.bar.xaxis")
+                        }
+
+                        Button {
+                            dismissKeyboard()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+                                chatToolSheet = .shareCard
+                            }
+                        } label: {
+                            Label("生成分享长图", systemImage: "photo.on.rectangle.angled")
+                        }
+
+                        if let s = state.currentSession {
+                            Button {
+                                Task {
+                                    exportFileURL = await state.exportSession(s, format: "md")
+                                }
+                            } label: {
+                                Label("导出 Markdown", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(AgyTheme.textPrimary)
+                            .frame(width: 34, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("更多工具")
+
+                    Rectangle()
+                        .fill(AgyTheme.hairline)
+                        .frame(width: 0.7, height: 15)
+
+                    Button {
+                        startNewChatAction()
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(AgyTheme.textPrimary)
+                            .frame(width: 34, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityLabel("发起新对话")
                 }
-                .buttonStyle(PressableButtonStyle())
-                .accessibilityLabel("发起新对话")
+                .background(AgyTheme.surface, in: Capsule())
+                .overlay(
+                    Capsule().stroke(AgyTheme.hairline, lineWidth: 0.75)
+                )
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
         .background(AgyTheme.canvas)
     }
 

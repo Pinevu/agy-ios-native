@@ -563,11 +563,13 @@ struct DrawerView: View {
             .background(isSidebarEmbedded ? AgyTheme.sidebarCanvas : AgyTheme.canvas)
             .allowsHitTesting(activeSubpage == nil)
             .overlay(alignment: .trailing) {
-                Rectangle()
-                    .fill(AgyTheme.hairline)
-                    .frame(width: 0.6)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
+                if isSidebarEmbedded {
+                    Rectangle()
+                        .fill(AgyTheme.hairline)
+                        .frame(width: 0.6)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
             }
 
             if let page = activeSubpage {
@@ -718,36 +720,49 @@ struct DrawerView: View {
                     }
                 } label: {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 15.5, weight: .medium))
-                        .foregroundStyle(showSearch ? appearance.accent : AgyTheme.textSecondary)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(showSearch ? appearance.accent : AgyTheme.textPrimary)
                         .frame(width: 34, height: 34)
-                        .background(showSearch ? appearance.accent.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .contentShape(Rectangle())
+                        .background(
+                            showSearch ? appearance.accent.opacity(0.12) : AgyTheme.surface,
+                            in: Circle()
+                        )
+                        .overlay(
+                            Circle().stroke(
+                                showSearch ? appearance.accent.opacity(0.32) : AgyTheme.hairline,
+                                lineWidth: 0.75
+                            )
+                        )
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressableButtonStyle())
 
                 Button {
                     showNewGroup = true
                 } label: {
                     Image(systemName: "folder.badge.plus")
-                        .font(.system(size: 15.5, weight: .medium))
-                        .foregroundStyle(AgyTheme.textSecondary)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundStyle(AgyTheme.textPrimary)
                         .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
+                        .background(AgyTheme.surface, in: Circle())
+                        .overlay(Circle().stroke(AgyTheme.hairline, lineWidth: 0.75))
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressableButtonStyle())
 
                 if !isSidebarEmbedded {
                     Button {
                         dismissDrawer()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(AgyTheme.textSecondary)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(AgyTheme.textPrimary)
                             .frame(width: 34, height: 34)
-                            .contentShape(Rectangle())
+                            .background(AgyTheme.surface, in: Circle())
+                            .overlay(Circle().stroke(AgyTheme.hairline, lineWidth: 0.75))
+                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableButtonStyle())
                 }
             }
             .padding(.horizontal, isSidebarEmbedded ? 14 : 16)

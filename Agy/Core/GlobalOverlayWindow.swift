@@ -25,28 +25,40 @@ private final class FloatingCallPassThroughWindow: UIWindow {
 private struct GlobalToastWindowView: View {
     let text: String?
 
+    private var isErrorToast: Bool {
+        guard let text else { return false }
+        return text.contains("失败") || text.contains("错误") || text.contains("无法") || text.contains("无效")
+    }
+
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             Color.clear
             if let text, !text.isEmpty {
-                VStack {
-                    Spacer()
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(isErrorToast ? AgyTheme.crimson : AgyTheme.mint)
+                        .frame(width: 7, height: 7)
                     Text(text)
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(AgyTheme.textPrimary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(AgyTheme.surfaceElevated, in: Capsule())
-                        .overlay(Capsule().stroke(AgyTheme.hairlineStrong, lineWidth: 0.8))
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 96)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(AgyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(isErrorToast ? AgyTheme.crimson.opacity(0.35) : AgyTheme.hairlineStrong, lineWidth: 0.8)
+                )
+                .shadow(color: Color.black.opacity(0.10), radius: 8, y: 3)
+                .padding(.horizontal, 20)
+                .padding(.top, 56)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.2), value: text)
     }
 }

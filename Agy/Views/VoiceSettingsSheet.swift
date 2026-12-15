@@ -70,20 +70,6 @@ struct VoiceSettingsSheet: View {
         _tab = State(initialValue: initialTab)
     }
 
-    private struct LivePreset: Identifiable {
-        let id: String
-        let title: String
-        let baseURL: String
-        let model: String
-        let voice: String
-    }
-
-    private static let livePresets: [LivePreset] = [
-        LivePreset(id: "openai-rt", title: "OpenAI Realtime", baseURL: "https://api.openai.com/v1", model: "gpt-realtime", voice: "alloy"),
-        LivePreset(id: "openai-4o-rt", title: "OpenAI 4o-realtime", baseURL: "https://api.openai.com/v1", model: "gpt-4o-realtime-preview", voice: "coral"),
-        LivePreset(id: "xai-grok", title: "xAI Grok Voice", baseURL: "https://api.x.ai/v1", model: "grok-voice-latest", voice: "Ara")
-    ]
-
     private static let liveQuickVoices = ["Ara", "Rex", "Sal", "Eve", "Leo", "Una", "alloy", "coral", "verse", "shimmer"]
 
     private struct TTSPreset: Identifiable {
@@ -325,50 +311,6 @@ struct VoiceSettingsSheet: View {
 
     private var liveForm: some View {
         Form {
-            Section {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(Self.livePresets) { p in
-                            Button {
-                                liveDraft.baseURL = p.baseURL
-                                liveDraft.model = p.model
-                                liveDraft.voice = p.voice
-                                dirty = true
-                            } label: {
-                                Text(p.title)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(appearance.accent)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 6)
-                                    .background(appearance.accent.opacity(0.11), in: Capsule())
-                            }
-                            .buttonStyle(.borderless)
-                        }
-
-                        if !ttsDraft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Button {
-                                liveDraft.baseURL = ttsDraft.baseURL
-                                if liveKey.isEmpty && !ttsKey.isEmpty { liveKey = ttsKey }
-                                dirty = true
-                            } label: {
-                                Text("复用 TTS 网关")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 6)
-                                    .background(Color(.tertiarySystemFill), in: Capsule())
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-            } header: {
-                Text("快捷预设")
-            } footer: {
-                Text("支持任意兼容 OpenAI / xAI Realtime WebSocket 协议的网关与模型，配置后点聊天框右下角波形图标即可进入全双工实时语音对话。")
-            }
-
             Section {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Base URL（自动推导 wss://.../v1/realtime，也可直接填 wss:// 地址）")

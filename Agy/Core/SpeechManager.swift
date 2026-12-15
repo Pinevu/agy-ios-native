@@ -175,7 +175,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     }
 
     // MARK: - 内部音频/网络句柄
-    private let audioEngine = AVAudioEngine()
+    private var audioEngine: AVAudioEngine?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private let synthesizer = AVSpeechSynthesizer()
@@ -286,6 +286,68 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
     }
 
+    private func teardownAudioEngine() {
+        guard let engine = audioEngine else { return }
+        if engine.isRunning {
+            engine.stop()
+        }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.reset()
+        audioEngine = nil
+    }
+
+    private func configureRecordingAudioSession(fallbackSimple: Bool) throws {
+        let session = AVAudioSession.sharedInstance()
+        if fallbackSimple {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            try session.setActive(true)
+        } else {
+            let options: AVAudioSession.CategoryOptions = MusicPlayerManager.shared.isAudioSessionNeeded
+                ? [.mixWithOthers, .duckOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+                : [.defaultToSpeaker, .allowBluetooth]
+            // 改用 .default 模式（禁用 .measurement 以保留硬件 AGC 与前置增益）；仅在音乐活跃时附加混音避免蓝牙/路由触发 -10868
+            try session.setCategory(.playAndRecord, mode: .default, options: options)
+            try session.setActive(true, options: .notifyOthersOnDeactivation)
+        }
+        guard session.isInputAvailable else {
+            throw NSError(domain: "AgySpeech", code: -10868, userInfo: [NSLocalizedDescriptionKey: "当前没有可用的麦克风输入设备"])
+        }
+        MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.speechRecording)
+        if session.isInputGainSettable {
+            try? session.setInputGain(1.0)
+        }
+    }
+
+    private func startFreshSpeechEngine(
+        request: SFSpeechAudioBufferRecognitionRequest,
+        fallbackSimple: Bool
+    ) throws {
+        teardownAudioEngine()
+        try configureRecordingAudioSession(fallbackSimple: fallbackSimple)
+
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            engine.reset()
+            throw NSError(domain: "AgySpeech", code: -10868, userInfo: [NSLocalizedDescriptionKey: "音频输入格式暂未就绪，请重试"])
+        }
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+            let processed = Self.boostQuietSpeechBufferIfNeeded(buffer)
+            request.append(processed)
+            let amp = Self.rmsLevel(from: processed)
+            Task { @MainActor [weak self] in
+                guard let self, self.isRecording else { return }
+                self.meter.push(amp)
+            }
+        }
+        engine.prepare()
+        try engine.start()
+        self.audioEngine = engine
+    }
+
     private func startSystemSpeechRecording(
         onUpdate: @escaping (String) -> Void,
         onFinish: ((String) -> Void)?
@@ -301,19 +363,11 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)),
               recognizer.isAvailable else {
             errorMessage = "当前语言的语音识别暂不可用"
+            MusicPlayerManager.shared.endVoiceActivity(.speechRecording)
             return
         }
 
         do {
-            let session = AVAudioSession.sharedInstance()
-            // 改用 .default 模式（禁用原 .measurement 模式，因 .measurement 会关闭硬件 AGC 与前置增益导致收音极小）；附加 .mixWithOthers 避免杀断音乐流
-            try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .duckOthers, .defaultToSpeaker, .allowBluetooth])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
-            MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.speechRecording)
-            if session.isInputGainSettable {
-                try? session.setInputGain(1.0)
-            }
-
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             request.addsPunctuation = true
@@ -323,20 +377,18 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             transcript = ""
             meter.reset()
 
-            let inputNode = audioEngine.inputNode
-            inputNode.removeTap(onBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-                let processed = Self.boostQuietSpeechBufferIfNeeded(buffer)
-                request.append(processed)
-                let amp = Self.rmsLevel(from: processed)
-                Task { @MainActor [weak self] in
-                    guard let self, self.isRecording else { return }
-                    self.meter.push(amp)
+            do {
+                try startFreshSpeechEngine(request: request, fallbackSimple: false)
+            } catch {
+                // 路由切换或蓝牙 HFP / 混音状态残留常触发 CoreAudio -10868/-10863，重置会话后以纯净路由自动重试一次
+                teardownAudioEngine()
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                guard !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing, self.recognitionEpoch == myEpoch else {
+                    stopRecordingInternal(discardCustomFile: true)
+                    return
                 }
+                try startFreshSpeechEngine(request: request, fallbackSimple: true)
             }
-
-            audioEngine.prepare()
-            try audioEngine.start()
             isRecording = true
 
             recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
@@ -395,30 +447,38 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         }
         stopRecordingInternal(discardCustomFile: true, notifyMusicResume: false)
 
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .duckOthers, .defaultToSpeaker, .allowBluetooth])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
-            MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.speechRecording)
-            if session.isInputGainSettable {
-                try? session.setInputGain(1.0)
-            }
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy_stt_\(UUID().uuidString).m4a")
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 16000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+            AVEncoderBitRateKey: 48000
+        ]
 
-            let fileURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("agy_stt_\(UUID().uuidString).m4a")
-            let settings: [String: Any] = [
-                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                AVSampleRateKey: 16000,
-                AVNumberOfChannelsKey: 1,
-                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-                AVEncoderBitRateKey: 48000
-            ]
+        func prepareAndStartRecorder(fallbackSimple: Bool) throws -> AVAudioRecorder {
+            try configureRecordingAudioSession(fallbackSimple: fallbackSimple)
             let recorder = try AVAudioRecorder(url: fileURL, settings: settings)
             recorder.isMeteringEnabled = true
             recorder.prepareToRecord()
             guard recorder.record() else {
-                errorMessage = "无法启动音频录制"
-                return
+                throw NSError(domain: "AgySpeech", code: -10868, userInfo: [NSLocalizedDescriptionKey: "无法启动音频录制"])
+            }
+            return recorder
+        }
+
+        do {
+            let recorder: AVAudioRecorder
+            do {
+                recorder = try prepareAndStartRecorder(fallbackSimple: false)
+            } catch {
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                guard !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else {
+                    stopRecordingInternal(discardCustomFile: true)
+                    return
+                }
+                recorder = try prepareAndStartRecorder(fallbackSimple: true)
             }
 
             audioRecorder = recorder
@@ -442,6 +502,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
                 }
             }
         } catch {
+            try? FileManager.default.removeItem(at: fileURL)
             errorMessage = "启动录音失败：\(error.localizedDescription)"
             stopRecordingInternal(discardCustomFile: true)
         }
@@ -526,10 +587,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
         // 苹果原生听写模式：停掉麦克风采集并调用 endAudio() 等待尾音 isFinal 收尾（最多 480ms），不粗暴 cancel() 截断尾音
         if isRecording && recognitionTask != nil {
-            if audioEngine.isRunning {
-                audioEngine.stop()
-            }
-            audioEngine.inputNode.removeTap(onBus: 0)
+            teardownAudioEngine()
             isRecording = false
             recognitionRequest?.endAudio()
             recognitionRequest = nil
@@ -587,28 +645,37 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             return false
         }
         stopRecordingInternal(discardCustomFile: true, notifyMusicResume: false)
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .default, options: [.mixWithOthers, .duckOthers, .defaultToSpeaker, .allowBluetooth])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
-            MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.speechRecording)
-            if session.isInputGainSettable {
-                try? session.setInputGain(1.0)
-            }
-
-            let fileURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("agy_stt_test_\(UUID().uuidString).m4a")
-            let settings: [String: Any] = [
-                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                AVSampleRateKey: 16000,
-                AVNumberOfChannelsKey: 1,
-                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-                AVEncoderBitRateKey: 48000
-            ]
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agy_stt_test_\(UUID().uuidString).m4a")
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: 16000,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+            AVEncoderBitRateKey: 48000
+        ]
+        func startRecorder(fallbackSimple: Bool) throws -> AVAudioRecorder {
+            try configureRecordingAudioSession(fallbackSimple: fallbackSimple)
             let recorder = try AVAudioRecorder(url: fileURL, settings: settings)
             recorder.isMeteringEnabled = true
             recorder.prepareToRecord()
-            guard recorder.record() else { return false }
+            guard recorder.record() else {
+                throw NSError(domain: "AgySpeech", code: -10868, userInfo: [NSLocalizedDescriptionKey: "无法启动测试录音"])
+            }
+            return recorder
+        }
+        do {
+            let recorder: AVAudioRecorder
+            do {
+                recorder = try startRecorder(fallbackSimple: false)
+            } catch {
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                guard !Task.isCancelled, !RealtimeVoiceManager.shared.isCallOngoing else {
+                    stopRecordingInternal(discardCustomFile: true)
+                    return false
+                }
+                recorder = try startRecorder(fallbackSimple: true)
+            }
             audioRecorder = recorder
             recordedAudioURL = fileURL
             recordStartTime = Date()
@@ -616,7 +683,9 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
             isRecording = true
             return true
         } catch {
+            try? FileManager.default.removeItem(at: fileURL)
             errorMessage = "启动测试录音失败：\(error.localizedDescription)"
+            stopRecordingInternal(discardCustomFile: true)
             return false
         }
     }
@@ -693,10 +762,7 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         systemFinalizeTask?.cancel()
         systemFinalizeTask = nil
         isFinalizingSystemSpeech = false
-        if audioEngine.isRunning {
-            audioEngine.stop()
-        }
-        audioEngine.inputNode.removeTap(onBus: 0)
+        teardownAudioEngine()
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask?.cancel()
