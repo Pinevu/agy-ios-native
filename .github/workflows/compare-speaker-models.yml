@@ -1,0 +1,92 @@
+name: Compare Speaker Models (CoreML)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PyTorch + CoreMLTools
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.memsize
+          python3 -m pip install --upgrade pip
+          pip install torch==2.5.1 torchaudio==2.5.1 coremltools==8.2 "numpy<2" scipy
+
+      - name: Download & Convert Candidate Models to CoreML
+        run: |
+          python3 .github/scripts/convert_speaker_models.py /tmp/models_work /tmp/mlpkg_out
+          ls -lh /tmp/mlpkg_out
+
+      - name: Compile CoreML Models (.mlmodelc)
+        run: |
+          mkdir -p /tmp/mlcompiled
+          xcrun coremlcompiler compile Agy/ML/SpeakerCAMPP.mlmodel /tmp/mlcompiled
+          for pkg in /tmp/mlpkg_out/*.mlpackage; do
+            [ -e "$pkg" ] || continue
+            echo "Compiling $pkg ..."
+            xcrun coremlcompiler compile "$pkg" /tmp/mlcompiled
+          done
+          du -sh /tmp/mlcompiled/*.mlmodelc
+
+      - name: Prepare Multi-Speaker Chinese + English + Real Human Audio Corpus
+        run: |
+          mkdir -p /tmp/wavs
+          echo "=== Available Chinese / English Voices ==="
+          say -v '?' | grep -iE "zh_|en_US|en_GB" | head -n 40 || true
+
+          # Enrolled Target A (Tingting, zh_CN female)
+          say -v Tingting -o /tmp/wavs/a1.aiff "今天天气不错，我想用实时语音助手查一下服务器状态。"
+          say -v Tingting -o /tmp/wavs/a2.aiff "请帮我看看刚才的代码改动，确认没有遗漏任何边界情况。"
+          say -v Tingting -o /tmp/wavs/a3.aiff "晚上八点提醒我整理项目文档，顺便把部署日志备份一下。"
+          say -v Tingting -o /tmp/wavs/a4.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音。"
+          say -v Tingting -r 225 -o /tmp/wavs/a4_fast.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音，顺便帮我切换一下蓝牙。"
+
+          # Hard Impostors (close Mandarin / Taiwanese / Cantonese / Eloquence zh_CN / English)
+          say -v Meijia -o /tmp/wavs/imp_meijia.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音。" || true
+          say -v Meijia -o /tmp/wavs/meijia_q2.aiff "今天天气不错，我想用实时语音助手查一下服务器状态。" || true
+          say -v Sinji -o /tmp/wavs/imp_sinji.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音。" || true
+          say -v "Shelley (Chinese (China mainland))" -o /tmp/wavs/imp_shelley_zh.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音。" || true
+          say -v "Flo (Chinese (China mainland))" -o /tmp/wavs/imp_flo_zh.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音。" || true
+          say -v "Sandy (Chinese (China mainland))" -o /tmp/wavs/imp_sandy_zh.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音。" || true
+          say -v "Eddy (Chinese (China mainland))" -o /tmp/wavs/imp_eddy_zh.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音。" || true
+          say -v "Reed (Chinese (China mainland))" -o /tmp/wavs/imp_reed_zh.aiff "你好，现在帮我检查一下这个应用为什么识别不到我的声音。" || true
+          say -v Samantha -o /tmp/wavs/imp_samantha.aiff "Hello Antigravity, please check my realtime voice verification model." || true
+          say -v Daniel -o /tmp/wavs/imp_daniel.aiff "Hello Antigravity, please check my realtime voice verification model." || true
+
+          for f in /tmp/wavs/*.aiff; do
+            [ -e "$f" ] || continue
+            base=$(basename "$f" .aiff)
+            afconvert -f WAVE -d LEI16@16000 -c 1 "$f" "/tmp/wavs/${base}.wav"
+            rm -f "$f"
+          done
+
+          # Fetch real human Chinese speaker verification examples from 3D-Speaker ModelScope
+          curl -fsSL --max-time 15 -o /tmp/wavs/human_s1_a.wav "https://modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common/resolve/master/examples/speaker1_a_cn_16k.wav" || rm -f /tmp/wavs/human_s1_a.wav
+          curl -fsSL --max-time 15 -o /tmp/wavs/human_s1_b.wav "https://modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common/resolve/master/examples/speaker1_b_cn_16k.wav" || rm -f /tmp/wavs/human_s1_b.wav
+          curl -fsSL --max-time 15 -o /tmp/wavs/human_s2_a.wav "https://modelscope.cn/models/iic/speech_campplus_sv_zh-cn_16k-common/resolve/master/examples/speaker2_a_cn_16k.wav" || rm -f /tmp/wavs/human_s2_a.wav
+
+          ls -lh /tmp/wavs/*.wav
+
+      - name: Run Head-to-Head CoreML Speaker Benchmark
+        run: |
+          swift -O .github/scripts/compare-speaker-models.swift \
+            /tmp/mlcompiled/SpeakerCAMPP.mlmodelc \
+            /tmp/mlcompiled \
+            /tmp/mlpkg_out/models_manifest.json \
+            /tmp/wavs
+
+      - name: Upload Converted CoreML Models Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: converted-speaker-models
+          path: /tmp/mlpkg_out
+          retention-days: 7
