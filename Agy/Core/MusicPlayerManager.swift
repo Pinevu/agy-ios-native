@@ -1728,11 +1728,19 @@ final class MusicPlayerManager: ObservableObject {
     private func configurePlaybackAudioSession() {
         // 若实时语音或听写正在占用麦克风，绝不强行切回 .playback 导致通话断麦
         guard !RealtimeVoiceManager.shared.isCallOngoing && !SpeechManager.shared.isRecording else { return }
+        let session = AVAudioSession.sharedInstance()
+        // 清理可能由语音通话/外放残留的扬声器强制覆盖或内置麦绑定，确保车载蓝牙 A2DP / 耳机立即接管输出
+        try? session.overrideOutputAudioPort(.none)
+        try? session.setPreferredInput(nil)
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
             try session.setActive(true)
-        } catch {}
+        } catch {
+            do {
+                try session.setCategory(.playback, mode: .default, options: [])
+                try session.setActive(true)
+            } catch {}
+        }
     }
 
     private func setupAudioSessionObservers() {
@@ -1780,10 +1788,17 @@ final class MusicPlayerManager: ObservableObject {
             queue: .main
         ) { [weak self] note in
             guard let rawReason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
-                  reason == .oldDeviceUnavailable else { return }
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if reason == .newDeviceAvailable {
+                    // 新接入车载蓝牙 / 蓝牙耳机时清理可能残留的扬声器覆盖，让音乐无缝切至蓝牙播放
+                    if !self.isAnyMicVoiceActive() && (self.isPlaying || self.currentTrack != nil) {
+                        self.configurePlaybackAudioSession()
+                    }
+                    return
+                }
+                guard reason == .oldDeviceUnavailable else { return }
                 // 实时语音通话中主动切换输出设备（例如蓝牙 <-> 扬声器/听筒）时不误暂停共存音乐
                 if self.isDuckedForVoice && RealtimeVoiceManager.shared.isSwitchingAudioRoute {
                     return

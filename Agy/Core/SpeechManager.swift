@@ -298,15 +298,16 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     private func configureRecordingAudioSession(fallbackSimple: Bool) throws {
         let session = AVAudioSession.sharedInstance()
+        try? session.overrideOutputAudioPort(.none)
         if fallbackSimple {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
-            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
             try session.setActive(true)
         } else {
             let options: AVAudioSession.CategoryOptions = MusicPlayerManager.shared.isAudioSessionNeeded
                 ? [.mixWithOthers, .duckOthers, .defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
-                : [.defaultToSpeaker, .allowBluetooth]
-            // 改用 .default 模式（禁用 .measurement 以保留硬件 AGC 与前置增益）；仅在音乐活跃时附加混音避免蓝牙/路由触发 -10868
+                : [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+            // 改用 .default 模式保留硬件 AGC，同时始终开放 .allowBluetoothA2DP 避免点击语音输入时断开车载蓝牙
             try session.setCategory(.playAndRecord, mode: .default, options: options)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         }
@@ -903,8 +904,9 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
     private func speakWithSystemTTS(cleanedText: String, itemId: UUID) {
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
             try? session.overrideOutputAudioPort(.none)
+            try? session.setPreferredInput(nil)
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
             try session.setActive(true)
             MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.speechTTS)
         } catch {}
@@ -1095,8 +1097,9 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
 
     private static func activatePlaybackSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
         try? session.overrideOutputAudioPort(.none)
+        try? session.setPreferredInput(nil)
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
         try session.setActive(true)
     }
 

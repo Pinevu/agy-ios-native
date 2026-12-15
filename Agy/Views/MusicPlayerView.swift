@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 import AVKit
 import UIKit
 
@@ -2694,11 +2695,34 @@ struct MusicArtworkView: View {
 }
 
 private struct AirPlayRoutePicker: UIViewRepresentable {
+    final class Coordinator: NSObject, AVRoutePickerViewDelegate {
+        func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+            Task { @MainActor in
+                if RealtimeVoiceManager.shared.isCallOngoing {
+                    RealtimeVoiceManager.shared.prepareForSystemRoutePicker()
+                } else {
+                    try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
+                }
+            }
+        }
+
+        func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+            Task { @MainActor in
+                if RealtimeVoiceManager.shared.isCallOngoing {
+                    RealtimeVoiceManager.shared.didDismissSystemRoutePicker()
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> AVRoutePickerView {
         let v = AVRoutePickerView()
         v.activeTintColor = UIColor(red: 0.96, green: 0.16, blue: 0.22, alpha: 1.0)
         v.tintColor = UIColor.white.withAlphaComponent(0.86)
         v.prioritizesVideoDevices = false
+        v.delegate = context.coordinator
         return v
     }
 

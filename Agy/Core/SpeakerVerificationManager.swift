@@ -2407,8 +2407,17 @@ final class SpeakerVerificationManager: ObservableObject {
         MusicPlayerManager.shared.beginVoiceActivity(.voiceprintGate)
         do {
             let session = AVAudioSession.sharedInstance()
-            // 使用 .videoChat 模式对齐实时语音外放免提远场麦克风频响，同时不开启无输出节点的 VPIO 避免 iOS 18 静默丢帧；附加 .mixWithOthers 防止杀断音乐流
-            try session.setCategory(.playAndRecord, mode: .videoChat, options: [.allowBluetooth, .defaultToSpeaker, .mixWithOthers, .duckOthers])
+            let hasA2DPOrCarOut = session.currentRoute.outputs.contains {
+                $0.portType == .bluetoothA2DP || $0.portType == .carAudio || $0.portType == .airPlay
+            }
+            try? session.overrideOutputAudioPort(.none)
+            if hasA2DPOrCarOut {
+                // 车载蓝牙 / A2DP 活跃时采用 .default + .allowBluetoothA2DP，避免 .videoChat 把车载音频踢回手机扬声器
+                try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .allowAirPlay, .mixWithOthers, .duckOthers])
+            } else {
+                // 使用 .videoChat 模式对齐实时语音外放免提远场麦克风频响，同时不开启无输出节点的 VPIO 避免 iOS 18 静默丢帧；附加 .mixWithOthers 防止杀断音乐流
+                try session.setCategory(.playAndRecord, mode: .videoChat, options: [.allowBluetooth, .defaultToSpeaker, .mixWithOthers, .duckOthers])
+            }
             try? session.setPreferredSampleRate(48000)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
             MusicPlayerManager.shared.notifyVoiceAudioSessionActivated(.voiceprintGate)
@@ -2528,9 +2537,12 @@ final class SpeakerVerificationManager: ObservableObject {
                 engine.stop()
             }
             captureEngine = nil
+            let session = AVAudioSession.sharedInstance()
+            try? session.overrideOutputAudioPort(.none)
+            try? session.setPreferredInput(nil)
             if !RealtimeVoiceManager.shared.phase.isActiveSession
                 && !MusicPlayerManager.shared.isAudioSessionNeeded {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
         MusicPlayerManager.shared.endVoiceActivity(.voiceprintGate)

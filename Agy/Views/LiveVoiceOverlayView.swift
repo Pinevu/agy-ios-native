@@ -2031,7 +2031,7 @@ private struct LiveAudioRouteSheet: View {
                                 live.prepareForSystemRoutePicker()
                             },
                             onDidDismiss: {
-                                live.refreshAvailableAudioRoutes()
+                                live.didDismissSystemRoutePicker()
                             }
                         )
                         .frame(width: 36, height: 36)
