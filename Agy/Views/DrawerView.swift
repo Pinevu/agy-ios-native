@@ -153,6 +153,51 @@ private struct SideSlideMotionShell<Inner: View>: View {
     }
 }
 
+/// 统一全屏子页侧滑路由宿主，消除 ChatView 与 DrawerView 之间的重复分发代码
+struct FullScreenSubpageHost: View {
+    let page: FullScreenSubpage
+    let swipeBackEnabled: Bool
+    let onDismissed: () -> Void
+    let onSettingsNestedChanged: (Bool) -> Void
+    let onOpenSession: (String) -> Void
+    let onLogout: () -> Void
+
+    var body: some View {
+        SideSlideFullScreenContainer(
+            swipeBackEnabled: swipeBackEnabled,
+            onDismissed: onDismissed
+        ) { closeSlide in
+            switch page {
+            case .settings:
+                SettingsSheet(
+                    onClose: closeSlide,
+                    onNestedChanged: onSettingsNestedChanged,
+                    onOpenSession: onOpenSession,
+                    onLogout: onLogout
+                )
+            case .jobs:
+                JobsSheet(onClose: closeSlide, onOpenSession: onOpenSession)
+            case .skills:
+                SkillsSheet(onClose: closeSlide)
+            case .mcp:
+                MCPSheet(onClose: closeSlide)
+            case .env:
+                EnvVarsSheet(onClose: closeSlide)
+            case .memory:
+                AgentMemorySheet(onClose: closeSlide)
+            case .voice:
+                VoiceSettingsSheet(onClose: closeSlide)
+            case .usage:
+                QuotaSheet(onClose: closeSlide)
+            case .music:
+                MusicPlayerView(onClose: closeSlide)
+            }
+        }
+        .id(page)
+        .zIndex(10)
+    }
+}
+
 // MARK: - 侧边栏单行 Equatable 记忆化视图（避免轮询与点选时整表重绘）
 
 private struct DrawerSessionRowView: View, Equatable {
@@ -570,51 +615,23 @@ struct DrawerView: View {
             }
 
             if let page = activeSubpage {
-                SideSlideFullScreenContainer(
+                FullScreenSubpageHost(
+                    page: page,
                     swipeBackEnabled: !(page == .settings && settingsNested),
-                    onDismissed: closeSubpageImmediate
-                ) { closeSlide in
-                    switch page {
-                    case .settings:
-                        SettingsSheet(
-                            onClose: closeSlide,
-                            onNestedChanged: { nested in
-                                settingsNested = nested
-                            },
-                            onOpenSession: { sid in
-                                closeSubpageImmediate()
-                                Task { await state.openSessionById(sid) }
-                                dismissDrawer()
-                            },
-                            onLogout: {
-                                closeSubpageImmediate()
-                                dismissDrawer()
-                            }
-                        )
-                    case .jobs:
-                        JobsSheet(onClose: closeSlide) { sid in
-                            closeSubpageImmediate()
-                            Task { await state.openSessionById(sid) }
-                            dismissDrawer()
-                        }
-                    case .skills:
-                        SkillsSheet(onClose: closeSlide)
-                    case .mcp:
-                        MCPSheet(onClose: closeSlide)
-                    case .env:
-                        EnvVarsSheet(onClose: closeSlide)
-                    case .memory:
-                        AgentMemorySheet(onClose: closeSlide)
-                    case .voice:
-                        VoiceSettingsSheet(onClose: closeSlide)
-                    case .usage:
-                        QuotaSheet(onClose: closeSlide)
-                    case .music:
-                        MusicPlayerView(onClose: closeSlide)
+                    onDismissed: closeSubpageImmediate,
+                    onSettingsNestedChanged: { nested in
+                        settingsNested = nested
+                    },
+                    onOpenSession: { sid in
+                        closeSubpageImmediate()
+                        Task { await state.openSessionById(sid) }
+                        dismissDrawer()
+                    },
+                    onLogout: {
+                        closeSubpageImmediate()
+                        dismissDrawer()
                     }
-                }
-                .id(page)
-                .zIndex(10)
+                )
             }
         }
         .onChange(of: state.currentInstanceId) { _ in
@@ -1067,7 +1084,7 @@ struct DrawerView: View {
             batchMode: batchMode,
             isSelected: isSelected,
             accent: appearance.accent,
-            showLiveVoiceButton: isCurrent && !batchMode && onStartLiveVoice != nil,
+            showLiveVoiceButton: false,
             onTap: {
                 if batchMode {
                     if isSelected { selectedIds.remove(s.id) } else { selectedIds.insert(s.id) }

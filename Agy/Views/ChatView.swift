@@ -724,51 +724,23 @@ struct ChatView: View {
                 )
 
                 if let page = chatSubpage {
-                    SideSlideFullScreenContainer(
+                    FullScreenSubpageHost(
+                        page: page,
                         swipeBackEnabled: !(page == .settings && chatSettingsNested),
-                        onDismissed: closeChatSubpageImmediate
-                    ) { closeSlide in
-                        switch page {
-                        case .settings:
-                            SettingsSheet(
-                                onClose: closeSlide,
-                                onNestedChanged: { nested in
-                                    chatSettingsNested = nested
-                                },
-                                onOpenSession: { sid in
-                                    closeChatSubpageImmediate()
-                                    showDrawer = false
-                                    Task { await state.openSessionById(sid) }
-                                },
-                                onLogout: {
-                                    closeChatSubpageImmediate()
-                                    showDrawer = false
-                                }
-                            )
-                        case .jobs:
-                            JobsSheet(onClose: closeSlide) { sid in
-                                closeChatSubpageImmediate()
-                                showDrawer = false
-                                Task { await state.openSessionById(sid) }
-                            }
-                        case .skills:
-                            SkillsSheet(onClose: closeSlide)
-                        case .mcp:
-                            MCPSheet(onClose: closeSlide)
-                        case .env:
-                            EnvVarsSheet(onClose: closeSlide)
-                        case .memory:
-                            AgentMemorySheet(onClose: closeSlide)
-                        case .voice:
-                            VoiceSettingsSheet(onClose: closeSlide)
-                        case .usage:
-                            QuotaSheet(onClose: closeSlide)
-                        case .music:
-                            MusicPlayerView(onClose: closeSlide)
+                        onDismissed: closeChatSubpageImmediate,
+                        onSettingsNestedChanged: { nested in
+                            chatSettingsNested = nested
+                        },
+                        onOpenSession: { sid in
+                            closeChatSubpageImmediate()
+                            showDrawer = false
+                            Task { await state.openSessionById(sid) }
+                        },
+                        onLogout: {
+                            closeChatSubpageImmediate()
+                            showDrawer = false
                         }
-                    }
-                    .id(page)
-                    .zIndex(10)
+                    )
                 }
             }
             .animation(.spring(response: 0.26, dampingFraction: 0.92), value: isSidebarVisible)
@@ -1582,9 +1554,9 @@ struct ChatView: View {
             .frame(maxWidth: .infinity)
             .layoutPriority(0)
 
-            // 右侧：运行态微胶囊 + 统一 36pt 工具组合胶囊（更多 | 新对话），高优先级锁宽防挤压截断
+            // 右侧：仅在多任务并行时显示运行计数胶囊 + 统一 36pt 工具组合胶囊（更多 | 新对话），高优先级锁宽防挤压截断
             HStack(spacing: 7) {
-                if state.runningCount > 0 {
+                if state.runningCount > 1 {
                     Button {
                         showRunningList = true
                     } label: {
@@ -1610,18 +1582,6 @@ struct ChatView: View {
 
                 HStack(spacing: 0) {
                     Menu {
-                        Button {
-                            presentLiveVoice(fromMenu: true)
-                        } label: {
-                            Label("实时语音对话 (Live)", systemImage: "waveform.and.mic")
-                        }
-
-                        Button {
-                            openChatSubpage(.music)
-                        } label: {
-                            Label("音乐播放器", systemImage: "music.note.list")
-                        }
-
                         Button {
                             toggleChatSearchAction()
                         } label: {
@@ -2029,21 +1989,6 @@ struct ChatView: View {
                 }
             },
             SlashMenuItem(
-                id: "cmd-account",
-                trigger: "/account",
-                title: "切换或管理 Antigravity 账号",
-                subtitle: state.activeAccount.map { "当前：\($0.displayLabel) (\($0.email)) · 保留会话与任务" } ?? "同机切换 Google 账号并保留上下文",
-                icon: "person.crop.circle.badge.checkmark",
-                tag: state.accounts.count > 1 ? "\(state.accounts.count)个" : "账号",
-                tagColor: .indigo
-            ) {
-                input = ""
-                dismissKeyboard()
-                SpeakerVerificationManager.shared.requestSensitiveAccess(target: .accounts) {
-                    showAccountsManager = true
-                }
-            },
-            SlashMenuItem(
                 id: "cmd-plan",
                 trigger: "/plan",
                 title: state.agentMode == "plan" ? "切回自动执行模式" : "切换为规划模式 (Plan)",
@@ -2056,66 +2001,6 @@ struct ChatView: View {
                 state.setAgentMode(next)
                 input = ""
                 state.showToast(next == "plan" ? "已开启 Plan 规划模式" : "已切回 Auto 自动执行模式")
-            },
-            SlashMenuItem(
-                id: "cmd-mcp",
-                trigger: "/mcp",
-                title: "管理 MCP 服务器",
-                subtitle: "已启用 \(state.enabledMCPCount) 个 · 支持 JSON 导入与握手探测",
-                icon: "point.3.connected.trianglepath.dotted",
-                tag: "面板",
-                tagColor: .blue
-            ) {
-                input = ""
-                openChatSubpage(.mcp)
-            },
-            SlashMenuItem(
-                id: "cmd-env",
-                trigger: "/env",
-                title: "管理环境变量",
-                subtitle: "已启用 \(state.enabledEnvCount) 项 · 自动注入命令与 MCP",
-                icon: "key.radiowaves.forward",
-                tag: "面板",
-                tagColor: .orange
-            ) {
-                input = ""
-                openChatSubpage(.env)
-            },
-            SlashMenuItem(
-                id: "cmd-memory",
-                trigger: "/memory",
-                title: "Agent 记忆与人格设定",
-                subtitle: "编辑全局 GEMINI.md 长期记忆与角色准则",
-                icon: "brain.head.profile",
-                tag: "面板",
-                tagColor: .purple
-            ) {
-                input = ""
-                openChatSubpage(.memory)
-            },
-            SlashMenuItem(
-                id: "cmd-skills",
-                trigger: "/skills",
-                title: "打开技能商店",
-                subtitle: "已安装 \(state.skills.count) 个技能",
-                icon: "square.grid.2x2",
-                tag: "面板",
-                tagColor: .teal
-            ) {
-                input = ""
-                openChatSubpage(.skills)
-            },
-            SlashMenuItem(
-                id: "cmd-voice",
-                trigger: "/voice",
-                title: "语音服务设置 (Live / TTS / STT)",
-                subtitle: "配置实时语音网关、自定义朗读模型与语音转录 API",
-                icon: "waveform",
-                tag: liveConfigured ? "Live" : (speech.activeVoiceSummaryBadge ?? "系统"),
-                tagColor: .pink
-            ) {
-                input = ""
-                openChatSubpage(.voice)
             },
             SlashMenuItem(
                 id: "cmd-new",

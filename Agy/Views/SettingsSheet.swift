@@ -595,7 +595,7 @@ struct SettingsSheet: View {
                 case .voice:
                     VoiceSettingsSheet(embedded: true)
                 case .voiceprint:
-                    VoiceSettingsSheet(embedded: true, initialTab: 3)
+                    VoiceSettingsSheet(embedded: true, standaloneVoiceprint: true)
                 }
             }
             .toolbar {

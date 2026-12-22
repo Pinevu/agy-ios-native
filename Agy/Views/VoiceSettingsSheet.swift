@@ -12,7 +12,8 @@ struct VoiceSettingsSheet: View {
     var embedded: Bool = false
     var onClose: (() -> Void)? = nil
 
-    @State private var tab: Int // 0 = 实时语音 Live, 1 = TTS 朗读, 2 = STT 语音转录, 3 = 声纹门禁
+    @State private var tab: Int // 0 = 实时语音 Live, 1 = TTS 朗读, 2 = STT 语音转录, 3 = 独立机主声纹门禁
+    private let standaloneVoiceprint: Bool
     @State private var showClearVoiceprintAlert = false
 
     private enum CallConflictAction: Identifiable {
@@ -64,10 +65,12 @@ struct VoiceSettingsSheet: View {
     @State private var showLiveModelPicker = false
     @State private var liveModelSearch = ""
 
-    init(embedded: Bool = false, initialTab: Int = 0, onClose: (() -> Void)? = nil) {
+    init(embedded: Bool = false, initialTab: Int = 0, standaloneVoiceprint: Bool = false, onClose: (() -> Void)? = nil) {
         self.embedded = embedded
         self.onClose = onClose
-        _tab = State(initialValue: initialTab)
+        let isStandalone = standaloneVoiceprint || initialTab == 3
+        self.standaloneVoiceprint = isStandalone
+        _tab = State(initialValue: isStandalone ? 3 : initialTab)
     }
 
     private static let liveQuickVoices = ["Ara", "Rex", "Sal", "Eve", "Leo", "Una", "alloy", "coral", "verse", "shimmer"]
@@ -112,21 +115,22 @@ struct VoiceSettingsSheet: View {
 
     private var voiceBody: some View {
             VStack(spacing: 0) {
-                Picker("模块", selection: $tab) {
-                    Text("实时语音").tag(0)
-                    Text("声纹门禁").tag(3)
-                    Text("朗读 TTS").tag(1)
-                    Text("转录 STT").tag(2)
+                if !standaloneVoiceprint {
+                    Picker("模块", selection: $tab) {
+                        Text("实时语音").tag(0)
+                        Text("朗读 TTS").tag(1)
+                        Text("转录 STT").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color(.systemGroupedBackground))
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(Color(.systemGroupedBackground))
 
-                if tab == 0 {
-                    liveForm
-                } else if tab == 3 {
+                if standaloneVoiceprint || tab == 3 {
                     voiceprintForm
+                } else if tab == 0 {
+                    liveForm
                 } else if tab == 1 {
                     ttsForm
                 } else {
@@ -135,13 +139,17 @@ struct VoiceSettingsSheet: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("语音服务")
+            .navigationTitle(standaloneVoiceprint ? "机主声纹门禁" : "语音服务")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if !embedded {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
-                            attemptClose()
+                            if standaloneVoiceprint {
+                                closeSelf()
+                            } else {
+                                attemptClose()
+                            }
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "chevron.left")
@@ -151,16 +159,18 @@ struct VoiceSettingsSheet: View {
                         }
                     }
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        saveAll()
-                    } label: {
-                        Text("保存")
-                            .fontWeight(dirty ? .bold : .semibold)
+                if !standaloneVoiceprint {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button {
+                            saveAll()
+                        } label: {
+                            Text("保存")
+                                .fontWeight(dirty ? .bold : .semibold)
+                        }
                     }
                 }
             }
-            .interactiveDismissDisabled(dirty)
+            .interactiveDismissDisabled(!standaloneVoiceprint && dirty)
             .alert("有未保存的语音配置", isPresented: $showUnsavedAlert) {
                 Button("保存并离开") {
                     saveAll()
