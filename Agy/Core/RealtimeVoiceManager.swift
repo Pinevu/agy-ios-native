@@ -1816,7 +1816,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     if #available(iOS 17.0, *) {
                         // 外放扬声器开启 VPIO 高级其他音频压低（.max），避免系统内其他音轨高声串入麦克风；耳机/听筒保持柔和 .min
                         inputNode.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                            enableAdvancedDucking: actualSpeakerHandsFree,
+                            enableAdvancedDucking: ObjCBool(actualSpeakerHandsFree),
                             duckingLevel: actualSpeakerHandsFree ? .max : .min
                         )
                     }
