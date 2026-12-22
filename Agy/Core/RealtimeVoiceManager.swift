@@ -434,6 +434,12 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         case builtInReceiver
     }
 
+    private enum MusicEchoGateState {
+        case idle
+        case probing
+        case open
+    }
+
     /// 麦克风采集与音频引擎生命周期队列（绝不执行 Core ML 推理）
     private let queue = DispatchQueue(label: "cc.nooh.agy.realtime.audio", qos: .userInteractive)
     /// 独立下行 TTS 播放调度队列（与采集/声纹推理彻底隔离，消除播放卡顿与串行等待）
@@ -497,12 +503,30 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var echoGatePreRollChunks: [Data] = []
     private var echoGateBargeInStreak: Int = 0
     private var echoGateBargeInUnlocked: Bool = false
+    // 公放背景音乐回声门控 + Duck-Probe 压音证伪（仅在 queue 内读写）
+    private var bgMusicPlaying: Bool = false
+    private var bgMusicEffectiveVolume: Float = 0
+    private var bgMusicOnOpenAir: Bool = false
+    private var bgMusicProbeDuckActive: Bool = false
+    private var bgMusicLeakRMSWindow: [Float] = []
+    private let bgMusicLeakWindowCapacity: Int = 45 // ~1.35s @ 30ms
+    private var bgMusicLeakFloorRMS: Float = 0.008
+    private var musicGateState: MusicEchoGateState = .idle
+    private var musicGatePreRoll: [Data] = []
+    private var musicGateProbeFrames: Int = 0
+    private var musicGateProbePostDuckHits: Int = 0
+    private var musicGateProbePeakRMS: Float = 0
+    private var musicGateSilenceFrames: Int = 0
+    private var musicGateRejectCooldownUntil: CFTimeInterval = 0
+
     private let playbackStateLock = NSLock()
     private var assistantPlaybackActive: Bool = false
     private var assistantPlaybackEndedAt: CFTimeInterval = 0
     private var assistantPlaybackTailDuration: CFTimeInterval = 0.45
     private var assistantPlaybackRawRMS: Float = 0
     private var playbackAcceptingInput: Bool = false
+    private var lastSentMicPeakRawRMS: Float = 0
+    private var lastSentMicPeakAt: CFTimeInterval = 0
 
     // 播放端奇数字节粘包缓存与 80ms 抖动预缓冲
     private var pcmCarryByte: UInt8? = nil
@@ -521,6 +545,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
     private var onPlaybackFinished: ((Bool) -> Void)?
     private var onRouteStateChanged: ((LiveAudioRouteSnapshot) -> Void)?
     private var onAudioError: ((String) -> Void)?
+    private var onMusicEchoProbeDuck: ((Bool) -> Void)?
     private var speakerGate: SpeakerVerificationGate?
 
     private var routeObserver: NSObjectProtocol?
@@ -537,7 +562,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         onPlaybackLevel: @escaping (Float) -> Void,
         onPlaybackFinished: @escaping (Bool) -> Void,
         onRouteStateChanged: @escaping (LiveAudioRouteSnapshot) -> Void,
-        onAudioError: @escaping (String) -> Void
+        onAudioError: @escaping (String) -> Void,
+        onMusicEchoProbeDuck: ((Bool) -> Void)? = nil
     ) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -579,6 +605,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.onMicLevel = onMicLevel
             self.onRouteStateChanged = onRouteStateChanged
             self.onAudioError = onAudioError
+            self.onMusicEchoProbeDuck = onMusicEchoProbeDuck
+            self.resetMusicEchoGateLocked(releaseDuck: true)
             self.playbackQueue.sync {
                 self.prebufferThresholdFrames = prebufFrames
                 self.playbackSpeakerGate = speakerGate
@@ -601,8 +629,58 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                 self?.agcSpeechHangoverFrames = 0
                 self?.hpPrevX = 0
                 self?.hpPrevY = 0
+                self?.resetMusicEchoGateLocked(releaseDuck: true)
                 self?.speakerGate?.reset()
             }
+        }
+    }
+
+    func setBackgroundMusicState(playing: Bool, effectiveVolume: Float, onOpenAirSpeaker: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let wasOpenAirPlaying = self.bgMusicPlaying && self.bgMusicOnOpenAir
+            self.bgMusicPlaying = playing
+            self.bgMusicEffectiveVolume = max(0, min(1.0, effectiveVolume))
+            self.bgMusicOnOpenAir = onOpenAirSpeaker
+            let nowOpenAirPlaying = playing && onOpenAirSpeaker
+            if wasOpenAirPlaying && !nowOpenAirPlaying {
+                self.resetMusicEchoGateLocked(releaseDuck: true)
+                self.bgMusicLeakRMSWindow.removeAll(keepingCapacity: true)
+                self.bgMusicLeakFloorRMS = 0.008
+            }
+        }
+    }
+
+    func recentMicPeakRawRMS(within seconds: CFTimeInterval) -> Float {
+        playbackStateLock.lock()
+        let peak = lastSentMicPeakRawRMS
+        let at = lastSentMicPeakAt
+        playbackStateLock.unlock()
+        guard at > 0, (CACurrentMediaTime() - at) <= seconds else { return 0 }
+        return peak
+    }
+
+    private func recordSentMicPeakRawRMS(_ rms: Float) {
+        let now = CACurrentMediaTime()
+        playbackStateLock.lock()
+        if (now - lastSentMicPeakAt) > 1.8 || rms >= lastSentMicPeakRawRMS {
+            lastSentMicPeakRawRMS = rms
+        }
+        lastSentMicPeakAt = now
+        playbackStateLock.unlock()
+    }
+
+    private func resetMusicEchoGateLocked(releaseDuck: Bool) {
+        musicGateState = .idle
+        musicGatePreRoll.removeAll(keepingCapacity: true)
+        musicGateProbeFrames = 0
+        musicGateProbePostDuckHits = 0
+        musicGateProbePeakRMS = 0
+        musicGateSilenceFrames = 0
+        if releaseDuck && bgMusicProbeDuckActive {
+            bgMusicProbeDuckActive = false
+            let cb = onMusicEchoProbeDuck
+            DispatchQueue.main.async { cb?(false) }
         }
     }
 
@@ -769,6 +847,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         assistantPlaybackTailDuration = 0.45
         assistantPlaybackRawRMS = 0
         playbackAcceptingInput = false
+        lastSentMicPeakRawRMS = 0
+        lastSentMicPeakAt = 0
         playbackStateLock.unlock()
     }
 
@@ -998,6 +1078,13 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.onMicLevel = nil
             self.onRouteStateChanged = nil
             self.onAudioError = nil
+            self.resetMusicEchoGateLocked(releaseDuck: true)
+            self.onMusicEchoProbeDuck = nil
+            self.bgMusicPlaying = false
+            self.bgMusicEffectiveVolume = 0
+            self.bgMusicOnOpenAir = false
+            self.bgMusicLeakRMSWindow.removeAll(keepingCapacity: false)
+            self.bgMusicLeakFloorRMS = 0.008
             self.routeTarget = .auto
             self.suppressA2DPForReceiver = false
             self.isExternalSpeakerPlayback = false
@@ -1339,32 +1426,36 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
         switch profile {
         case .a2dpMedia:
+            // 车载蓝牙 A2DP 无硬件 VPIO AEC：不传 .mixWithOthers，获取独占音频焦点暂避外部音乐 App 外放（挂断后自动恢复）；
+            // 同进程内置 MusicPlayerManager 共用同一 AVAudioSession，不受影响且受端侧回声门控保护。
             mode = .default
             candidates = [
-                [.allowBluetoothA2DP, .allowAirPlay, .mixWithOthers, .duckOthers],
-                [.allowBluetoothA2DP, .mixWithOthers, .duckOthers],
+                [.allowBluetoothA2DP, .allowAirPlay],
                 [.allowBluetoothA2DP]
             ]
         case .pickerDiscovery:
             mode = .default
             candidates = [
-                [.allowBluetoothA2DP, .allowAirPlay, .allowBluetooth, .defaultToSpeaker, .mixWithOthers, .duckOthers],
-                [.allowBluetoothA2DP, .allowBluetooth, .defaultToSpeaker, .mixWithOthers, .duckOthers],
+                [.allowBluetoothA2DP, .allowAirPlay, .allowBluetooth, .defaultToSpeaker],
                 [.allowBluetoothA2DP, .allowBluetooth, .defaultToSpeaker]
             ]
         case .hfpVoice:
+            // 耳机/蓝牙双向麦无扬声器串麦：允许与外部音乐混音并适度压低
             mode = .voiceChat
             candidates = [
                 [.allowBluetooth, .mixWithOthers, .duckOthers],
                 [.allowBluetooth]
             ]
         case .builtInSpeaker:
+            // 内置扬声器公放：不传 .mixWithOthers，获取独占音频焦点暂避外部音乐 App 扬声器外放（杜绝无 AEC 参考流的外部公放音乐回流麦克风）；
+            // 同进程内置 MusicPlayerManager 仍可按需低音量共存，并配合 VPIO AEC + 端侧音乐回声门控消除回声。
             mode = .videoChat
             candidates = [
-                [.allowBluetooth, .defaultToSpeaker, .mixWithOthers, .duckOthers],
-                [.allowBluetooth, .defaultToSpeaker]
+                [.allowBluetooth, .defaultToSpeaker],
+                [.defaultToSpeaker]
             ]
         case .builtInReceiver:
+            // 听筒贴耳通话无扬声器外放串麦
             mode = .voiceChat
             candidates = [
                 [.allowBluetooth, .mixWithOthers, .duckOthers],
@@ -1723,9 +1814,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     inputNode.isVoiceProcessingBypassed = false
                     inputNode.isVoiceProcessingAGCEnabled = true
                     if #available(iOS 17.0, *) {
+                        // 外放扬声器开启 VPIO 高级其他音频压低（.max），避免系统内其他音轨高声串入麦克风；耳机/听筒保持柔和 .min
                         inputNode.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                            enableAdvancedDucking: false,
-                            duckingLevel: .min
+                            enableAdvancedDucking: actualSpeakerHandsFree,
+                            duckingLevel: actualSpeakerHandsFree ? .max : .min
                         )
                     }
                     vpioEnabledThisRun = true
@@ -1775,6 +1867,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             echoGatePreRollChunks.removeAll(keepingCapacity: true)
             echoGateBargeInStreak = 0
             echoGateBargeInUnlocked = false
+            resetMusicEchoGateLocked(releaseDuck: true)
+            bgMusicLeakRMSWindow.removeAll(keepingCapacity: true)
+            bgMusicLeakFloorRMS = 0.008
+            musicGateRejectCooldownUntil = 0
 
             // 使用 format: nil 承接节点真实运行格式，杜绝 VPIO prepare 后通道数/采样率变化导致静音或丢帧
             let tapFrames: AVAudioFrameCount = max(512, AVAudioFrameCount(hwFormat.sampleRate * 0.02))
@@ -1970,8 +2066,10 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             }
 
             let voiceprintActiveForFrame = (self.speakerGate?.isEffectivelyEnabled == true)
-            if voiceprintActiveForFrame {
-                // 在高通去低频噪声之后、软件 AGC / tanhf 软限幅之前提取干净抗混叠 16kHz 音频，彻底对齐声纹注册信道
+            let isOpenAirRoute = self.isUsingBuiltInSpeaker || self.isExternalSpeakerPlayback
+            let openAirMusicActive = isOpenAirRoute && (self.bgMusicPlaying || AVAudioSession.sharedInstance().isOtherAudioPlaying)
+            if voiceprintActiveForFrame || openAirMusicActive {
+                // 在高通去低频噪声之后、软件 AGC / tanhf 软限幅之前提取干净抗混叠 16kHz 音频，供声纹识别与背景音乐人声特征初筛共用
                 self.appendCleanVoiceprint16kLocked(inputBuffer)
             }
 
@@ -1985,6 +2083,11 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
                 let prevGain = self.agcCurrentGain
                 if self.isWithinAssistantPlaybackOrTail() {
+                    self.agcRecentRMSWindow.removeAll(keepingCapacity: true)
+                    self.agcSpeechHangoverFrames = 0
+                    self.agcCurrentGain = self.agcCurrentGain * 0.4 + 1.0 * 0.6
+                } else if openAirMusicActive && !voiceprintActiveForFrame && self.musicGateState != .open {
+                    // 关键修复：公放背景音乐期间且尚未确认真人开口时，禁止软件 AGC 把硬件 AEC 残留的微弱背景乐放大 8x (+18 dB) 导致云端误识别“嗯”
                     self.agcRecentRMSWindow.removeAll(keepingCapacity: true)
                     self.agcSpeechHangoverFrames = 0
                     self.agcCurrentGain = self.agcCurrentGain * 0.4 + 1.0 * 0.6
@@ -2024,14 +2127,18 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     }
                     self.agcNoiseFloorRMS = max(0.0003, min(0.015, self.agcNoiseFloorRMS))
 
-                    let speechTriggerRMS = max(0.0010, self.agcNoiseFloorRMS * 1.40 + 0.0003)
+                    let baseTriggerRMS = max(0.0010, self.agcNoiseFloorRMS * 1.40 + 0.0003)
+                    let speechTriggerRMS = openAirMusicActive
+                        ? max(0.018, self.bgMusicLeakFloorRMS * 1.75, baseTriggerRMS)
+                        : baseTriggerRMS
                     let targetGain: Float
                     if self.agcWarmupFrames <= 4 {
                         targetGain = 1.0
                     } else if !isStationaryNoise && rawRMS >= speechTriggerRMS {
-                        // 命中有效人声：刷新 180ms 保持窗，将正常/远场人声稳定拉升至目标 RMS 0.16（-16 dBFS），最大 8.0x (+18 dB)
-                        self.agcSpeechHangoverFrames = 9
-                        let maxAllowedGain = max(2.0, min(8.0, 0.10 / max(self.agcNoiseFloorRMS, 0.0015)))
+                        // 命中有效人声：公放音乐共存时温和限幅（<=2.5x）防抽吸放大音乐残留；常规环境最大 8.0x (+18 dB)
+                        self.agcSpeechHangoverFrames = openAirMusicActive ? 5 : 9
+                        let maxCap: Float = openAirMusicActive ? 2.5 : 8.0
+                        let maxAllowedGain = max(1.5, min(maxCap, 0.10 / max(self.agcNoiseFloorRMS, 0.0015)))
                         let desired = 0.16 / max(rawRMS, 0.0012)
                         targetGain = max(1.0, min(maxAllowedGain, desired))
                     } else if self.agcSpeechHangoverFrames > 0 {
@@ -2115,7 +2222,11 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
 
                 let echoState = self.playbackEchoState()
                 let voiceprintOn = (self.speakerGate?.isEffectivelyEnabled == true)
+                let curRaw = rawChunkRMS ?? rms
                 if (self.isUsingBuiltInSpeaker || self.isExternalSpeakerPlayback) && echoState.inWindow {
+                    if self.musicGateState != .idle {
+                        self.resetMusicEchoGateLocked(releaseDuck: true)
+                    }
                     if !self.isCurrentRunVPIOActive && !self.isExternalSpeakerPlayback {
                         // 内置扬声器硬件 VPIO 降级不可用时，外放播报 + 450ms 尾窗期间严格静默上行，杜绝无 AEC 自激复读
                         self.echoGatePreRollChunks.removeAll(keepingCapacity: true)
@@ -2126,7 +2237,6 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     if !voiceprintOn {
                         // 关闭声纹门禁时的外放 / 车载音响回声门控：
                         // 播报及 450ms 房间/车厢余音期间屏蔽残余扬声器回声，保留自然开口打断（>=150ms）
-                        let curRaw = rawChunkRMS ?? rms
                         let bargeInThresh = self.isExternalSpeakerPlayback
                             ? max(0.08, echoState.playbackRMS * 0.72)
                             : max(0.065, echoState.playbackRMS * 0.60)
@@ -2140,6 +2250,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                                 }
                                 if self.echoGateBargeInStreak >= requiredStreak {
                                     self.echoGateBargeInUnlocked = true
+                                    self.recordSentMicPeakRawRMS(curRaw)
                                     let burst = self.echoGatePreRollChunks
                                     self.echoGatePreRollChunks.removeAll(keepingCapacity: true)
                                     for outChunk in burst {
@@ -2165,6 +2276,136 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                     self.echoGateBargeInUnlocked = false
                 }
 
+                // 声纹门禁开启且处于公放音乐环境时，同步维护背景音乐 75 分位漏音基线供软件 AGC 门槛参考
+                if openAirMusicActive && voiceprintOn && !echoState.inWindow && curRaw > 1e-4 {
+                    self.bgMusicLeakRMSWindow.append(curRaw)
+                    if self.bgMusicLeakRMSWindow.count > self.bgMusicLeakWindowCapacity {
+                        self.bgMusicLeakRMSWindow.removeFirst(self.bgMusicLeakRMSWindow.count - self.bgMusicLeakWindowCapacity)
+                    }
+                    if self.bgMusicLeakRMSWindow.count >= 12 {
+                        let sorted = self.bgMusicLeakRMSWindow.sorted()
+                        let p75 = sorted[min(sorted.count - 1, (sorted.count * 75) / 100)]
+                        let clampedFloor = max(0.004, min(0.12, p75))
+                        let alpha: Float = clampedFloor > self.bgMusicLeakFloorRMS ? 0.22 : 0.10
+                        self.bgMusicLeakFloorRMS = self.bgMusicLeakFloorRMS * (1.0 - alpha) + clampedFloor * alpha
+                    }
+                }
+
+                // 公放背景音乐回声抑制门控 + Duck-Probe 压音证伪（未开声纹门禁时独立拦阻扬声器音乐回声，杜绝识别成“嗯”）：
+                if openAirMusicActive && !voiceprintOn && !echoState.inWindow {
+                    let now = CACurrentMediaTime()
+                    let isSpeechLike = clean16kChunk.isEmpty || KaldiFbankExtractor.isSpeechLike16k(clean16kChunk)
+                    switch self.musicGateState {
+                    case .idle:
+                        // 在空闲监听态持续用 75 分位追踪扬声器音乐漏音基线
+                        if curRaw > 1e-4 {
+                            self.bgMusicLeakRMSWindow.append(curRaw)
+                            if self.bgMusicLeakRMSWindow.count > self.bgMusicLeakWindowCapacity {
+                                self.bgMusicLeakRMSWindow.removeFirst(self.bgMusicLeakRMSWindow.count - self.bgMusicLeakWindowCapacity)
+                            }
+                            if self.bgMusicLeakRMSWindow.count >= 12 {
+                                let sorted = self.bgMusicLeakRMSWindow.sorted()
+                                let p75 = sorted[min(sorted.count - 1, (sorted.count * 75) / 100)]
+                                let clampedFloor = max(0.004, min(0.12, p75))
+                                let alpha: Float = clampedFloor > self.bgMusicLeakFloorRMS ? 0.22 : 0.10
+                                self.bgMusicLeakFloorRMS = self.bgMusicLeakFloorRMS * (1.0 - alpha) + clampedFloor * alpha
+                            }
+                        }
+
+                        let leakMult: Float = self.isCurrentRunVPIOActive ? 1.85 : 2.30
+                        let volFloor: Float = self.bgMusicEffectiveVolume * (self.isCurrentRunVPIOActive ? 0.14 : 0.28)
+                        let cooldownMult: Float = (now < self.musicGateRejectCooldownUntil) ? 1.35 : 1.0
+                        let onsetThresh = max(
+                            self.isCurrentRunVPIOActive ? 0.024 : 0.045,
+                            self.bgMusicLeakFloorRMS * leakMult + 0.006,
+                            volFloor
+                        ) * cooldownMult
+
+                        if curRaw >= onsetThresh && isSpeechLike {
+                            self.musicGateState = .probing
+                            self.musicGateProbeFrames = 1
+                            self.musicGateProbePostDuckHits = 0
+                            self.musicGateProbePeakRMS = curRaw
+                            self.musicGateSilenceFrames = 0
+                            self.musicGatePreRoll.append(chunk)
+                            if self.musicGatePreRoll.count > 10 {
+                                self.musicGatePreRoll.removeFirst(self.musicGatePreRoll.count - 10)
+                            }
+                            if !self.bgMusicProbeDuckActive {
+                                self.bgMusicProbeDuckActive = true
+                                let cb = self.onMusicEchoProbeDuck
+                                DispatchQueue.main.async { cb?(true) }
+                            }
+                            self.onMicLevel?(normLevel * 0.35)
+                        } else {
+                            self.musicGatePreRoll.append(chunk)
+                            if self.musicGatePreRoll.count > 6 {
+                                self.musicGatePreRoll.removeFirst(self.musicGatePreRoll.count - 6)
+                            }
+                            self.onMicLevel?(0)
+                        }
+                        return
+
+                    case .probing:
+                        // Duck-Probe 证伪窗口（~150ms）：音乐在第 1 帧已压低至 0.005（-46 dB）；
+                        // 第 3~5 帧（越过扬声器~60ms 声学延迟后）若声音骤降即证明是音乐回声，零字节上传；若能量坚挺即确认真人开口并补发 pre-roll！
+                        self.musicGateProbeFrames += 1
+                        if curRaw > self.musicGateProbePeakRMS {
+                            self.musicGateProbePeakRMS = curRaw
+                        }
+                        self.musicGatePreRoll.append(chunk)
+                        if self.musicGatePreRoll.count > 10 {
+                            self.musicGatePreRoll.removeFirst(self.musicGatePreRoll.count - 10)
+                        }
+                        // 内置播放器可控压音（Duck-Probe）：压音后音乐归零，人声只需高于安静态门槛即可确认；
+                        // 若为外部音乐 App（不可控音量），则要求持续高于公放漏音基线的显著倍率
+                        let postDuckConfirmThresh: Float = self.bgMusicPlaying
+                            ? (self.isCurrentRunVPIOActive ? 0.015 : 0.026)
+                            : max(self.isCurrentRunVPIOActive ? 0.028 : 0.050, self.bgMusicLeakFloorRMS * 2.0 + 0.006)
+                        if self.musicGateProbeFrames >= 3 && curRaw >= postDuckConfirmThresh && isSpeechLike {
+                            self.musicGateProbePostDuckHits += 1
+                        }
+                        if self.musicGateProbePostDuckHits >= 2 {
+                            self.musicGateState = .open
+                            self.musicGateSilenceFrames = 0
+                            self.recordSentMicPeakRawRMS(max(curRaw, self.musicGateProbePeakRMS))
+                            let burst = self.musicGatePreRoll
+                            self.musicGatePreRoll.removeAll(keepingCapacity: true)
+                            self.onMicLevel?(normLevel)
+                            for outChunk in burst {
+                                self.onMicChunk?(outChunk, normLevel)
+                            }
+                            return
+                        }
+                        if self.musicGateProbeFrames >= 5 {
+                            // 证伪为扬声器音乐回声：抬高漏音基线与 1.5s 冷却门槛，彻底丢弃缓冲不发给云端
+                            self.bgMusicLeakFloorRMS = min(0.12, max(self.bgMusicLeakFloorRMS, self.musicGateProbePeakRMS * 0.85))
+                            self.musicGateRejectCooldownUntil = now + 1.5
+                            self.resetMusicEchoGateLocked(releaseDuck: true)
+                            self.onMicLevel?(0)
+                        }
+                        return
+
+                    case .open:
+                        // 用户已确认开口（音乐维持 0.005 深压）：持续透传，尾静音满 450ms（15 帧）后关闭门控并恢复音乐
+                        let sustainThresh: Float = self.isCurrentRunVPIOActive ? 0.009 : 0.016
+                        if curRaw >= sustainThresh {
+                            self.musicGateSilenceFrames = 0
+                            self.recordSentMicPeakRawRMS(curRaw)
+                        } else {
+                            self.musicGateSilenceFrames += 1
+                        }
+                        self.onMicLevel?(normLevel)
+                        self.onMicChunk?(chunk, normLevel)
+                        if self.musicGateSilenceFrames >= 15 {
+                            self.resetMusicEchoGateLocked(releaseDuck: true)
+                        }
+                        return
+                    }
+                } else if !openAirMusicActive && (self.musicGateState != .idle || self.bgMusicProbeDuckActive) {
+                    self.resetMusicEchoGateLocked(releaseDuck: true)
+                }
+
                 // 声纹待验期间同样实时反馈麦克风能量给语音球 UI，避免用户开口时界面无动静误以为未收到声音
                 self.onMicLevel?(normLevel)
 
@@ -2177,10 +2418,14 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                         rawRMS: rawChunkRMS,
                         cleanSamples16k: clean16kChunk.isEmpty ? nil : clean16kChunk
                     )
+                    if !passedChunks.isEmpty {
+                        self.recordSentMicPeakRawRMS(curRaw)
+                    }
                     for outChunk in passedChunks {
                         self.onMicChunk?(outChunk, normLevel)
                     }
                 } else {
+                    self.recordSentMicPeakRawRMS(curRaw)
                     self.onMicChunk?(chunk, normLevel)
                 }
             }
@@ -2244,6 +2489,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
         agcCurrentGain = 1.0
         hpPrevX = 0
         hpPrevY = 0
+        resetMusicEchoGateLocked(releaseDuck: true)
         converter = nil
         voiceprintConverter = nil
 
@@ -2561,6 +2807,8 @@ final class RealtimeVoiceManager: ObservableObject {
     private var recentAssistantSpokenTexts: [(text: String, at: Date)] = []
     private var suppressEchoResponseUntil: Date? = nil
     private var lastEchoInterceptNoticeAt: Date = .distantPast
+    private var isOpenAirBackgroundMusicActive: Bool = false
+    private var lastSyncedServerVADThreshold: Double? = nil
     private var pendingContextSummary: String = ""
     private var sessionUpdateSent = false
     private var protocolFlavor: RealtimeProtocolFlavor = .xaiNested
@@ -3106,8 +3354,38 @@ final class RealtimeVoiceManager: ObservableObject {
                     guard let self, self.connectionEpoch == epoch else { return }
                     self.failSession(message: msg)
                 }
+            },
+            onMusicEchoProbeDuck: { active in
+                Task { @MainActor in
+                    MusicPlayerManager.shared.setVoiceMusicEchoProbeDuck(active)
+                }
             }
         )
+    }
+
+    /// 接收 MusicPlayerManager 同步的共存播放状态，实时驱动音频管线的公放音乐回声门控与服务端 VAD 阈值校准
+    func updateBackgroundMusicPlaybackState(playing: Bool, effectiveVolume: Float, onOpenAirSpeaker: Bool) {
+        let openAirMusic = playing && onOpenAirSpeaker
+        audioPipeline.setBackgroundMusicState(
+            playing: playing,
+            effectiveVolume: effectiveVolume,
+            onOpenAirSpeaker: onOpenAirSpeaker
+        )
+        let changed = (isOpenAirBackgroundMusicActive != openAirMusic)
+        isOpenAirBackgroundMusicActive = openAirMusic
+        guard changed, phase.isActiveSession, sessionUpdateSent else { return }
+        let targetVAD = effectiveServerVADThreshold()
+        if let last = lastSyncedServerVADThreshold, abs(last - targetVAD) < 0.01 {
+            return
+        }
+        sendSessionUpdate(flavor: protocolFlavor, epoch: connectionEpoch)
+    }
+
+    private func effectiveServerVADThreshold() -> Double {
+        if isOpenAirBackgroundMusicActive {
+            return max(config.vadThreshold, 0.58)
+        }
+        return config.vadThreshold
     }
 
     private func handleConnectionDropped(error: Error, epoch: Int) {
@@ -3285,7 +3563,10 @@ final class RealtimeVoiceManager: ObservableObject {
         SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
         SpeakerVerificationManager.shared.realtimeGate.onSpeechCandidateDetected = nil
         SpeakerVerificationManager.shared.realtimeGate.setBackgroundMusicCoexistence(active: false, onBuiltInSpeaker: false)
+        MusicPlayerManager.shared.setVoiceMusicEchoProbeDuck(false)
         MusicPlayerManager.shared.setVoiceSpeechDeepDuck(false)
+        isOpenAirBackgroundMusicActive = false
+        lastSyncedServerVADThreshold = nil
         isResponseInProgress = false
         activeResponseId = nil
         awaitingCancelAck = false
@@ -3420,8 +3701,7 @@ final class RealtimeVoiceManager: ObservableObject {
         audioPipeline.interruptPlayback()
         isAudioPlaying = false
         SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
-        SpeakerVerificationManager.shared.realtimeGate.onSpeechCandidateDetected = nil
-        SpeakerVerificationManager.shared.realtimeGate.setBackgroundMusicCoexistence(active: false, onBuiltInSpeaker: false)
+        MusicPlayerManager.shared.setVoiceMusicEchoProbeDuck(false)
         MusicPlayerManager.shared.setVoiceSpeechDeepDuck(false)
         archiveActiveAssistantCaptionText()
         activeAssistantCaptionId = nil
@@ -3795,6 +4075,18 @@ final class RealtimeVoiceManager: ObservableObject {
         return minCoverage >= 0.50 && lengthRatio <= 1.85
     }
 
+    /// 识别公放背景音乐期间云端 ASR 常见的单/双字回声幻觉叹词（如“嗯/呃/啊/哦”），防止未开口时持续触发误识别
+    private static func isLikelyMusicEchoFillerTranscript(_ text: String) -> Bool {
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        let clean = text.trimmingCharacters(in: trimChars).lowercased()
+        guard !clean.isEmpty, clean.count <= 4 else { return false }
+        let hallucinationFillers: Set<String> = [
+            "嗯", "嗯嗯", "嗯哼", "呃", "呃呃", "啊", "啊啊", "哦", "哦哦", "唔", "额", "呵",
+            "hm", "hmm", "hmmm", "uh", "uhh", "um", "umm", "mhm", "ah", "oh", "eh"
+        ]
+        return hallucinationFillers.contains(clean)
+    }
+
     /// 识别服务端转写是否与 AI 刚播报过的原话高度重合（兜底拦住外接蓝牙音箱等极端扬声器回声复读循环）
     private static func isLikelySelfEchoTranscript(
         _ userText: String,
@@ -4014,12 +4306,16 @@ final class RealtimeVoiceManager: ObservableObject {
                 let activeAssistText: String? = activeAssistantCaptionId.flatMap { id in
                     captions.first(where: { $0.id == id })?.text
                 }
-                if Self.isLikelySelfEchoTranscript(
+                let isMusicFillerHallucination = isOpenAirBackgroundMusicActive
+                    && pendingAgentDispatch == nil
+                    && Self.isLikelyMusicEchoFillerTranscript(tr)
+                    && audioPipeline.recentMicPeakRawRMS(within: 3.0) < 0.045
+                if isMusicFillerHallucination || Self.isLikelySelfEchoTranscript(
                     tr,
                     recentAssistant: recentAssistantSpokenTexts,
                     activeAssistantText: activeAssistText
                 ) {
-                    // 兜底熔断：拦截与 AI 刚播报原话高度重合的自激回声转写（含外接音箱场景），绝不写入用户字幕或触发“复读机”循环
+                    // 兜底熔断：拦截与 AI 刚播报原话重合的自激回声，以及公放背景音乐期间无清晰人声能量支撑的孤立“嗯/呃/啊”幻觉转写
                     sendJSON(["type": "input_audio_buffer.clear"])
                     suppressEchoResponseUntil = Date().addingTimeInterval(1.8)
                     if isResponseInProgress && !isAudioPlaying {
@@ -4033,7 +4329,7 @@ final class RealtimeVoiceManager: ObservableObject {
                         scheduleCancelResponseFallback(cancelledRid: cancelledRid, epoch: epoch, delayNs: 800_000_000)
                         suppressEchoResponseUntil = nil
                     }
-                    if Date().timeIntervalSince(lastEchoInterceptNoticeAt) >= 4.0 {
+                    if !isMusicFillerHallucination, Date().timeIntervalSince(lastEchoInterceptNoticeAt) >= 4.0 {
                         lastEchoInterceptNoticeAt = Date()
                         appendCaption(role: .system, text: "已拦截扬声器回声")
                     }
@@ -4222,9 +4518,11 @@ final class RealtimeVoiceManager: ObservableObject {
         guard connectionEpoch == epoch else { return }
         let rate = config.effectiveSampleRate
         let instructions = buildSystemInstructions()
+        let effectiveVAD = effectiveServerVADThreshold()
+        lastSyncedServerVADThreshold = effectiveVAD
         let turnDetection: [String: Any] = [
             "type": "server_vad",
-            "threshold": config.vadThreshold,
+            "threshold": effectiveVAD,
             "silence_duration_ms": config.silenceDurationMs,
             "prefix_padding_ms": 300
         ]

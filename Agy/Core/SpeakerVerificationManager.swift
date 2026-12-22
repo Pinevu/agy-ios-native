@@ -1298,7 +1298,7 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 let sorted = recentEnergyWindow.sorted()
                 let p15 = sorted[max(0, (sorted.count * 15) / 100)]
                 let p25 = sorted[max(0, (sorted.count * 25) / 100)]
-                let p30 = sorted[max(0, (sorted.count * 30) / 100)]
+                let p65 = sorted[max(0, (sorted.count * 65) / 100)]
                 let p85 = sorted[min(sorted.count - 1, (sorted.count * 85) / 100)]
                 if p85 <= (p15 * 1.28 + 0.0012) && p25 < 0.08 {
                     isStationaryNoise = true
@@ -1307,14 +1307,14 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         idleNoiseFloorLevel = idleNoiseFloorLevel * 0.88 + p25 * 0.12
                     }
                 }
-                // 外放背景音乐存在节奏起伏，无法命中严格平坦稳态窗；用 30 分位独立追踪背景乐漏音基底，避免锁死 .blockedOther
+                // 外放背景音乐存在强弱节拍起伏，使用 65 分位追踪主旋律/鼓点漏音基底，避免音乐波峰频繁冲破门槛误触发识别
                 if musicOnSpeaker && state != .verifiedPass {
-                    let targetMusicFloor = max(0.003, min(0.085, p30))
-                    let alpha: Float = targetMusicFloor < musicNoiseFloorLevel ? 0.25 : 0.12
+                    let targetMusicFloor = max(0.005, min(0.11, p65))
+                    let alpha: Float = targetMusicFloor < musicNoiseFloorLevel ? 0.18 : 0.22
                     musicNoiseFloorLevel = musicNoiseFloorLevel * (1.0 - alpha) + targetMusicFloor * alpha
                 }
-            } else if musicOnSpeaker && state != .verifiedPass && gateLevel < musicNoiseFloorLevel * 1.4 {
-                musicNoiseFloorLevel = max(0.003, min(0.085, musicNoiseFloorLevel * 0.85 + gateLevel * 0.15))
+            } else if musicOnSpeaker && state != .verifiedPass && gateLevel < musicNoiseFloorLevel * 1.6 {
+                musicNoiseFloorLevel = max(0.005, min(0.11, musicNoiseFloorLevel * 0.82 + gateLevel * 0.18))
             }
 
             if state == .gatedIdle {
@@ -1328,10 +1328,10 @@ final class SpeakerVerificationGate: @unchecked Sendable {
             idleNoiseFloorLevel = max(0.0015, min(0.05, idleNoiseFloorLevel))
         }
 
-        let musicOnsetFloor: Float = musicOnSpeaker ? min(0.11, musicNoiseFloorLevel * 1.32 + 0.0035) : 0
-        let musicSustainFloor: Float = musicOnSpeaker ? min(0.085, musicNoiseFloorLevel * 1.12 + 0.0018) : 0
-        let adaptiveIdleOnset = min(0.13, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.45 + 0.002, musicOnsetFloor))
-        let adaptiveIdleSustain = min(0.095, max(sustainNormThreshold, idleNoiseFloorLevel * 1.15 + 0.001, musicSustainFloor))
+        let musicOnsetFloor: Float = musicOnSpeaker ? min(0.16, musicNoiseFloorLevel * 1.65 + 0.008) : 0
+        let musicSustainFloor: Float = musicOnSpeaker ? min(0.11, musicNoiseFloorLevel * 1.28 + 0.004) : 0
+        let adaptiveIdleOnset = min(0.16, max(onsetNormThresholdIdle, idleNoiseFloorLevel * 1.45 + 0.002, musicOnsetFloor))
+        let adaptiveIdleSustain = min(0.11, max(sustainNormThreshold, idleNoiseFloorLevel * 1.15 + 0.001, musicSustainFloor))
 
         // AI 播报期间按扬声器实时响度适度抬高起振门槛，拦截扬声器回声同时保留清晰机主打断
         let onsetThresh: Float = aiSpeaking
@@ -1399,12 +1399,12 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 appendToSpeechWindow(samples16kNow)
             }
 
-            // 推理超时降级保护（> 450ms 未返回）：非播报态立即 Fail-Open 放行，绝不卡死或吞掉机主发言
+            // 推理超时降级保护（> 650ms 未返回）：非播报且无公放音乐时 Fail-Open 放行；AI 播报或公放音乐时 Fail-Closed 拦截防音乐误放
             if isInferenceInFlight && inferenceDispatchedAt > 0 && (now - inferenceDispatchedAt) >= inferenceTimeoutSeconds {
                 sessionGeneration &+= 1
                 isInferenceInFlight = false
                 inferenceDispatchedAt = 0
-                if !aiSpeaking {
+                if !aiSpeaking && !musicOnSpeaker {
                     state = .verifiedPass
                     chunksSinceLastVerify = 0
                     pendingUtteranceEnded = false
@@ -1428,11 +1428,11 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                 pendingUtteranceEnded = false
             } else {
                 trailingSilenceChunks += 1
-                // 短句说完（静音达 180ms）：立即安排终判或宽限期极短词快速放行；绝不在推理在途时误丢整句
+                // 短句说完（静音达 180ms）：立即安排终判或宽限期极短词快速放行；公放音乐态禁用免检短词放行，防止鼓点/哼鸣漏出“嗯”
                 if trailingSilenceChunks >= 6 {
                     pendingUtteranceEnded = true
                     if !isInferenceInFlight {
-                        if withinGrace && !aiSpeaking && speechWindow16k.count >= 1800 && speechWindow16k.count < 2800 {
+                        if withinGrace && !aiSpeaking && !musicOnSpeaker && speechWindow16k.count >= 1800 && speechWindow16k.count < 2800 {
                             // 宽限期内极短确认词（约 110~175ms，如“对/好/嗯”），直接放行
                             lastVerifiedTime = now
                             state = .verifiedPass
@@ -1738,12 +1738,17 @@ final class SpeakerVerificationGate: @unchecked Sendable {
                         )
                     }
                 } else {
-                    self.state = .verifiedPass
-                    self.pendingUtteranceEnded = false
-                    self.readyBurstChunks = self.pendingChunks
-                    self.readyBurstNormLevel = normLevel
-                    self.pendingChunks.removeAll(keepingCapacity: true)
-                    shouldWakeup = !self.readyBurstChunks.isEmpty
+                    // 纯音乐/低频噪声或无效短帧无法提取声纹时，播报态或公放音乐态严禁 Fail-Open 放行
+                    if duringPlayback || musicCoexistence {
+                        self.resetTurnLocked()
+                    } else {
+                        self.state = .verifiedPass
+                        self.pendingUtteranceEnded = false
+                        self.readyBurstChunks = self.pendingChunks
+                        self.readyBurstNormLevel = normLevel
+                        self.pendingChunks.removeAll(keepingCapacity: true)
+                        shouldWakeup = !self.readyBurstChunks.isEmpty
+                    }
                 }
 
             case .periodicPassRecheck:

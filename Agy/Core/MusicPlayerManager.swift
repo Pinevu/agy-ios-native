@@ -157,43 +157,64 @@ final class MusicPlayerManager: ObservableObject {
     private var coexistenceNudgeTask: Task<Void, Never>?
     private var speechDeepDuckReleaseTask: Task<Void, Never>?
     private var isDeepDuckedForSpeech: Bool = false
+    private var isEchoProbeDucked: Bool = false
+    private var isForegroundCoexistenceVolume: Bool = false
     private var currentVoiceUsesBuiltInSpeaker: Bool = true
-    private static let speechDeepDuckVolume: Float = 0.015
+    private static let speechDeepDuckVolume: Float = 0.005
     private static let foregroundCoexistenceVolume: Float = 0.45
 
     /// 区分外放免提与耳机/蓝牙的声学混音曲线：
     /// - 耳机/AirPods 无扬声器串麦，直接采用用户设定的全额 voiceBGMVolume；
-    /// - 外放免提下扬声器距麦克风仅 ~10cm，施加柔和感知曲线防止背景乐盖过远场人声，同时说话瞬间会再深压至 0.015。
+    /// - 外放免提/车载公放下扬声器声学回流极强，施加保守感知曲线压低漏音基底，开口/探测瞬间再深压至 0.005（-46 dB）。
     private func effectiveCoexistenceVolume(foreground: Bool = false) -> Float {
         if foreground {
-            return currentVoiceUsesBuiltInSpeaker ? min(0.22, Self.foregroundCoexistenceVolume * 0.5) : Self.foregroundCoexistenceVolume
+            return currentVoiceUsesBuiltInSpeaker
+                ? max(0.025, min(0.14, voiceBGMVolume * 0.40))
+                : Self.foregroundCoexistenceVolume
         }
         guard currentVoiceUsesBuiltInSpeaker else {
             return voiceBGMVolume
         }
-        return max(0.035, min(voiceBGMVolume, powf(voiceBGMVolume, 1.55) * 0.72))
+        return max(0.025, min(0.14, powf(voiceBGMVolume, 1.65) * 0.48))
     }
 
-    private func applyCoexistenceVolume(immediate: Bool = true) {
-        guard let p = player else { return }
-        if !isDuckedForVoice || activeVoiceSources.isEmpty {
-            p.volume = 1.0
+    private func applyCoexistenceVolume(immediate: Bool = true, foreground: Bool? = nil) {
+        if let fg = foreground {
+            isForegroundCoexistenceVolume = fg
+        }
+        guard let p = player else {
+            syncSpeakerGateMusicState()
             return
         }
-        if isDeepDuckedForSpeech && currentVoiceUsesBuiltInSpeaker {
+        if !isDuckedForVoice || activeVoiceSources.isEmpty {
+            isForegroundCoexistenceVolume = false
+            p.volume = 1.0
+            syncSpeakerGateMusicState()
+            return
+        }
+        if (isDeepDuckedForSpeech || isEchoProbeDucked) && currentVoiceUsesBuiltInSpeaker {
             p.volume = Self.speechDeepDuckVolume
         } else {
-            p.volume = effectiveCoexistenceVolume(foreground: false)
+            p.volume = effectiveCoexistenceVolume(foreground: isForegroundCoexistenceVolume)
         }
         _ = immediate
+        syncSpeakerGateMusicState()
     }
 
-    /// 同步通知端侧声纹门禁当前是否存在外放共存背景音乐
+    /// 同步通知端侧声纹门禁与实时语音音频管线当前是否存在外放共存背景音乐及其真实输出音量
     private func syncSpeakerGateMusicState() {
         let playingInVoice = (isPlaying || isBuffering) && isDuckedForVoice && !activeVoiceSources.isEmpty
+        let appliedVol: Float = playingInVoice
+            ? (player?.volume ?? effectiveCoexistenceVolume(foreground: isForegroundCoexistenceVolume))
+            : 0
         SpeakerVerificationManager.shared.realtimeGate.setBackgroundMusicCoexistence(
             active: playingInVoice,
             onBuiltInSpeaker: currentVoiceUsesBuiltInSpeaker
+        )
+        RealtimeVoiceManager.shared.updateBackgroundMusicPlaybackState(
+            playing: playingInVoice,
+            effectiveVolume: appliedVol,
+            onOpenAirSpeaker: currentVoiceUsesBuiltInSpeaker
         )
     }
 
@@ -204,14 +225,52 @@ final class MusicPlayerManager: ObservableObject {
             speechDeepDuckReleaseTask?.cancel()
             speechDeepDuckReleaseTask = nil
             isDeepDuckedForSpeech = false
+            isEchoProbeDucked = false
         }
         if isDuckedForVoice && !activeVoiceSources.isEmpty {
             applyCoexistenceVolume(immediate: true)
+        } else {
+            syncSpeakerGateMusicState()
         }
-        syncSpeakerGateMusicState()
     }
 
-    /// 开口即深压、说完缓回升：外放共存态下用户开口或 AI 播报时瞬时将背景乐压低至 0.015（-36 dB），
+    /// 端侧音乐回声门控瞬时探测压音（Duck-Probe）：
+    /// - 收到公放突增声响时立刻压低至 0.005（-46 dB）供麦克风端在 90~120ms 内证伪是否为扬声器音乐回声；
+    /// - 证伪后快速平滑回升（~240ms），若确认为真人开口则无缝衔接到讲话深压态。
+    func setVoiceMusicEchoProbeDuck(_ active: Bool) {
+        guard currentVoiceUsesBuiltInSpeaker, isDuckedForVoice, !activeVoiceSources.isEmpty else {
+            isEchoProbeDucked = false
+            return
+        }
+        if active {
+            speechDeepDuckReleaseTask?.cancel()
+            speechDeepDuckReleaseTask = nil
+            isEchoProbeDucked = true
+            player?.volume = Self.speechDeepDuckVolume
+        } else {
+            guard isEchoProbeDucked else { return }
+            isEchoProbeDucked = false
+            guard !isDeepDuckedForSpeech else { return }
+            speechDeepDuckReleaseTask?.cancel()
+            speechDeepDuckReleaseTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard let self, !Task.isCancelled, !self.isEchoProbeDucked, !self.isDeepDuckedForSpeech else { return }
+                guard self.isDuckedForVoice, !self.activeVoiceSources.isEmpty, let p = self.player else { return }
+                let startVol = p.volume
+                let targetVol = self.effectiveCoexistenceVolume(foreground: self.isForegroundCoexistenceVolume)
+                let steps = 4
+                for i in 1...steps {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    guard !Task.isCancelled, !self.isEchoProbeDucked, !self.isDeepDuckedForSpeech, self.isDuckedForVoice else { return }
+                    let frac = Float(i) / Float(steps)
+                    p.volume = startVol + (targetVol - startVol) * frac
+                }
+                self.syncSpeakerGateMusicState()
+            }
+        }
+    }
+
+    /// 开口即深压、说完缓回升：外放共存态下用户开口或 AI 播报时瞬时将背景乐压低至 0.005（-46 dB），
     /// 让 0.30~0.65s 声纹提取窗口与远场拾音拿到近乎纯净的人声，说完 1.1s 后平滑回升。
     func setVoiceSpeechDeepDuck(_ active: Bool) {
         guard currentVoiceUsesBuiltInSpeaker, isDuckedForVoice, !activeVoiceSources.isEmpty else {
@@ -234,16 +293,18 @@ final class MusicPlayerManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: 1_100_000_000)
                 guard let self, !Task.isCancelled else { return }
                 self.isDeepDuckedForSpeech = false
+                guard !self.isEchoProbeDucked else { return }
                 guard self.isDuckedForVoice, !self.activeVoiceSources.isEmpty, let p = self.player else { return }
                 let startVol = p.volume
-                let targetVol = self.effectiveCoexistenceVolume(foreground: false)
+                let targetVol = self.effectiveCoexistenceVolume(foreground: self.isForegroundCoexistenceVolume)
                 let steps = 6
                 for i in 1...steps {
                     try? await Task.sleep(nanoseconds: 60_000_000)
-                    guard !Task.isCancelled, !self.isDeepDuckedForSpeech, self.isDuckedForVoice else { return }
+                    guard !Task.isCancelled, !self.isDeepDuckedForSpeech, !self.isEchoProbeDucked, self.isDuckedForVoice else { return }
                     let frac = Float(i) / Float(steps)
                     p.volume = startVol + (targetVol - startVol) * frac
                 }
+                self.syncSpeakerGateMusicState()
             }
         }
     }
@@ -1023,12 +1084,13 @@ final class MusicPlayerManager: ObservableObject {
             // 先停掉可能残留的朗读再激活音乐会话，避免 stopSpeaking() 反向 deactivate 刚开启的 .playback 会话
             SpeechManager.shared.stopSpeaking(deactivateAudioSession: false)
             configurePlaybackAudioSession()
-            player?.volume = 1.0
             isDuckedForVoice = false
+            isForegroundCoexistenceVolume = false
+            player?.volume = 1.0
         } else {
-            // 实时语音或录音进行中：不覆盖 .playAndRecord 会话，直接以共存音量混音播放
-            player?.volume = Self.foregroundCoexistenceVolume
+            // 实时语音或录音进行中：不覆盖 .playAndRecord 会话，直接按声学曲线以安全共存音量混音播放
             isDuckedForVoice = true
+            applyCoexistenceVolume(immediate: true, foreground: true)
         }
         if duration > 0 && currentTime >= max(0, duration - 0.5) {
             seek(to: 0)
@@ -1036,6 +1098,7 @@ final class MusicPlayerManager: ObservableObject {
         player?.play()
         isPlaying = true
         playbackError = nil
+        syncSpeakerGateMusicState()
         updateNowPlayingPlaybackState()
     }
 
@@ -1144,6 +1207,8 @@ final class MusicPlayerManager: ObservableObject {
             speechDeepDuckReleaseTask?.cancel()
             speechDeepDuckReleaseTask = nil
             isDeepDuckedForSpeech = false
+            isEchoProbeDucked = false
+            isForegroundCoexistenceVolume = false
             isDuckedForVoice = false
             voiceSuspensionSnapshot = nil
             isSuspendedByVoice = false
@@ -1188,11 +1253,11 @@ final class MusicPlayerManager: ObservableObject {
             return
         }
 
-        // 实时语音仍在最小化运行：切回播放器直接以共存模式恢复进度播放，不再阻断或要求手动点击
+        // 实时语音仍在最小化运行：切回播放器直接以安全共存声学曲线恢复进度播放，不再阻断或放开外放音量炸麦
         if isSuspendedByVoice, let snapshot = voiceSuspensionSnapshot, snapshot.wasPlaying {
             resumeInCoexistenceIfNeeded(targetVolume: Self.foregroundCoexistenceVolume, preferredPosition: snapshot.position)
         } else if isDuckedForVoice {
-            player?.volume = Self.foregroundCoexistenceVolume
+            applyCoexistenceVolume(immediate: true, foreground: true)
         }
     }
 
@@ -1258,13 +1323,15 @@ final class MusicPlayerManager: ObservableObject {
         if player == nil {
             startPlayingCurrentTrack()
         }
-        player?.volume = targetVolume
+        let isForegroundTarget = targetVolume >= Self.foregroundCoexistenceVolume - 0.01
+        applyCoexistenceVolume(immediate: true, foreground: isForegroundTarget)
         if targetPos > 0.5 && abs(currentTime - targetPos) > 0.5 {
             seek(to: targetPos)
         }
         player?.play()
         isPlaying = true
         playbackError = nil
+        syncSpeakerGateMusicState()
         updateNowPlayingPlaybackState()
     }
 
@@ -1543,9 +1610,13 @@ final class MusicPlayerManager: ObservableObject {
 
         let avPlayer = AVPlayer(playerItem: item)
         avPlayer.automaticallyWaitsToMinimizeStalling = true
-        avPlayer.volume = micActive ? effectiveCoexistenceVolume(foreground: false) : 1.0
         self.player = avPlayer
-        syncSpeakerGateMusicState()
+        if micActive {
+            applyCoexistenceVolume(immediate: true)
+        } else {
+            avPlayer.volume = 1.0
+            syncSpeakerGateMusicState()
+        }
 
         itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
             Task { @MainActor [weak self] in
@@ -1577,13 +1648,16 @@ final class MusicPlayerManager: ObservableObject {
                 switch p.timeControlStatus {
                 case .waitingToPlayAtSpecifiedRate:
                     self.isBuffering = true
+                    self.syncSpeakerGateMusicState()
                 case .playing:
                     self.isBuffering = false
                     self.isPlaying = true
+                    self.syncSpeakerGateMusicState()
                     self.updateNowPlayingPlaybackState()
                 case .paused:
                     self.isBuffering = false
                     self.isPlaying = false
+                    self.syncSpeakerGateMusicState()
                     self.updateNowPlayingPlaybackState()
                 @unknown default:
                     break
@@ -1983,7 +2057,11 @@ final class MusicPlayerManager: ObservableObject {
             let clamped = Float(max(0.05, min(0.85, v)))
             voiceBGMVolume = clamped
             if isPlaying || isDuckedForVoice {
-                player?.volume = isAnyMicVoiceActive() ? clamped : min(1.0, clamped)
+                if isAnyMicVoiceActive() {
+                    applyCoexistenceVolume(immediate: true)
+                } else {
+                    player?.volume = min(1.0, clamped)
+                }
             }
         } else if let dir = volumeDirection?.lowercased() {
             if dir.contains("up") || dir.contains("loud") || dir.contains("大") || dir.contains("高") {
@@ -2083,7 +2161,7 @@ final class MusicPlayerManager: ObservableObject {
             nextTrack(userInitiated: true)
             if keepVoice {
                 isDuckedForVoice = true
-                player?.volume = voiceBGMVolume
+                applyCoexistenceVolume(immediate: true)
             }
             return trackPayload(action: "next", keepVoice: keepVoice)
 
@@ -2094,7 +2172,7 @@ final class MusicPlayerManager: ObservableObject {
             previousTrack()
             if keepVoice {
                 isDuckedForVoice = true
-                player?.volume = voiceBGMVolume
+                applyCoexistenceVolume(immediate: true)
             }
             return trackPayload(action: "previous", keepVoice: keepVoice)
 
