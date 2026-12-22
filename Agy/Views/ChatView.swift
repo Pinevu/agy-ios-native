@@ -1523,78 +1523,88 @@ struct ChatView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(PressableButtonStyle())
+            .fixedSize()
+            .layoutPriority(2)
             .accessibilityLabel(isTwoColumn ? (isSidebarVisible ? "收起侧栏" : "展开侧栏") : "打开侧栏")
 
-            Spacer(minLength: 4)
+            // 中央：等高 36pt 模型选择胶囊，自动居中并在窄屏/运行态下优雅收缩，绝不挤压右侧工具与运行徽章
+            HStack {
+                Spacer(minLength: 0)
+                Button { showModelPicker = true } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(state.isCurrentTaskRunning ? appearance.accent : AgyTheme.mint)
+                            .frame(width: 6.5, height: 6.5)
+                            .fixedSize()
 
-            // 中央：等高 36pt 模型选择胶囊，优先分配宽度并平滑微缩避免长模型名生硬截断
-            Button { showModelPicker = true } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(state.isCurrentTaskRunning ? appearance.accent : AgyTheme.mint)
-                        .frame(width: 6.5, height: 6.5)
+                        Text(state.currentModelName)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(AgyTheme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .minimumScaleFactor(0.86)
+                            .allowsTightening(true)
 
-                    Text(state.currentModelName)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(AgyTheme.textPrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.84)
-                        .allowsTightening(true)
+                        if state.agentMode == "plan" {
+                            Text("Plan")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.indigo.opacity(0.14), in: Capsule())
+                                .fixedSize()
+                        }
+                        if let eff = state.effortDisplayBadge {
+                            Text(eff)
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(AgyTheme.textSecondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(AgyTheme.surfacePill, in: Capsule())
+                                .fixedSize()
+                        }
 
-                    if state.agentMode == "plan" {
-                        Text("Plan")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.indigo)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Color.indigo.opacity(0.14), in: Capsule())
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(AgyTheme.textTertiary)
+                            .fixedSize()
                     }
-                    if let eff = state.effortDisplayBadge {
-                        Text(eff)
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(AgyTheme.textSecondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(AgyTheme.surfacePill, in: Capsule())
-                    }
-
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(AgyTheme.textTertiary)
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+                    .background(AgyTheme.surface, in: Capsule())
+                    .overlay(
+                        Capsule().stroke(AgyTheme.hairline, lineWidth: 0.75)
+                    )
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 36)
-                .background(AgyTheme.surface, in: Capsule())
-                .overlay(
-                    Capsule().stroke(AgyTheme.hairline, lineWidth: 0.75)
-                )
+                .buttonStyle(PressableButtonStyle())
+                Spacer(minLength: 0)
             }
-            .buttonStyle(PressableButtonStyle())
-            .layoutPriority(1)
+            .frame(maxWidth: .infinity)
+            .layoutPriority(0)
 
-            Spacer(minLength: 4)
-
-            // 右侧：运行态微胶囊 + 统一 36pt 工具组合胶囊（更多 | 新对话）
-            HStack(spacing: 6) {
+            // 右侧：运行态微胶囊 + 统一 36pt 工具组合胶囊（更多 | 新对话），高优先级锁宽防挤压截断
+            HStack(spacing: 7) {
                 if state.runningCount > 0 {
                     Button {
                         showRunningList = true
                     } label: {
-                        HStack(spacing: 4.5) {
+                        HStack(spacing: 5) {
                             Circle()
                                 .fill(appearance.accent)
                                 .frame(width: 6.5, height: 6.5)
                             Text("\(state.runningCount)")
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundStyle(appearance.accent)
+                                .fixedSize()
                         }
                         .padding(.horizontal, 10)
-                        .frame(height: 36)
+                        .frame(minWidth: 42, height: 36)
                         .background(appearance.accent.opacity(0.12), in: Capsule())
                         .overlay(Capsule().stroke(appearance.accent.opacity(0.32), lineWidth: 0.75))
                     }
                     .buttonStyle(PressableButtonStyle())
+                    .fixedSize()
                     .accessibilityLabel("查看运行中任务")
                 }
 
@@ -1696,7 +1706,10 @@ struct ChatView: View {
                 .overlay(
                     Capsule().stroke(AgyTheme.hairline, lineWidth: 0.75)
                 )
+                .fixedSize()
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(2)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
@@ -4010,15 +4023,7 @@ private struct ChatMessageListSection: View {
         VStack(spacing: 18) {
             Spacer(minLength: 52)
 
-            Image("AppLogo")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 60, height: 60)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(AgyTheme.hairlineStrong, lineWidth: 0.85)
-                )
+            AgyBrandMark(size: 48, style: .plain)
 
             VStack(spacing: 5) {
                 Text("有什么可以帮你的？")

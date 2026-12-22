@@ -12,15 +12,7 @@ struct AppLockOverlay: View {
         ZStack {
             AgyTheme.canvas.ignoresSafeArea()
             VStack(spacing: 20) {
-                Image("AppLogo")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 72, height: 72)
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(AgyTheme.hairlineStrong, lineWidth: 0.85)
-                    )
+                AgyBrandMark(size: 68, style: .badge)
 
                 Text(privacyShieldOnly ? "Antigravity 隐私保护中" : "Antigravity 已锁定")
                     .font(.system(size: 20, weight: .bold))

@@ -196,17 +196,22 @@ private struct DrawerSessionRowView: View, Equatable {
                             .font(.system(size: 18))
                             .foregroundStyle(isSelected ? accent : AgyTheme.textTertiary)
                     } else if isRunning {
-                        Circle()
-                            .fill(AgyTheme.emberCoral)
-                            .frame(width: 7, height: 7)
+                        ZStack {
+                            Circle()
+                                .fill(AgyTheme.emberCoral.opacity(0.18))
+                                .frame(width: 11, height: 11)
+                            Circle()
+                                .fill(AgyTheme.emberCoral)
+                                .frame(width: 6, height: 6)
+                        }
                     } else if isUnread {
                         Circle()
                             .fill(accent)
-                            .frame(width: 7, height: 7)
+                            .frame(width: 6.5, height: 6.5)
                     } else if let hex = groupColorHex {
                         Circle()
                             .fill(Color(agyHex: hex))
-                            .frame(width: 7, height: 7)
+                            .frame(width: 6.5, height: 6.5)
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -268,7 +273,7 @@ private struct DrawerSessionRowView: View, Equatable {
                 .accessibilityLabel("使用实时语音续聊此会话")
             }
         }
-        .padding(.leading, isCurrent ? 14 : 12)
+        .padding(.leading, 12)
         .padding(.trailing, 11)
         .frame(minHeight: 46)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -278,16 +283,8 @@ private struct DrawerSessionRowView: View, Equatable {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(isCurrent ? AgyTheme.hairline : Color.clear, lineWidth: 0.75)
+                .stroke(isCurrent ? accent.opacity(0.24) : Color.clear, lineWidth: 0.8)
         )
-        .overlay(alignment: .leading) {
-            if isCurrent {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(accent)
-                    .frame(width: 3, height: 24)
-                    .padding(.leading, 3)
-            }
-        }
         .padding(.horizontal, 10)
         .padding(.vertical, 1.5)
     }
@@ -693,16 +690,8 @@ struct DrawerView: View {
 
     private var header: some View {
         VStack(spacing: 0) {
-            HStack(spacing: isSidebarEmbedded ? 8 : 10) {
-                Image("AppLogo")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 26, height: 26)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .stroke(AgyTheme.hairlineStrong, lineWidth: 0.6)
-                    )
+            HStack(spacing: 8) {
+                AgyBrandMark(size: isSidebarEmbedded ? 21 : 22, style: .plain)
 
                 Text("Antigravity")
                     .font(.system(size: isSidebarEmbedded ? 18.5 : 20, weight: .bold))
@@ -1212,20 +1201,13 @@ struct DrawerView: View {
                     }
                 } label: {
                     HStack(spacing: 10) {
-                        ZStack(alignment: .bottomTrailing) {
-                            Image("AppLogo")
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 36, height: 36)
-                                .clipShape(Circle())
-                                .overlay(Circle().stroke(AgyTheme.hairlineStrong, lineWidth: 0.7))
-                            if state.activeAccount != nil {
-                                Circle()
-                                    .fill(AgyTheme.mint)
-                                    .frame(width: 9, height: 9)
-                                    .overlay(Circle().stroke(isSidebarEmbedded ? AgyTheme.sidebarCanvas : AgyTheme.canvas, lineWidth: 1.6))
-                            }
-                        }
+                        AgyAccountAvatar(
+                            label: acctTitle,
+                            accent: appearance.accent,
+                            size: 36,
+                            showOnlineDot: state.activeAccount != nil,
+                            dotBorderColor: isSidebarEmbedded ? AgyTheme.sidebarCanvas : AgyTheme.canvas
+                        )
 
                         VStack(alignment: .leading, spacing: 1.5) {
                             HStack(spacing: 4) {

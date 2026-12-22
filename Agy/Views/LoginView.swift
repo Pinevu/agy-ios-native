@@ -16,16 +16,8 @@ struct LoginView: View {
                 VStack(spacing: 0) {
                     Spacer(minLength: 64)
 
-                    // 极简 Stitch 徽标框（零模糊光晕与重阴影）
-                    Image("AppLogo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 66, height: 66)
-                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .stroke(AgyTheme.hairlineStrong, lineWidth: 0.9)
-                        )
+                    // 极简 Stitch 透明底品牌徽标（充裕留白 + 细线轮廓）
+                    AgyBrandMark(size: 64, style: .badge)
                         .padding(.bottom, 16)
 
                     Text("Antigravity")

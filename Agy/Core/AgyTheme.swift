@@ -124,3 +124,87 @@ struct AsymmetricRoundedRectangle: Shape {
         return p
     }
 }
+
+/// 统一透明底品牌标识（支持无框通透 `.plain` 与充裕留白 `.badge` 两种形态，彻底消除白底灰框割裂感）
+struct AgyBrandMark: View {
+    enum Style {
+        case plain
+        case badge
+    }
+
+    var size: CGFloat
+    var style: Style = .plain
+
+    var body: some View {
+        switch style {
+        case .plain:
+            Image("AppLogo")
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: size, height: size)
+        case .badge:
+            let radius = max(8, (size * 0.27).rounded())
+            let inset = max(5, (size * 0.20).rounded())
+            ZStack {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(AgyTheme.surface)
+                Image("AppLogo")
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .padding(inset)
+            }
+            .frame(width: size, height: size)
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .stroke(AgyTheme.hairline, lineWidth: 0.75)
+            )
+        }
+    }
+}
+
+/// 极简用户账号首字母头像（与顶部品牌 Logo 清晰区分，不再把 AppLogo 硬裁进圆圈）
+struct AgyAccountAvatar: View {
+    let label: String
+    let accent: Color
+    var size: CGFloat = 36
+    var showOnlineDot: Bool = false
+    var dotBorderColor: Color = AgyTheme.canvas
+
+    private var initial: String? {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return nil }
+        return String(first).uppercased()
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            ZStack {
+                Circle()
+                    .fill(accent.opacity(0.14))
+                if let initial {
+                    Text(initial)
+                        .font(.system(size: (size * 0.44).rounded(), weight: .bold, design: .rounded))
+                        .foregroundStyle(accent)
+                } else {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: (size * 0.42).rounded(), weight: .semibold))
+                        .foregroundStyle(accent)
+                }
+            }
+            .frame(width: size, height: size)
+            .overlay(
+                Circle().stroke(accent.opacity(0.28), lineWidth: 0.75)
+            )
+
+            if showOnlineDot {
+                Circle()
+                    .fill(AgyTheme.mint)
+                    .frame(width: 8.5, height: 8.5)
+                    .overlay(Circle().stroke(dotBorderColor, lineWidth: 1.8))
+                    .offset(x: 0.5, y: 0.5)
+            }
+        }
+    }
+}

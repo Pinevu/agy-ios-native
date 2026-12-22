@@ -159,15 +159,7 @@ struct RootView: View {
 
     private var splash: some View {
         VStack(spacing: 16) {
-            Image("AppLogo")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 64, height: 64)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(AgyTheme.hairlineStrong, lineWidth: 0.8)
-                )
+            AgyBrandMark(size: 54, style: .plain)
             ProgressView()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

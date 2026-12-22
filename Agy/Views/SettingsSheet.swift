@@ -154,12 +154,7 @@ struct SettingsSheet: View {
                         showInstances = true
                     } label: {
                         HStack(spacing: 12) {
-                            Image("AppLogo")
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 40, height: 40)
-                                .clipShape(Circle())
-                                .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
+                            AgyBrandMark(size: 38, style: .badge)
 
                             VStack(alignment: .leading, spacing: 2.5) {
                                 HStack(spacing: 6) {
