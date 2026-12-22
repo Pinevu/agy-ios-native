@@ -1599,7 +1599,7 @@ struct ChatView: View {
                                 .fixedSize()
                         }
                         .padding(.horizontal, 10)
-                        .frame(minWidth: 42, height: 36)
+                        .frame(minWidth: 42, minHeight: 36, maxHeight: 36)
                         .background(appearance.accent.opacity(0.12), in: Capsule())
                         .overlay(Capsule().stroke(appearance.accent.opacity(0.32), lineWidth: 0.75))
                     }
