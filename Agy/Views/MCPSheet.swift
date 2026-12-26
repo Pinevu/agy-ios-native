@@ -26,7 +26,7 @@ struct MCPSheet: View {
         if embedded {
             mcpBody
         } else {
-            NavigationStack {
+            AgyNavStack {
                 mcpBody
             }
         }
@@ -456,7 +456,7 @@ private struct MCPFormSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 if let err = errorText {
                     Section {
@@ -773,7 +773,7 @@ private struct MCPJSONImportSheet: View {
     @State private var errorText: String?
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 if let err = errorText {
                     Section {
@@ -884,7 +884,7 @@ private struct MCPProbeSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Group {
                 if probing {
                     VStack(spacing: 12) {

@@ -47,7 +47,7 @@ struct ChatShareCardSheet: View {
     @State private var turns: [ShareTurn] = []
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             VStack(spacing: 0) {
                 if turns.isEmpty {
                     VStack(spacing: 10) {
@@ -288,9 +288,7 @@ struct ChatShareCardSheet: View {
         )
         .environment(\.colorScheme, darkPoster ? .dark : .light)
 
-        let renderer = ImageRenderer(content: cardView)
-        renderer.scale = 2.0
-        return renderer.uiImage
+        return AgyViewRenderer.renderImage(of: cardView, scale: 2.0, width: 390)
     }
 
     private func renderAndSaveToPhotos() {
@@ -429,7 +427,7 @@ private struct SharePosterView: View {
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(secondaryInk)
                     Spacer()
-                    Text(Date().formatted(date: .abbreviated, time: .shortened))
+                    Text(AgyDateFormat.shortDateTime(Date()))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(secondaryInk.opacity(0.85))
                 }

@@ -385,8 +385,8 @@ struct LiveVoiceOverlayView: View {
                     openLiveSettingsSafely()
                 }
             })
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+            .agyPresentationDetents([.medium, .large])
+            .agyDragIndicatorVisible()
         }
     }
 
@@ -1757,7 +1757,7 @@ private struct QuickLiveModelSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 Section {
                     HStack {
@@ -1867,7 +1867,7 @@ private struct QuickLiveModelSheet: View {
                     }
                 }
             }
-            .scrollDismissesKeyboard(.interactively)
+            .agyScrollDismissesKeyboardInteractively()
             .navigationTitle("切换语音模型")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1875,12 +1875,14 @@ private struct QuickLiveModelSheet: View {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("应用并重连") {
+                    Button {
                         live.config.model = selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
                         live.config.voice = selectedVoice.trimmingCharacters(in: .whitespacesAndNewlines)
                         onApplyAndReconnect()
+                    } label: {
+                        Text("应用并重连")
+                            .fontWeight(.semibold)
                     }
-                    .fontWeight(.semibold)
                     .disabled(selectedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
@@ -2059,8 +2061,8 @@ private struct LiveAudioRouteSheet: View {
             }
         }
         .background(Color(red: 0.08, green: 0.09, blue: 0.12).ignoresSafeArea())
-        .presentationDetents([.height(sheetHeight), .medium])
-        .presentationDragIndicator(.visible)
+        .agyPresentationDetents([.height(sheetHeight), .medium])
+        .agyDragIndicatorVisible()
         .onAppear {
             live.refreshAvailableAudioRoutes()
         }

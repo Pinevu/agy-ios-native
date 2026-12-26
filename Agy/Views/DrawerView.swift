@@ -580,7 +580,7 @@ struct DrawerView: View {
                     }
                     .padding(.bottom, 20)
                 }
-                .scrollDismissesKeyboard(.interactively)
+                .agyScrollDismissesKeyboardInteractively()
                 .refreshable {
                     async let s: Void = state.refreshSessions()
                     async let m: Void = state.syncSessionMeta()
@@ -647,8 +647,8 @@ struct DrawerView: View {
         }
         .sheet(isPresented: $showAccounts) {
             AccountsSheet(dismissOnSwitch: true)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                .agyPresentationDetents([.medium, .large])
+                .agyDragIndicatorVisible()
         }
         .sheet(isPresented: Binding(
             get: { exportURL != nil },
@@ -1384,7 +1384,7 @@ struct QuotaSheet: View {
         if embedded {
             quotaBody
         } else {
-            NavigationStack {
+            AgyNavStack {
                 quotaBody
             }
         }
@@ -1592,8 +1592,8 @@ struct QuotaSheet: View {
         }
         .sheet(isPresented: $showAccountSwitcher) {
             AccountsSheet(dismissOnSwitch: true)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                .agyPresentationDetents([.medium, .large])
+                .agyDragIndicatorVisible()
         }
         .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
             Task { await load(force: false) }

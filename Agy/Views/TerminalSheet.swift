@@ -83,7 +83,7 @@ struct TerminalSheet: View {
             if embedded {
                 terminalBody
             } else {
-                NavigationStack {
+                AgyNavStack {
                     terminalBody
                         .toolbar {
                             ToolbarItem(placement: .navigationBarLeading) {
@@ -291,7 +291,7 @@ struct TerminalSheet: View {
         .environment(\.colorScheme, .dark)
         .navigationTitle("VPS 远程终端")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .agyToolbarBackgroundVisible()
         .task {
             guard !initialized else { return }
             initialized = true

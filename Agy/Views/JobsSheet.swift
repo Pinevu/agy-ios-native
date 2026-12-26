@@ -21,7 +21,7 @@ struct JobsSheet: View {
         if embedded {
             jobsBody
         } else {
-            NavigationStack {
+            AgyNavStack {
                 jobsBody
             }
         }
@@ -234,7 +234,7 @@ struct JobEditorSheet: View {
     ]
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 Section("基本信息") {
                     TextField("任务名称，如：每日服务巡检", text: $name)

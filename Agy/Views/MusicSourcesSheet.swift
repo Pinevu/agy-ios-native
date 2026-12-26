@@ -15,7 +15,7 @@ struct MusicSourcesSheet: View {
     @State private var testResults: [String: (ok: Bool, text: String)] = [:]
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             List {
                 // MARK: YouTube Music 会员账号（完整全曲、播客、个性首页与个人曲库）
                 Section {
@@ -418,7 +418,7 @@ struct MusicServerEditorSheet: View {
     @State private var testResult: (ok: Bool, text: String)? = nil
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 Section {
                     Picker("服务器协议", selection: $kind) {
@@ -583,6 +583,7 @@ struct YTMConnectSheet: View {
     @State private var isConnecting: Bool = false
     @State private var showFileImporter: Bool = false
     @State private var statusBanner: (ok: Bool, text: String)? = nil
+    @State private var shareDesktopURL: URL? = nil
 
     private var desktopSetupURLString: String {
         let base = APIClient.shared.baseURLString
@@ -596,7 +597,7 @@ struct YTMConnectSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 // MARK: 推荐方案 — 电脑端 30 秒一次性绑定
                 Section {
@@ -664,7 +665,9 @@ struct YTMConnectSheet: View {
                             }
                             .buttonStyle(.plain)
 
-                            ShareLink(item: desktopSetupURL) {
+                            Button {
+                                shareDesktopURL = desktopSetupURL
+                            } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: "square.and.arrow.up")
                                     Text("转发到电脑")
@@ -803,6 +806,14 @@ struct YTMConnectSheet: View {
                 case .failure(let err):
                     statusBanner = (false, "选择文件失败：\(err.localizedDescription)")
                 }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { shareDesktopURL != nil },
+            set: { if !$0 { shareDesktopURL = nil } }
+        )) {
+            if let url = shareDesktopURL {
+                ActivityShareSheet(items: [url])
             }
         }
     }

@@ -101,7 +101,7 @@ struct SettingsSheet: View {
     var onOpenSession: ((String) -> Void)? = nil
     var onLogout: (() -> Void)? = nil
 
-    @State private var path: [SettingsRoute] = []
+    @State private var selectedRoute: SettingsRoute? = nil
     @State private var showInstances = false
     @State private var cacheSizeText = ""
     @State private var backupExportURL: URL? = nil
@@ -145,8 +145,46 @@ struct SettingsSheet: View {
         return acc.displayLabel
     }
 
+    @ViewBuilder
+    private func destinationView(for route: SettingsRoute) -> some View {
+        switch route {
+        case .accounts:
+            AccountsSheet(embedded: true)
+        case .usage:
+            QuotaSheet(embedded: true)
+        case .fallbackModels:
+            FallbackModelsSheet(embedded: true)
+        case .files:
+            FileBrowserSheet(embedded: true)
+        case .terminal:
+            TerminalSheet(embedded: true)
+        case .skills:
+            SkillsSheet(embedded: true)
+        case .mcp:
+            MCPSheet(embedded: true)
+        case .env:
+            EnvVarsSheet(embedded: true)
+        case .memory:
+            AgentMemorySheet(embedded: true)
+        case .jobs:
+            JobsSheet(embedded: true, onOpenSession: { sid in
+                onOpenSession?(sid)
+            })
+        case .voice:
+            VoiceSettingsSheet(embedded: true)
+        case .voiceprint:
+            VoiceSettingsSheet(embedded: true, standaloneVoiceprint: true)
+        }
+    }
+
+    private func settingsNavLink<Label: View>(route: SettingsRoute, @ViewBuilder label: () -> Label) -> some View {
+        NavigationLink(destination: destinationView(for: route), tag: route, selection: $selectedRoute) {
+            label()
+        }
+    }
+
     var body: some View {
-        NavigationStack(path: $path) {
+        AgyNavStack {
             List {
                 // 1. 当前实例与配额
                 Section("实例与用量") {
@@ -185,7 +223,7 @@ struct SettingsSheet: View {
                     }
                     .buttonStyle(.borderless)
 
-                    NavigationLink(value: SettingsRoute.accounts) {
+                    settingsNavLink(route: .accounts) {
                         settingsRow(
                             title: "Antigravity 账号",
                             icon: "person.crop.circle.badge.checkmark",
@@ -194,7 +232,7 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    NavigationLink(value: SettingsRoute.usage) {
+                    settingsNavLink(route: .usage) {
                         settingsRow(
                             title: "用量与配额",
                             icon: "gauge.with.needle",
@@ -203,7 +241,7 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    NavigationLink(value: SettingsRoute.fallbackModels) {
+                    settingsNavLink(route: .fallbackModels) {
                         settingsRow(
                             title: "备用第三方模型 (OpenAI)",
                             icon: "arrow.triangle.branch",
@@ -215,7 +253,7 @@ struct SettingsSheet: View {
 
                 // 2. AI Agent 扩展功能
                 Section("AI Agent 功能") {
-                    NavigationLink(value: SettingsRoute.files) {
+                    settingsNavLink(route: .files) {
                         settingsRow(
                             title: "VPS 工作区文件",
                             icon: "folder.fill",
@@ -223,7 +261,7 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    NavigationLink(value: SettingsRoute.terminal) {
+                    settingsNavLink(route: .terminal) {
                         settingsRow(
                             title: "VPS 远程终端",
                             icon: "terminal.fill",
@@ -231,7 +269,7 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    NavigationLink(value: SettingsRoute.skills) {
+                    settingsNavLink(route: .skills) {
                         settingsRow(
                             title: "技能商店",
                             icon: "square.grid.2x2",
@@ -240,7 +278,7 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    NavigationLink(value: SettingsRoute.mcp) {
+                    settingsNavLink(route: .mcp) {
                         settingsRow(
                             title: "MCP 服务器",
                             icon: "point.3.connected.trianglepath.dotted",
@@ -249,7 +287,7 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    NavigationLink(value: SettingsRoute.env) {
+                    settingsNavLink(route: .env) {
                         settingsRow(
                             title: "环境变量",
                             icon: "key.radiowaves.forward",
@@ -258,7 +296,7 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    NavigationLink(value: SettingsRoute.memory) {
+                    settingsNavLink(route: .memory) {
                         settingsRow(
                             title: "记忆与设定",
                             icon: "brain.head.profile",
@@ -267,7 +305,7 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    NavigationLink(value: SettingsRoute.jobs) {
+                    settingsNavLink(route: .jobs) {
                         settingsRow(
                             title: "定时任务",
                             icon: "clock.badge.checkmark",
@@ -279,7 +317,7 @@ struct SettingsSheet: View {
 
                 // 3. 语音与外观
                 Section("语音与外观") {
-                    NavigationLink(value: SettingsRoute.voice) {
+                    settingsNavLink(route: .voice) {
                         SettingsVoiceRow()
                     }
 
@@ -412,7 +450,7 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    NavigationLink(value: SettingsRoute.voiceprint) {
+                    settingsNavLink(route: .voiceprint) {
                         SettingsVoiceprintRow()
                     }
                 } header: {
@@ -515,7 +553,7 @@ struct SettingsSheet: View {
                                 .font(.system(size: 14))
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Text(exp.formatted(date: .numeric, time: .omitted))
+                            Text(AgyDateFormat.numericDate(exp))
                                 .font(.system(size: 13, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
@@ -563,41 +601,11 @@ struct SettingsSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
+            .agyScrollContentBackgroundHidden()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(AgyTheme.canvasGrouped.ignoresSafeArea())
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
-            .navigationDestination(for: SettingsRoute.self) { route in
-                switch route {
-                case .accounts:
-                    AccountsSheet(embedded: true)
-                case .usage:
-                    QuotaSheet(embedded: true)
-                case .fallbackModels:
-                    FallbackModelsSheet(embedded: true)
-                case .files:
-                    FileBrowserSheet(embedded: true)
-                case .terminal:
-                    TerminalSheet(embedded: true)
-                case .skills:
-                    SkillsSheet(embedded: true)
-                case .mcp:
-                    MCPSheet(embedded: true)
-                case .env:
-                    EnvVarsSheet(embedded: true)
-                case .memory:
-                    AgentMemorySheet(embedded: true)
-                case .jobs:
-                    JobsSheet(embedded: true, onOpenSession: { sid in
-                        onOpenSession?(sid)
-                    })
-                case .voice:
-                    VoiceSettingsSheet(embedded: true)
-                case .voiceprint:
-                    VoiceSettingsSheet(embedded: true, standaloneVoiceprint: true)
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
@@ -611,8 +619,8 @@ struct SettingsSheet: View {
                     }
                 }
             }
-            .onChange(of: path.isEmpty) { empty in
-                onNestedChanged?(!empty)
+            .onChange(of: selectedRoute) { route in
+                onNestedChanged?(route != nil)
             }
             .onAppear {
                 refreshCacheSize()
@@ -622,8 +630,8 @@ struct SettingsSheet: View {
             }
             .sheet(isPresented: $showInstances) {
                 InstancesSheet()
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .agyPresentationDetents([.medium, .large])
+                    .agyDragIndicatorVisible()
             }
             .sheet(isPresented: Binding(
                 get: { backupExportURL != nil },

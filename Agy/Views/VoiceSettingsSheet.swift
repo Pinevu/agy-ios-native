@@ -107,7 +107,7 @@ struct VoiceSettingsSheet: View {
         if embedded {
             voiceBody
         } else {
-            NavigationStack {
+            AgyNavStack {
                 voiceBody
             }
         }
@@ -186,8 +186,8 @@ struct VoiceSettingsSheet: View {
             }
             .sheet(isPresented: $showLiveModelPicker) {
                 liveModelSearchSheet
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .agyPresentationDetents([.medium, .large])
+                    .agyDragIndicatorVisible()
             }
             .onAppear {
                 guard !didLoad else { return }
@@ -553,9 +553,7 @@ struct VoiceSettingsSheet: View {
                     Text("补充语音指令（可选）")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                    TextField("例如：称呼我为老板、回答尽量控制在两句话内", text: $liveDraft.customInstructions, axis: .vertical)
-                        .font(.system(size: 14))
-                        .lineLimit(1...3)
+                    AgyMultilineTextField(placeholder: "例如：称呼我为老板、回答尽量控制在两句话内", text: $liveDraft.customInstructions, minLines: 1, maxLines: 3, font: .system(size: 14), uiFont: .systemFont(ofSize: 14))
                         .onChange(of: liveDraft.customInstructions) { _ in dirty = true }
                 }
             } header: {
@@ -605,7 +603,7 @@ struct VoiceSettingsSheet: View {
             } header: {
                 Text("端侧声纹安全")
             } footer: {
-                Text("基于内置 3D-Speaker ERes2NetV2 Core ML 大模型完全在本地运行，关闭时与普通实时语音行为完全一致。")
+                Text("当前为 iOS 15.1.1 轻量版，已停用端侧声纹大模型（保留系统 Face ID / 密码应用锁）。")
             }
 
             Section("连通性实测") {
@@ -636,7 +634,7 @@ struct VoiceSettingsSheet: View {
                 }
             }
         }
-        .scrollDismissesKeyboard(.interactively)
+        .agyScrollDismissesKeyboardInteractively()
     }
 
     private var liveModelSearchSheet: some View {
@@ -644,7 +642,7 @@ struct VoiceSettingsSheet: View {
         let filtered = q.isEmpty
             ? liveDraft.cachedModels
             : liveDraft.cachedModels.filter { $0.lowercased().contains(q) }
-        return NavigationStack {
+        return AgyNavStack {
             List {
                 ForEach(filtered, id: \.self) { m in
                     Button {
@@ -1058,7 +1056,7 @@ struct VoiceSettingsSheet: View {
                 }
             }
         }
-        .scrollDismissesKeyboard(.interactively)
+        .agyScrollDismissesKeyboardInteractively()
     }
 
     private func fetchLiveModels() async {
@@ -1241,9 +1239,7 @@ struct VoiceSettingsSheet: View {
                 }
 
                 Section("试听测试") {
-                    TextField("试听文本", text: $sampleText, axis: .vertical)
-                        .font(.system(size: 14))
-                        .lineLimit(2...4)
+                    AgyMultilineTextField(placeholder: "试听文本", text: $sampleText, minLines: 2, maxLines: 4, font: .system(size: 14), uiFont: .systemFont(ofSize: 14))
 
                     HStack(spacing: 12) {
                         Button {
@@ -1286,7 +1282,7 @@ struct VoiceSettingsSheet: View {
                 }
             }
         }
-        .scrollDismissesKeyboard(.interactively)
+        .agyScrollDismissesKeyboardInteractively()
     }
 
     private func runTTSTest() async {
@@ -1492,7 +1488,7 @@ struct VoiceSettingsSheet: View {
                 }
             }
         }
-        .scrollDismissesKeyboard(.interactively)
+        .agyScrollDismissesKeyboardInteractively()
     }
 
     private func toggleSTTTest() async {

@@ -29,7 +29,7 @@ struct AccountsSheet: View {
         if embedded {
             accountsContent
         } else {
-            NavigationStack {
+            AgyNavStack {
                 accountsContent
                     .toolbar {
                         ToolbarItem(placement: .navigationBarTrailing) {
@@ -423,7 +423,7 @@ private struct OAuthLoginSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 Section {
                     if isStarting {
@@ -665,7 +665,7 @@ private struct TokenImportSheet: View {
     @State private var errorMsg: String? = nil
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 Section {
                     HStack {

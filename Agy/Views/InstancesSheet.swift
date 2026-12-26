@@ -13,7 +13,7 @@ struct InstancesSheet: View {
     @State private var status: [String: String] = [:]
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             List {
                 Section {
                     ForEach(state.instances) { inst in

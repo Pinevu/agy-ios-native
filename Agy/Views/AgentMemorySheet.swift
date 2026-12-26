@@ -52,7 +52,7 @@ struct AgentMemorySheet: View {
         if embedded {
             memoryBody
         } else {
-            NavigationStack {
+            AgyNavStack {
                 memoryBody
             }
         }
@@ -273,8 +273,7 @@ struct AgentMemorySheet: View {
             }
 
             Section {
-                TextField("描述期望的沟通语气与风格…", text: $soul.style, axis: .vertical)
-                    .lineLimit(2...4)
+                AgyMultilineTextField(placeholder: "描述期望的沟通语气与风格…", text: $soul.style, minLines: 2, maxLines: 4, font: .system(size: 15), uiFont: .systemFont(ofSize: 15))
                     .onChange(of: soul.style) { _ in dirty = true }
 
                 ForEach(Self.stylePresets, id: \.self) { preset in
@@ -415,7 +414,7 @@ private struct MemoryNoteEditorSheet: View {
     @State private var errorText: String?
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 if let err = errorText {
                     Section {

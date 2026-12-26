@@ -64,7 +64,7 @@ struct FileBrowserSheet: View {
             if embedded {
                 contentBody
             } else {
-                NavigationStack {
+                AgyNavStack {
                     contentBody
                         .toolbar {
                             ToolbarItem(placement: .navigationBarLeading) {
@@ -111,7 +111,7 @@ struct FileBrowserSheet: View {
             set: { if !$0 { previewImagePath = nil } }
         )) {
             if let p = previewImagePath {
-                NavigationStack {
+                AgyNavStack {
                     GeometryReader { previewGeo in
                         ScrollView([.vertical, .horizontal]) {
                             AuthImage(
@@ -443,7 +443,7 @@ struct FileBrowserSheet: View {
         let sizeText = entry.isDir
             ? (entry.isSymlink == true ? "文件夹链接" : "文件夹")
             : ByteCountFormatter.string(fromByteCount: Int64(max(0, entry.size)), countStyle: .file)
-        let dateText = Date(timeIntervalSince1970: entry.mtime).formatted(date: .abbreviated, time: .shortened)
+        let dateText = AgyDateFormat.shortDateTime(Date(timeIntervalSince1970: entry.mtime))
 
         return HStack(spacing: 11) {
             Image(systemName: icon.symbol)
@@ -602,7 +602,7 @@ private struct RemoteFileEditorSheet: View {
     private var isDirty: Bool { !isReadOnly && content != original }
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Group {
                 if isLoading {
                     VStack(spacing: 10) {

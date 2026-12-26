@@ -43,7 +43,7 @@ struct EnvVarsSheet: View {
         if embedded {
             envBody
         } else {
-            NavigationStack {
+            AgyNavStack {
                 envBody
             }
         }
@@ -364,7 +364,7 @@ private struct EnvVarFormSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 if let err = errorText {
                     Section {
@@ -405,11 +405,7 @@ private struct EnvVarFormSheet: View {
 
                 Section {
                     if showPlainValue {
-                        TextField("输入变量值", text: $value, axis: .vertical)
-                            .font(.system(size: 14, design: .monospaced))
-                            .lineLimit(2...6)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                        AgyMultilineTextField(placeholder: "输入变量值", text: $value, minLines: 2, maxLines: 6, font: .system(size: 14, design: .monospaced), uiFont: .monospacedSystemFont(ofSize: 14, weight: .regular), disableAutoCaps: true, disableAutocorrection: true)
                     } else {
                         SecureField("输入变量值（默认隐藏）", text: $value)
                             .font(.system(size: 14, design: .monospaced))
@@ -530,7 +526,7 @@ private struct EnvBatchImportSheet: View {
     @State private var errorText: String?
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 if let err = errorText {
                     Section {

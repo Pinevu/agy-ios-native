@@ -361,7 +361,7 @@ struct FallbackProviderEditorSheet: View {
     ]
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 if existing == nil {
                     Section("快捷预设") {

@@ -48,7 +48,7 @@ struct SkillsSheet: View {
         if embedded {
             skillsBody
         } else {
-            NavigationStack {
+            AgyNavStack {
                 skillsBody
             }
         }
@@ -331,7 +331,7 @@ struct SkillDetailSheet: View {
     @State private var loading = true
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             ScrollView {
                 if loading {
                     ProgressView()
@@ -404,7 +404,7 @@ struct SkillInstallSheet: View {
     @State private var errorText: String?
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 Section {
                     Picker("安装方式", selection: $mode) {

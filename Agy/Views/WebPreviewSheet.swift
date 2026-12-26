@@ -43,7 +43,7 @@ struct WebPreviewSheet: View {
     @State private var alertMessage: String?
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             ZStack(alignment: .top) {
                 PreviewWebView(
                     content: content,

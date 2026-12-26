@@ -2,7 +2,6 @@ import UIKit
 import Foundation
 import SwiftUI
 import Combine
-import WidgetKit
 
 struct RunningTask {
     let taskId: String
@@ -834,6 +833,5 @@ final class AppState: ObservableObject {
             updatedAt: Date()
         )
         AgySharedStore.save(snap)
-        WidgetCenter.shared.reloadAllTimelines()
     }
 }

@@ -132,14 +132,14 @@ struct MusicPlayerView: View {
         .sheet(item: $trackForPlaylistPicker) { track in
             AddToPlaylistSheet(track: track)
                 .preferredColorScheme(.dark)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                .agyPresentationDetents([.medium, .large])
+                .agyDragIndicatorVisible()
         }
         .sheet(isPresented: $showAddStreamSheet) {
             addCustomStreamSheet
                 .preferredColorScheme(.dark)
-                .presentationDetents([.medium])
-                .presentationDragIndicator(.visible)
+                .agyPresentationDetents([.medium])
+                .agyDragIndicatorVisible()
         }
         .sheet(isPresented: $showSourcesSheet) {
             MusicSourcesSheet(onOpenAddCustomStream: {
@@ -877,7 +877,7 @@ struct MusicPlayerView: View {
                     }
                     .padding(.bottom, 20)
                 }
-                .scrollDismissesKeyboard(.interactively)
+                .agyScrollDismissesKeyboardInteractively()
             } else if let err = music.searchError {
                 VStack(spacing: 10) {
                     Image(systemName: "music.note.list")
@@ -969,7 +969,7 @@ struct MusicPlayerView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 20)
                 }
-                .scrollDismissesKeyboard(.interactively)
+                .agyScrollDismissesKeyboardInteractively()
             }
         }
     }
@@ -1613,7 +1613,7 @@ struct MusicPlayerView: View {
     }
 
     private var addCustomStreamSheet: some View {
-        NavigationStack {
+        AgyNavStack {
             Form {
                 Section("直链音频流（支持 MP3 / M4A / AAC / HLS）") {
                     TextField("歌曲名称（选填）", text: $customStreamTitle)
@@ -1637,8 +1637,8 @@ struct MusicPlayerView: View {
                         }
                     } label: {
                         Text("立即播放")
-                            .frame(maxWidth: .infinity)
                             .fontWeight(.semibold)
+                            .frame(maxWidth: .infinity)
                     }
                     .disabled(customStreamURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -2379,7 +2379,7 @@ struct MusicPlaylistDetailSheet: View {
     @State private var isLoading = true
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             ZStack {
                 Color(red: 0.02, green: 0.02, blue: 0.03).ignoresSafeArea()
 
@@ -2505,7 +2505,7 @@ struct AddToPlaylistSheet: View {
     @State private var newName = ""
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             List {
                 Section("新建并加入") {
                     HStack {

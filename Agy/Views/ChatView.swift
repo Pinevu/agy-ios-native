@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import PhotosUI
 import UniformTypeIdentifiers
 
 // MARK: - 独立后台文件导入与图片压缩助手（零 Actor 隔离冲突）
@@ -618,7 +617,6 @@ struct ChatView: View {
     @State private var isStartingVoiceInput = false
     @State private var voiceStartTask: Task<Void, Never>? = nil
     @State private var voiceSessionToken = UUID()
-    @State private var photoItems: [PhotosPickerItem] = []
     @State private var assistantMenu: ChatItem? = nil
     @State private var capturedImage: UIImage?
     @FocusState private var inputFocused: Bool
@@ -910,8 +908,8 @@ struct ChatView: View {
         .sheet(isPresented: $showResumeAccountPicker) { resumeAccountSheet }
         .sheet(isPresented: $showAccountsManager) {
             AccountsSheet(dismissOnSwitch: true)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                .agyPresentationDetents([.medium, .large])
+                .agyDragIndicatorVisible()
         }
         .sheet(isPresented: $showTransferSheet) {
             DraftTransferSheet(draftText: input) { target, replace in
@@ -949,15 +947,15 @@ struct ChatView: View {
             case .sessionUsage:
                 SessionUsageSheet()
                     .environmentObject(state)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .agyPresentationDetents([.medium, .large])
+                    .agyDragIndicatorVisible()
             case .shareCard:
                 ChatShareCardSheet()
                     .environmentObject(state)
             case .toolDetail(let payload):
                 ToolDetailSheet(payload: payload)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
+                    .agyPresentationDetents([.medium, .large])
+                    .agyDragIndicatorVisible()
             }
         }
         // 将 .fullScreenCover 隔离在独立底层锚点上，彻底避免与上方 8 个 .sheet / .confirmationDialog 争抢同一 UIViewController 呈现链
@@ -1001,43 +999,39 @@ struct ChatView: View {
                 }
             }
         }
-        .photosPicker(isPresented: $showPhotoPicker,
-                      selection: $photoItems,
-                      maxSelectionCount: 9,
-                      matching: .images,
-                      photoLibrary: .shared())
-        .onChange(of: photoItems) { items in
-            guard !items.isEmpty else { return }
-            let picked = items
-            photoItems = []
-            isImportingFiles = true
-            Task {
-                defer { isImportingFiles = false }
-                var added = 0
-                var failed = 0
-                let ts = Int(Date().timeIntervalSince1970)
-                for (offset, item) in picked.enumerated() {
-                    if let raw = try? await item.loadTransferable(type: Data.self), !raw.isEmpty {
-                        let baseName = "photo_\(ts)_\(offset).jpg"
-                        let norm = await Task.detached(priority: .userInitiated) {
-                            FileImportHelper.normalizedImageData(raw, fileName: baseName)
-                        }.value
-                        if !norm.data.isEmpty {
-                            state.attachments.append(.init(name: norm.name, data: norm.data, isImage: true))
-                            added += 1
-                        } else {
-                            failed += 1
+        .sheet(isPresented: $showPhotoPicker) {
+            AgyPhotoPickerPresenter(
+                maxSelectionLimit: 9,
+                onPicked: { dataList in
+                    guard !dataList.isEmpty else { return }
+                    isImportingFiles = true
+                    Task {
+                        defer { isImportingFiles = false }
+                        var added = 0
+                        var failed = 0
+                        let ts = Int(Date().timeIntervalSince1970)
+                        for (offset, raw) in dataList.enumerated() {
+                            let baseName = "photo_\(ts)_\(offset).jpg"
+                            let norm = await Task.detached(priority: .userInitiated) {
+                                FileImportHelper.normalizedImageData(raw, fileName: baseName)
+                            }.value
+                            if !norm.data.isEmpty {
+                                state.attachments.append(.init(name: norm.name, data: norm.data, isImage: true))
+                                added += 1
+                            } else {
+                                failed += 1
+                            }
                         }
-                    } else {
-                        failed += 1
+                        if failed > 0 {
+                            state.showToast(added > 0
+                                ? "已添加 \(added) 张照片，\(failed) 张读取失败"
+                                : "照片读取失败，请确认照片已从 iCloud 下载")
+                        }
                     }
-                }
-                if failed > 0 {
-                    state.showToast(added > 0
-                        ? "已添加 \(added) 张照片，\(failed) 张读取失败"
-                        : "照片读取失败，请确认照片已从 iCloud 下载")
-                }
-            }
+                },
+                onCancel: {}
+            )
+            .ignoresSafeArea()
         }
     }
 
@@ -2513,38 +2507,30 @@ struct ChatView: View {
             VStack(spacing: 4) {
                 // 录音态与转录/收尾态统一保留实时转写或原草稿预览（避免状态切换时胶囊高度跳变），超长自动滚动至底部最新文字
                 if (speech.isRecording || speech.isTranscribing) && !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ViewThatFits(in: .vertical) {
-                        Text(input)
-                            .font(.system(size: composerFontSize))
-                            .foregroundStyle(speech.isTranscribing ? Color.primary.opacity(0.78) : Color.primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        ScrollViewReader { previewProxy in
-                            ScrollView(.vertical, showsIndicators: true) {
-                                VStack(alignment: .leading, spacing: 0) {
-                                    Text(input)
-                                        .font(.system(size: composerFontSize))
-                                        .foregroundStyle(speech.isTranscribing ? Color.primary.opacity(0.78) : Color.primary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Color.clear
-                                        .frame(height: 1)
-                                        .id("voice-preview-bottom")
-                                }
+                    ScrollViewReader { previewProxy in
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(input)
+                                    .font(.system(size: composerFontSize))
+                                    .foregroundStyle(speech.isTranscribing ? Color.primary.opacity(0.78) : Color.primary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("voice-preview-bottom")
                             }
-                            .frame(height: 96)
-                            .onAppear {
+                        }
+                        .frame(minHeight: 24, maxHeight: 96)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onAppear {
+                            previewProxy.scrollTo("voice-preview-bottom", anchor: .bottom)
+                        }
+                        .onChange(of: input) { _ in
+                            withAnimation(.easeOut(duration: 0.12)) {
                                 previewProxy.scrollTo("voice-preview-bottom", anchor: .bottom)
-                            }
-                            .onChange(of: input) { _ in
-                                withAnimation(.easeOut(duration: 0.12)) {
-                                    previewProxy.scrollTo("voice-preview-bottom", anchor: .bottom)
-                                }
                             }
                         }
                     }
-                    .frame(maxHeight: 96)
                     .padding(.horizontal, 12)
                     .padding(.top, 6)
                     .padding(.bottom, 2)
@@ -2695,20 +2681,34 @@ struct ChatView: View {
                         .disabled(state.isUploadingAttachments || isImportingFiles)
                         .accessibilityLabel("添加附件")
 
-                        TextField("", text: $input, axis: .vertical)
-                            .font(.system(size: composerFontSize))
-                            .lineLimit(1...5)
-                            .focused($inputFocused)
-                            .padding(.vertical, 10)
-                            .layoutPriority(1)
-                            .overlay(alignment: .leading) {
-                                if input.isEmpty {
-                                    Text("询问 Antigravity")
-                                        .font(.system(size: composerFontSize))
-                                        .foregroundStyle(Color(.placeholderText))
-                                        .allowsHitTesting(false)
-                                }
+                        Group {
+                            if #available(iOS 16.0, *) {
+                                TextField("", text: $input, axis: .vertical)
+                                    .font(.system(size: composerFontSize))
+                                    .lineLimit(1...5)
+                                    .focused($inputFocused)
+                                    .padding(.vertical, 10)
+                                    .overlay(alignment: .leading) {
+                                        if input.isEmpty {
+                                            Text("询问 Antigravity")
+                                                .font(.system(size: composerFontSize))
+                                                .foregroundStyle(Color(.placeholderText))
+                                                .allowsHitTesting(false)
+                                        }
+                                    }
+                            } else {
+                                AgyComposerInputView(
+                                    text: $input,
+                                    fontSize: composerFontSize,
+                                    isFocused: Binding(
+                                        get: { inputFocused },
+                                        set: { inputFocused = $0 }
+                                    )
+                                )
+                                .padding(.vertical, 4)
                             }
+                        }
+                        .layoutPriority(1)
 
                         // 转移草稿按钮（有文字且存在历史会话时显示，紧凑宽度确保输入框充裕视野）
                         if showTransferButton {
@@ -2900,7 +2900,7 @@ struct ChatView: View {
     }
 
     private var runningSheet: some View {
-        NavigationStack {
+        AgyNavStack {
             Group {
                 if state.mergedRunning.isEmpty {
                     VStack(spacing: 10) {
@@ -2947,8 +2947,8 @@ struct ChatView: View {
                 Text("将立即中断「\(title.isEmpty ? "当前任务" : title)」，确认要停止吗？")
             }
         }
-        .presentationDetents([.height(min(120 + CGFloat(max(1, state.runningCount)) * 66, 460))])
-        .presentationDragIndicator(.visible)
+        .agyPresentationDetents([.height(min(120 + CGFloat(max(1, state.runningCount)) * 66, 460))])
+        .agyDragIndicatorVisible()
     }
 
     private func runningRow(_ rt: RunningTask) -> some View {
@@ -3169,8 +3169,8 @@ struct ChatView: View {
             await state.refreshModels(force: false)
         }
         .background(AgyTheme.canvas.ignoresSafeArea())
-        .presentationDetents([.height(modelSheetHeight)])
-        .presentationDragIndicator(.visible)
+        .agyPresentationDetents([.height(modelSheetHeight)])
+        .agyDragIndicatorVisible()
     }
 
     // MARK: - 换模型无缝续接弹层（优先推荐不同额度池模型）
@@ -3271,8 +3271,8 @@ struct ChatView: View {
             await state.refreshModels(force: false)
         }
         .background(AgyTheme.canvas.ignoresSafeArea())
-        .presentationDetents([.height(min(100 + CGFloat(state.modelOptions.count) * 58 + 24, 580)), .large])
-        .presentationDragIndicator(.visible)
+        .agyPresentationDetents([.height(min(100 + CGFloat(state.modelOptions.count) * 58 + 24, 580)), .large])
+        .agyDragIndicatorVisible()
     }
 
     // MARK: - 换号无缝续接弹层（优先推荐其他有余量的 Google 账号）
@@ -3419,8 +3419,8 @@ struct ChatView: View {
             await state.refreshAccounts(withQuota: true, force: false)
         }
         .background(AgyTheme.canvas.ignoresSafeArea())
-        .presentationDetents([.height(min(170 + CGFloat(max(1, state.accounts.count)) * 64, 460)), .medium])
-        .presentationDragIndicator(.visible)
+        .agyPresentationDetents([.height(min(170 + CGFloat(max(1, state.accounts.count)) * 64, 460)), .medium])
+        .agyDragIndicatorVisible()
     }
 }
 
@@ -3711,7 +3711,7 @@ private struct ChatMessageListSection: View {
                         }
                 }
                 .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+                .agyScrollContentBackgroundHidden()
                 .environment(\.defaultMinListRowHeight, 8)
                 .background(AgyTheme.canvas)
                 .simultaneousGesture(
@@ -3729,7 +3729,7 @@ private struct ChatMessageListSection: View {
                         }
                 )
                 .id(state.currentSession?.id ?? "draft")
-                .scrollDismissesKeyboard(.interactively)
+                .agyScrollDismissesKeyboardInteractively()
                 .overlay {
                     if state.loadingSession != nil && state.items.isEmpty {
                         loadingState
@@ -4018,7 +4018,7 @@ private struct DraftTransferSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             List {
                 Section {
                     Picker("目标已有草稿时", selection: $replaceExisting) {
@@ -4060,7 +4060,7 @@ private struct DraftTransferSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
             }
         }
-        .presentationDetents([.medium, .large])
+        .agyPresentationDetents([.medium, .large])
     }
 }
 

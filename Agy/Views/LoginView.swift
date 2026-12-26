@@ -143,13 +143,13 @@ struct LoginView: View {
                 .frame(maxWidth: 400)
                 .frame(maxWidth: .infinity)
             }
-            .scrollDismissesKeyboard(.interactively)
+            .agyScrollDismissesKeyboardInteractively()
         }
         .onAppear { focused = true }
         .sheet(isPresented: $showInstances) {
             InstancesSheet()
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                .agyPresentationDetents([.medium, .large])
+                .agyDragIndicatorVisible()
         }
     }
 

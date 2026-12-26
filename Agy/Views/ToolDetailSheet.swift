@@ -38,7 +38,7 @@ struct ToolDetailSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        AgyNavStack {
             Group {
                 if let entry = current {
                     ScrollView {
@@ -302,7 +302,7 @@ struct SessionUsageSheet: View {
 
     var body: some View {
         let s = stats
-        NavigationStack {
+        AgyNavStack {
             List {
                 Section("本会话概览") {
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
@@ -335,15 +335,15 @@ struct SessionUsageSheet: View {
                 }
 
                 Section("当前上下文") {
-                    LabeledContent("当前模型", value: state.currentModelName)
-                    LabeledContent("执行模式", value: state.agentMode == "plan" ? "Plan（只读规划）" : "Auto（自动执行）")
+                    AgyLabeledRow("当前模型", value: state.currentModelName)
+                    AgyLabeledRow("执行模式", value: state.agentMode == "plan" ? "Plan（只读规划）" : "Auto（自动执行）")
                     if let eff = state.effortDisplayBadge {
-                        LabeledContent("推理强度", value: eff)
+                        AgyLabeledRow("推理强度", value: eff)
                     }
                     if let acc = state.activeAccount {
-                        LabeledContent("当前账号", value: acc.displayLabel)
+                        AgyLabeledRow("当前账号", value: acc.displayLabel)
                     }
-                    LabeledContent("估算字符数", value: formatCount(s.totalChars))
+                    AgyLabeledRow("估算字符数", value: formatCount(s.totalChars))
                 }
 
                 if !s.toolBreakdown.isEmpty {

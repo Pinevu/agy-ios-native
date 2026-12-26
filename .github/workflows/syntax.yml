@@ -2,7 +2,7 @@ name: Swift Syntax Check
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, ios15 ]
     paths:
       - 'Agy/**'
       - 'AgyWidget/**'
