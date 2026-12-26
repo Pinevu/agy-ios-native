@@ -102,7 +102,7 @@ struct FallbackModelsSheet: View {
         }
         .navigationTitle("备用第三方模型")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
+        .agyToolbar {
             if !embedded {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
@@ -456,7 +456,7 @@ struct FallbackProviderEditorSheet: View {
             }
             .navigationTitle(existing == nil ? "添加备用渠道" : "编辑备用渠道")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }

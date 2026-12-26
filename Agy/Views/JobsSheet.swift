@@ -55,7 +55,7 @@ struct JobsSheet: View {
             }
             .navigationTitle("定时任务")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 if !embedded {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
@@ -295,7 +295,7 @@ struct JobEditorSheet: View {
             }
             .navigationTitle(existing == nil ? "新建定时任务" : "编辑定时任务")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }

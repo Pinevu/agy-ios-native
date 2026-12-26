@@ -66,7 +66,7 @@ struct FileBrowserSheet: View {
             } else {
                 AgyNavStack {
                     contentBody
-                        .toolbar {
+                        .agyToolbar {
                             ToolbarItem(placement: .navigationBarLeading) {
                                 Button("关闭") { dismiss() }
                             }
@@ -127,7 +127,7 @@ struct FileBrowserSheet: View {
                     }
                     .navigationTitle((p as NSString).lastPathComponent)
                     .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
+                    .agyToolbar {
                         ToolbarItem(placement: .navigationBarLeading) {
                             Button("关闭") { previewImagePath = nil }
                         }
@@ -409,7 +409,7 @@ struct FileBrowserSheet: View {
         .searchable(text: $filterText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: isTruncated ? "服务端搜索当前目录文件名" : "筛选当前目录文件名")
         .navigationTitle("VPS 工作区文件")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
+        .agyToolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if isCurrentDirWritable {
                     Menu {
@@ -675,7 +675,7 @@ private struct RemoteFileEditorSheet: View {
             }
             .navigationTitle(isDirty ? "\(entry.name) •" : entry.name)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("关闭") {
                         if isDirty {

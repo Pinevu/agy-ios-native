@@ -141,7 +141,7 @@ struct VoiceSettingsSheet: View {
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(standaloneVoiceprint ? "机主声纹门禁" : "语音服务")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 if !embedded {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
@@ -669,7 +669,7 @@ struct VoiceSettingsSheet: View {
             .searchable(text: $liveModelSearch, prompt: "搜索模型 ID…")
             .navigationTitle("选择实时语音模型")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { showLiveModelPicker = false }
                 }

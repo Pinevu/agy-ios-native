@@ -110,15 +110,17 @@ final class SpeakerVerificationGate: @unchecked Sendable {
     func resetSession() {}
     func reset() {}
     func setAssistantSpeaking(_ speaking: Bool) {}
+    func setPlaybackLevel(_ level: Float) {}
     func closeTurnForAssistantReply() {}
     func setBackgroundMusicCoexistence(active: Bool, onBuiltInSpeaker: Bool) {}
     func hasRecentOwnerVerification(within seconds: Double) -> Bool { true }
+    func drainReadyBurst() -> (chunks: [Data], normLevel: Float)? { nil }
 
     func processChunk(
         _ chunk: Data,
         sampleRate: Double,
         normLevel: Float,
-        rawRMS: Float,
+        rawRMS: Float? = nil,
         cleanSamples16k: [Float]? = nil
     ) -> [Data] {
         [chunk]
@@ -180,15 +182,16 @@ final class SpeakerVerificationManager: ObservableObject {
 
     func startGateVerifyRecording() async {}
     func stopGateVerifyAndEvaluate() async {}
-    func verifySensitiveGateWithFallback(appLock: AppLockManager) async {
+    func verifySensitiveGateWithFallback() async -> Bool {
         sensitiveGateRequest?.onAuthorized()
         sensitiveGateRequest = nil
+        return true
     }
 
     func loadDraftFromSavedProfile() {}
     func startPhraseRecording(phraseIndex: Int) async {}
     func stopPhraseRecordingAndExtract() async {}
-    func saveDraftEnrollment() -> Bool { false }
+    func saveDraftEnrollment(enableAfterSave: Bool = true) -> Bool { false }
     func startLiveTestRecording() async {}
     func stopLiveTestAndVerify() async {}
     func cancelRecording() {}

@@ -53,7 +53,7 @@ struct MCPSheet: View {
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("MCP 服务器")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 if !embedded {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
@@ -637,7 +637,7 @@ private struct MCPFormSheet: View {
             }
             .navigationTitle(existing == nil ? "添加 MCP 服务器" : "编辑 MCP 服务器")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("取消") { dismiss() }
                 }
@@ -829,7 +829,7 @@ private struct MCPJSONImportSheet: View {
             }
             .navigationTitle("粘贴 JSON 导入")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("取消") { dismiss() }
                 }
@@ -964,7 +964,7 @@ private struct MCPProbeSheet: View {
             }
             .navigationTitle("探测 · \(server.id)")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
                         Task { await runProbe() }

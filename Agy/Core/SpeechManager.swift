@@ -371,7 +371,9 @@ final class SpeechManager: NSObject, ObservableObject, AVSpeechSynthesizerDelega
         do {
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
-            request.addsPunctuation = true
+            if #available(iOS 16.0, *) {
+                request.addsPunctuation = true
+            }
             recognitionRequest = request
             onLiveUpdate = onUpdate
             onFinishCallback = onFinish

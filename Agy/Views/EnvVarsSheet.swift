@@ -164,7 +164,7 @@ struct EnvVarsSheet: View {
             }
             .navigationTitle("环境变量")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 if !embedded {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
@@ -465,7 +465,7 @@ private struct EnvVarFormSheet: View {
             }
             .navigationTitle(existing == nil ? "新建环境变量" : "编辑环境变量")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("取消") { dismiss() }
                 }
@@ -574,7 +574,7 @@ private struct EnvBatchImportSheet: View {
             }
             .navigationTitle("批量导入环境变量")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("取消") { dismiss() }
                 }

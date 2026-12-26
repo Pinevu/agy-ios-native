@@ -55,9 +55,8 @@ struct MessageRow: View {
                     .foregroundStyle(AgyTheme.textTertiary)
                     .padding(.top, 2)
                 Text(text)
-                    .font(.system(size: 13))
+                    .font(.system(size: 13).italic())
                     .foregroundStyle(AgyTheme.textSecondary)
-                    .italic()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 

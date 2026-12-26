@@ -1391,7 +1391,7 @@ struct QuotaSheet: View {
     }
 
     private var quotaBody: some View {
-        ScrollView {
+        ScrollView(.vertical, showsIndicators: true) {
             if let q = displayedQuota, hasQuotaContent(q) {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack(spacing: 6) {
@@ -1554,7 +1554,7 @@ struct QuotaSheet: View {
         .refreshable { await load(force: true) }
         .navigationTitle("用量")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
+        .agyToolbar {
             if !embedded {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {

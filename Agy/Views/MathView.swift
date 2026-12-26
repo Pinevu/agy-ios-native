@@ -438,6 +438,7 @@ private struct SwiftMathLabel: UIViewRepresentable {
         v.invalidateIntrinsicContentSize()
     }
 
+    @available(iOS 16.0, *)
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: MTMathUILabel, context: Context) -> CGSize? {
         guard let w = proposal.width, w.isFinite, w > 1 else { return nil }
         let size = uiView.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))

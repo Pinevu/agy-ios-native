@@ -482,6 +482,7 @@ enum InlineParser {
 
 // MARK: - 自动换行布局（用于行内公式混排）
 
+@available(iOS 16.0, *)
 struct FlowLayout: Layout {
     var spacing: CGFloat = 3
     var lineSpacing: CGFloat = 7

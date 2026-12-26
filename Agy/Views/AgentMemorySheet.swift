@@ -82,7 +82,7 @@ struct AgentMemorySheet: View {
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("记忆与设定")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 if !embedded {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
@@ -435,7 +435,7 @@ private struct MemoryNoteEditorSheet: View {
             }
             .navigationTitle(existing == nil ? "新建记忆笔记" : existing!.name)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("取消") { dismiss() }
                 }

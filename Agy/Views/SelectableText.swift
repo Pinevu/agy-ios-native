@@ -68,6 +68,7 @@ struct SelectableText: UIViewRepresentable {
         uiView.invalidateIntrinsicContentSize()
     }
 
+    @available(iOS 16.0, *)
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: SelectableLabel, context: Context) -> CGSize? {
         let winW = uiView.window?.bounds.width ?? 0
         let fallbackWidth = min(788, max(200, (winW > 20 ? winW : UIScreen.main.bounds.width) - 32))
@@ -156,7 +157,28 @@ struct SelectableText: UIViewRepresentable {
     }
 }
 
-/// 关闭自身滚动，把滚动交给外层 SwiftUI ScrollView
+/// 关闭自身滚动，把滚动交给外层 SwiftUI ScrollView（兼容 iOS 15 自动多行折行高度测量）
 final class SelectableLabel: UITextView {
+    private var lastMeasuredWidth: CGFloat = 0
+
     override var canBecomeFirstResponder: Bool { true }
+
+    override var intrinsicContentSize: CGSize {
+        if #available(iOS 16.0, *) {
+            return super.intrinsicContentSize
+        }
+        let w = bounds.width > 20 ? bounds.width : min(788, max(200, UIScreen.main.bounds.width - 32))
+        let fitted = sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))
+        return CGSize(width: UIView.noIntrinsicMetric, height: max(21, ceil(fitted.height)))
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if #unavailable(iOS 16.0) {
+            if abs(bounds.width - lastMeasuredWidth) > 0.5 {
+                lastMeasuredWidth = bounds.width
+                invalidateIntrinsicContentSize()
+            }
+        }
+    }
 }

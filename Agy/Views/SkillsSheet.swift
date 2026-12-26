@@ -99,7 +99,7 @@ struct SkillsSheet: View {
             }
             .navigationTitle("技能商店")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 if !embedded {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
@@ -379,7 +379,7 @@ struct SkillDetailSheet: View {
             }
             .navigationTitle(skillName)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .navigationBarTrailing) { Button("完成") { dismiss() } }
             }
             .task {
@@ -443,7 +443,7 @@ struct SkillInstallSheet: View {
             }
             .navigationTitle("安装技能")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+            .agyToolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(installing ? "安装中…" : "安装") {

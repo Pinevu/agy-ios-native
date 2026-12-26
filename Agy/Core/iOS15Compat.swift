@@ -83,6 +83,10 @@ extension View {
             self
         }
     }
+
+    func agyToolbar<Content: ToolbarContent>(@ToolbarContentBuilder content: () -> Content) -> some View {
+        self.toolbar(content: content)
+    }
 }
 
 /// 兼容 iOS 15 的键值行（替代 iOS 16+ LabeledContent）
