@@ -131,14 +131,12 @@ struct FileBrowserSheet: View {
                         ToolbarItem(placement: .navigationBarLeading) {
                             Button("关闭") { previewImagePath = nil }
                         }
-                        if let onMentionPath {
-                            ToolbarItem(placement: .navigationBarTrailing) {
-                                Button("@引用") {
-                                    previewImagePath = nil
-                                    onMentionPath(p)
-                                    if !embedded { dismiss() }
-                                }
-                            }
+                    }
+                    .agyToolbarItem(visible: onMentionPath != nil, placement: .navigationBarTrailing) {
+                        Button("@引用") {
+                            previewImagePath = nil
+                            onMentionPath?(p)
+                            if !embedded { dismiss() }
                         }
                     }
                 }

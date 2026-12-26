@@ -1555,19 +1555,6 @@ struct QuotaSheet: View {
         .navigationTitle("用量")
         .navigationBarTitleDisplayMode(.inline)
         .agyToolbar {
-            if !embedded {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button {
-                        closeSelf()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 15, weight: .semibold))
-                            Text("返回")
-                        }
-                    }
-                }
-            }
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
                     Task { await load(force: true) }
@@ -1579,6 +1566,17 @@ struct QuotaSheet: View {
                     }
                 }
                 .disabled(refreshing)
+            }
+        }
+        .agyToolbarItem(visible: !embedded, placement: .navigationBarLeading) {
+            Button {
+                closeSelf()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("返回")
+                }
             }
         }
         .task(id: "\(state.currentInstanceId)|\(state.activeAccountId ?? "")") {

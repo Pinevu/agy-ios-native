@@ -103,11 +103,6 @@ struct FallbackModelsSheet: View {
         .navigationTitle("备用第三方模型")
         .navigationBarTitleDisplayMode(.inline)
         .agyToolbar {
-            if !embedded {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
                     Task { await loadConfig() }
@@ -115,6 +110,9 @@ struct FallbackModelsSheet: View {
                     Image(systemName: "arrow.clockwise")
                 }
             }
+        }
+        .agyToolbarItem(visible: !embedded, placement: .cancellationAction) {
+            Button("关闭") { dismiss() }
         }
         .task {
             await loadConfig()

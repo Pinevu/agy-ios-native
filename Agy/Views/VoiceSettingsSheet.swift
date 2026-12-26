@@ -141,33 +141,27 @@ struct VoiceSettingsSheet: View {
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle(standaloneVoiceprint ? "机主声纹门禁" : "语音服务")
             .navigationBarTitleDisplayMode(.inline)
-            .agyToolbar {
-                if !embedded {
-                    ToolbarItem(placement: .navigationBarLeading) {
-                        Button {
-                            if standaloneVoiceprint {
-                                closeSelf()
-                            } else {
-                                attemptClose()
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: 15, weight: .semibold))
-                                Text("返回")
-                            }
-                        }
+            .agyToolbarItem(visible: !embedded, placement: .navigationBarLeading) {
+                Button {
+                    if standaloneVoiceprint {
+                        closeSelf()
+                    } else {
+                        attemptClose()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("返回")
                     }
                 }
-                if !standaloneVoiceprint {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button {
-                            saveAll()
-                        } label: {
-                            Text("保存")
-                                .fontWeight(dirty ? .bold : .semibold)
-                        }
-                    }
+            }
+            .agyToolbarItem(visible: !standaloneVoiceprint, placement: .navigationBarTrailing) {
+                Button {
+                    saveAll()
+                } label: {
+                    Text("保存")
+                        .fontWeight(dirty ? .bold : .semibold)
                 }
             }
             .interactiveDismissDisabled(!standaloneVoiceprint && dirty)

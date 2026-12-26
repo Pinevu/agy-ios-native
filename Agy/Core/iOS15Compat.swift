@@ -87,6 +87,19 @@ extension View {
     func agyToolbar<Content: ToolbarContent>(@ToolbarContentBuilder content: () -> Content) -> some View {
         self.toolbar(content: content)
     }
+
+    @ViewBuilder
+    func agyToolbarItem<C: View>(visible: Bool, placement: ToolbarItemPlacement, @ViewBuilder content: @escaping () -> C) -> some View {
+        if visible {
+            self.toolbar {
+                ToolbarItem(placement: placement) {
+                    content()
+                }
+            }
+        } else {
+            self
+        }
+    }
 }
 
 /// 兼容 iOS 15 的键值行（替代 iOS 16+ LabeledContent）

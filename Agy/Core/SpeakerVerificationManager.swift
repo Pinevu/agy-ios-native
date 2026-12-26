@@ -181,7 +181,7 @@ final class SpeakerVerificationManager: ObservableObject {
     }
 
     func startGateVerifyRecording() async {}
-    func stopGateVerifyAndEvaluate() async {}
+    func stopGateVerifyAndEvaluate() {}
     func verifySensitiveGateWithFallback() async -> Bool {
         sensitiveGateRequest?.onAuthorized()
         sensitiveGateRequest = nil
@@ -190,10 +190,10 @@ final class SpeakerVerificationManager: ObservableObject {
 
     func loadDraftFromSavedProfile() {}
     func startPhraseRecording(phraseIndex: Int) async {}
-    func stopPhraseRecordingAndExtract() async {}
+    func stopPhraseRecordingAndExtract() {}
     func saveDraftEnrollment(enableAfterSave: Bool = true) -> Bool { false }
     func startLiveTestRecording() async {}
-    func stopLiveTestAndVerify() async {}
+    func stopLiveTestAndVerify() {}
     func cancelRecording() {}
     func clearVoiceprint() {}
     func setEnabled(_ enabled: Bool) { config.enabled = false }

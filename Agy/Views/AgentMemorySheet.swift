@@ -83,19 +83,6 @@ struct AgentMemorySheet: View {
             .navigationTitle("记忆与设定")
             .navigationBarTitleDisplayMode(.inline)
             .agyToolbar {
-                if !embedded {
-                    ToolbarItem(placement: .navigationBarLeading) {
-                        Button {
-                            closeSelf()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: 15, weight: .semibold))
-                                Text("返回")
-                            }
-                        }
-                    }
-                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     if tab == 2 {
                         Button {
@@ -116,6 +103,17 @@ struct AgentMemorySheet: View {
                             }
                         }
                         .disabled(saving)
+                    }
+                }
+            }
+            .agyToolbarItem(visible: !embedded, placement: .navigationBarLeading) {
+                Button {
+                    closeSelf()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("返回")
                     }
                 }
             }

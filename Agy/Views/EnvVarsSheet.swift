@@ -165,19 +165,6 @@ struct EnvVarsSheet: View {
             .navigationTitle("环境变量")
             .navigationBarTitleDisplayMode(.inline)
             .agyToolbar {
-                if !embedded {
-                    ToolbarItem(placement: .navigationBarLeading) {
-                        Button {
-                            closeSelf()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: 15, weight: .semibold))
-                                Text("返回")
-                            }
-                        }
-                    }
-                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         Button {
@@ -207,6 +194,17 @@ struct EnvVarsSheet: View {
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 16, weight: .semibold))
+                    }
+                }
+            }
+            .agyToolbarItem(visible: !embedded, placement: .navigationBarLeading) {
+                Button {
+                    closeSelf()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text("返回")
                     }
                 }
             }
