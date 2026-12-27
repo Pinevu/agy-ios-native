@@ -579,6 +579,7 @@ struct DrawerView: View {
                         }
                     }
                     .padding(.bottom, 20)
+                    .agyScrollDismissesKeyboardInteractively()
                 }
                 .agyScrollDismissesKeyboardInteractively()
                 .refreshable {

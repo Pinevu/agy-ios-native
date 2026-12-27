@@ -41,7 +41,6 @@ struct MessageRow: View {
             VStack(alignment: .leading, spacing: 6) {
                 MarkdownView(text: text, isLive: isLive, appearance: appearance)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
 
                 if !isLive && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     assistantActionBar(text: text)

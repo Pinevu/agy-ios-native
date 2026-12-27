@@ -483,6 +483,7 @@ struct VoiceSettingsSheet: View {
                         Text("24000 Hz（推荐标准）").tag(24000)
                         Text("16000 Hz（省流量）").tag(16000)
                     }
+                    .pickerStyle(.menu)
                     .onChange(of: liveDraft.sampleRate) { _ in dirty = true }
                 }
             } header: {
@@ -497,6 +498,7 @@ struct VoiceSettingsSheet: View {
                         Text(m.label).tag(m)
                     }
                 }
+                .pickerStyle(.menu)
                 .onChange(of: liveDraft.routingMode) { _ in dirty = true }
 
                 if liveDraft.routingMode != .voiceOnly {
@@ -1205,6 +1207,7 @@ struct VoiceSettingsSheet: View {
                             Text(fmt.uppercased()).tag(fmt)
                         }
                     }
+                    .pickerStyle(.menu)
                     .onChange(of: ttsDraft.responseFormat) { _ in dirty = true }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -1325,6 +1328,7 @@ struct VoiceSettingsSheet: View {
                         Text("简体中文 (zh-CN)").tag("zh-CN")
                         Text("English (en-US)").tag("en-US")
                     }
+                    .pickerStyle(.menu)
                     .onChange(of: sttLocaleDraft) { _ in dirty = true }
                 }
             } else {
@@ -1424,6 +1428,7 @@ struct VoiceSettingsSheet: View {
                             Text(opt.label).tag(opt.id)
                         }
                     }
+                    .pickerStyle(.menu)
                     .onChange(of: sttDraft.language) { _ in dirty = true }
 
                     VStack(alignment: .leading, spacing: 4) {

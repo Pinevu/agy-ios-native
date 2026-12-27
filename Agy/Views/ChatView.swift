@@ -224,6 +224,7 @@ private enum ChatToolSheet: Identifiable {
     case sessionUsage
     case shareCard
     case toolDetail(ToolInspectPayload)
+    case textSelection(String)
 
     var id: String {
         switch self {
@@ -232,6 +233,7 @@ private enum ChatToolSheet: Identifiable {
         case .sessionUsage: return "usage"
         case .shareCard: return "share"
         case .toolDetail(let p): return "tool-\(p.id.uuidString)"
+        case .textSelection(let s): return "select-\(s.hashValue)"
         }
     }
 }
@@ -525,15 +527,15 @@ private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
                     .offset(x: -dw * (1 - clamped))
                     .transition(.identity)
                     .simultaneousGesture(
-                        DragGesture(minimumDistance: 14, coordinateSpace: .global)
+                        DragGesture(minimumDistance: 18, coordinateSpace: .global)
                             .onChanged { v in
                                 guard isOpen, !drawerSubpageOpen else { return }
                                 if !isDraggingClose {
-                                    guard v.translation.width < -12,
-                                          abs(v.translation.width) > abs(v.translation.height) * 1.35 else { return }
+                                    guard v.translation.width < -18,
+                                          abs(v.translation.width) > abs(v.translation.height) * 1.8 else { return }
                                     isDraggingClose = true
                                 }
-                                progress = max(0, min(1, 1 + (v.translation.width + 12) / dw))
+                                progress = max(0, min(1, 1 + (v.translation.width + 18) / dw))
                             }
                             .onEnded { v in
                                 guard isDraggingClose else { return }
@@ -620,8 +622,17 @@ struct ChatView: View {
     @State private var assistantMenu: ChatItem? = nil
     @State private var capturedImage: UIImage?
     @FocusState private var inputFocused: Bool
+    /// 跨 iOS 15 / iOS 16+ 统一输入焦点真源（彻底避开 iOS 15 未绑定 @FocusState 导致键盘被瞬间回收的陷阱）
+    @State private var composerFocused: Bool = false
     @State private var editingItem: ChatItem?
     @State private var editingPaths: [String] = []
+
+    private func setComposerFocused(_ focused: Bool) {
+        composerFocused = focused
+        if #available(iOS 16.0, *) {
+            inputFocused = focused
+        }
+    }
 
     private func syncListCallbacks() {
         listCallbacks.rowActions = rowActions
@@ -633,7 +644,7 @@ struct ChatView: View {
         }
         listCallbacks.onInsertSlash = {
             input = "/"
-            inputFocused = true
+            setComposerFocused(true)
         }
     }
 
@@ -859,6 +870,14 @@ struct ChatView: View {
                         state.showToast("已复制")
                     }
                 }
+                Button("自由选择文本") {
+                    if case .assistant(let x) = item.kind {
+                        dismissKeyboard()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+                            chatToolSheet = .textSelection(x)
+                        }
+                    }
+                }
                 Button(speech.speakingItemId == item.id ? "停止朗读" : "朗读这段") {
                     if RealtimeVoiceManager.shared.isCallOngoing {
                         state.showToast("实时语音通话进行中，请先挂断后再使用朗读")
@@ -877,7 +896,7 @@ struct ChatView: View {
                 }
                 Button("重试") {
                     let it = item
-                    Task { inputFocused = false; await state.retry(itemId: it.id) }
+                    Task { setComposerFocused(false); await state.retry(itemId: it.id) }
                 }
                 Button("从此处删除", role: .destructive) {
                     let it = item
@@ -956,6 +975,8 @@ struct ChatView: View {
                 ToolDetailSheet(payload: payload)
                     .agyPresentationDetents([.medium, .large])
                     .agyDragIndicatorVisible()
+            case .textSelection(let text):
+                AgyTextSelectionSheet(text: text)
             }
         }
         // 将 .fullScreenCover 隔离在独立底层锚点上，彻底避免与上方 8 个 .sheet / .confirmationDialog 争抢同一 UIViewController 呈现链
@@ -1146,7 +1167,7 @@ struct ChatView: View {
         input = state.savedDraft(for: nil)
         editingItem = nil
         editingPaths = []
-        inputFocused = false
+        setComposerFocused(false)
     }
 
     /// 统一且防丢弃的实时语音入口路由：
@@ -1321,11 +1342,11 @@ struct ChatView: View {
                     Task { await state.send() }
                 } else {
                     input = p
-                    inputFocused = true
+                    setComposerFocused(true)
                 }
             } else {
                 input = ""
-                inputFocused = true
+                setComposerFocused(true)
             }
         case .voice:
             startVoiceInput()
@@ -1638,6 +1659,7 @@ struct ChatView: View {
                             .frame(width: 34, height: 36)
                             .contentShape(Rectangle())
                     }
+                    .frame(width: 34, height: 36)
                     .accessibilityLabel("更多工具")
 
                     Rectangle()
@@ -1681,7 +1703,7 @@ struct ChatView: View {
         if case .user(_, _, let paths) = item.kind { editingPaths = paths } else { editingPaths = [] }
         input = raw
         editingItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { inputFocused = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { setComposerFocused(true) }
     }
 
     private func cancelEditing(clearDraft: Bool = true) {
@@ -1689,7 +1711,7 @@ struct ChatView: View {
         editingItem = nil
         editingPaths = []
         if clearDraft { input = "" }
-        inputFocused = false
+        setComposerFocused(false)
     }
 
     private func editBannerText(_ item: ChatItem) -> String {
@@ -1707,7 +1729,7 @@ struct ChatView: View {
             edit: { openEditor(for: $0) },
             retry: { it in
                 Task {
-                    inputFocused = false
+                    setComposerFocused(false)
                     await state.retry(itemId: it.id)
                 }
             },
@@ -1722,15 +1744,15 @@ struct ChatView: View {
                 speech.toggleSpeak(text: text, itemId: it.id)
             },
             resumeContinue: {
-                inputFocused = false
+                setComposerFocused(false)
                 Task { await state.resumeInterruptedSession() }
             },
             resumeSwitchModel: {
-                inputFocused = false
+                setComposerFocused(false)
                 showResumeModelPicker = true
             },
             resumeSwitchAccount: {
-                inputFocused = false
+                setComposerFocused(false)
                 showResumeAccountPicker = true
             },
             inspectTool: { payload in
@@ -1741,9 +1763,9 @@ struct ChatView: View {
     }
 
     private func dismissKeyboard() {
+        setComposerFocused(false)
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                         to: nil, from: nil, for: nil)
-        inputFocused = false
     }
 
     // MARK: - 撤回草稿转移条
@@ -1859,7 +1881,7 @@ struct ChatView: View {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let empty = trimmed.isEmpty && state.attachments.isEmpty
         if empty && !state.isCurrentTaskRunning { return }
-        inputFocused = false
+        dismissKeyboard()
         Task {
             if state.isCurrentTaskRunning && empty {
                 await state.stop()
@@ -2021,7 +2043,7 @@ struct ChatView: View {
                 tagColor: .green
             ) {
                 input = "/goal "
-                inputFocused = true
+                setComposerFocused(true)
             },
             SlashMenuItem(
                 id: "cmd-boost",
@@ -2033,7 +2055,7 @@ struct ChatView: View {
                 tagColor: .orange
             ) {
                 input = "/boost "
-                inputFocused = true
+                setComposerFocused(true)
             },
             SlashMenuItem(
                 id: "cmd-compact",
@@ -2045,7 +2067,7 @@ struct ChatView: View {
                 tagColor: .secondary
             ) {
                 input = "/compact"
-                inputFocused = true
+                setComposerFocused(true)
             }
         ]
 
@@ -2060,7 +2082,7 @@ struct ChatView: View {
                 tagColor: .teal
             ) {
                 input = "/\(sk.name) "
-                inputFocused = true
+                setComposerFocused(true)
             })
         }
 
@@ -2075,7 +2097,7 @@ struct ChatView: View {
                 tagColor: .blue
             ) {
                 input = "请使用 MCP 服务器「\(srv.id)」"
-                inputFocused = true
+                setComposerFocused(true)
             })
         }
 
@@ -2217,7 +2239,7 @@ struct ChatView: View {
     private func appendMentionPath(_ path: String) {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         input = trimmed.isEmpty ? "\(path) " : "\(input) \(path) "
-        inputFocused = true
+        setComposerFocused(true)
     }
 
     @ViewBuilder
@@ -2675,9 +2697,10 @@ struct ChatView: View {
                             Image(systemName: "plus")
                                 .font(.system(size: showTransferButton ? 19.5 : 21, weight: .regular))
                                 .foregroundStyle(.primary)
-                                .frame(width: showTransferButton ? 32 : 38, height: 42)
+                                .frame(width: showTransferButton ? 32 : 38, height: 40)
                                 .contentShape(Circle())
                         }
+                        .frame(width: showTransferButton ? 32 : 38, height: 40)
                         .disabled(state.isUploadingAttachments || isImportingFiles)
                         .accessibilityLabel("添加附件")
 
@@ -2687,7 +2710,12 @@ struct ChatView: View {
                                     .font(.system(size: composerFontSize))
                                     .lineLimit(1...5)
                                     .focused($inputFocused)
-                                    .padding(.vertical, 10)
+                                    .onChange(of: inputFocused) { focused in
+                                        if composerFocused != focused {
+                                            composerFocused = focused
+                                        }
+                                    }
+                                    .padding(.vertical, 9)
                                     .overlay(alignment: .leading) {
                                         if input.isEmpty {
                                             Text("询问 Antigravity")
@@ -2700,12 +2728,9 @@ struct ChatView: View {
                                 AgyComposerInputView(
                                     text: $input,
                                     fontSize: composerFontSize,
-                                    isFocused: Binding(
-                                        get: { inputFocused },
-                                        set: { inputFocused = $0 }
-                                    )
+                                    tintColor: appearance.accentUIColor,
+                                    isFocused: $composerFocused
                                 )
-                                .padding(.vertical, 4)
                             }
                         }
                         .layoutPriority(1)
@@ -2719,7 +2744,7 @@ struct ChatView: View {
                                 Image(systemName: "arrow.up.right.square")
                                     .font(.system(size: 16))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 30, height: 42)
+                                    .frame(width: 30, height: 40)
                                     .contentShape(Circle())
                             }
                             .buttonStyle(.plain)
@@ -2734,12 +2759,12 @@ struct ChatView: View {
                             Image(systemName: "mic")
                                 .font(.system(size: showTransferButton ? 18 : 19, weight: .regular))
                                 .foregroundStyle(.primary.opacity(isStartingVoiceInput ? 0.35 : 0.78))
-                                .frame(width: showTransferButton ? 34 : 40, height: 42)
+                                .frame(width: showTransferButton ? 34 : 38, height: 40)
                                 .contentShape(Circle())
                         }
                         .disabled(isStartingVoiceInput || speech.isRecording || speech.isTranscribing)
                         .buttonStyle(.plain)
-                        .padding(.trailing, showTransferButton ? 3 : 2)
+                        .padding(.trailing, showTransferButton ? 2 : 1)
                         .contextMenu {
                             if !speech.isCustomSTTEnabled {
                                 Button {
@@ -2811,13 +2836,13 @@ struct ChatView: View {
                 }
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 6.5)
+            .padding(.vertical, 6)
             .background(AgyTheme.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .stroke(inputFocused ? appearance.accent.opacity(0.62)
-                                         : AgyTheme.hairline,
-                            lineWidth: inputFocused ? 1.15 : 0.75)
+                    .stroke(composerFocused ? appearance.accent.opacity(0.62)
+                                            : AgyTheme.hairline,
+                            lineWidth: composerFocused ? 1.15 : 0.75)
             )
             .padding(.horizontal, 14)
             .padding(.top, 6)
@@ -3442,6 +3467,7 @@ private struct ChatMessageListSection: View {
     @State private var turnCursor: Int = -1
     @State private var chatSearchQuery = ""
     @State private var chatSearchIndex = 0
+    @State private var visibleWindowLimit: Int = 90
     @FocusState private var chatSearchFocused: Bool
 
     private func isToolOrNote(_ kind: ChatItemKind) -> Bool {
@@ -3626,119 +3652,222 @@ private struct ChatMessageListSection: View {
                     .onChange(of: chatSearchQuery) { _ in
                         chatSearchIndex = 0
                         let nextKw = chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if !nextKw.isEmpty, let first = units.first(where: { unitMatchesQuery($0, lowerQuery: nextKw) }) {
-                            stickBottom = false
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                proxy.scrollTo(first.id, anchor: .center)
+                        if !nextKw.isEmpty {
+                            if visibleWindowLimit < units.count {
+                                visibleWindowLimit = max(units.count, 90)
+                            }
+                            if let first = units.first(where: { unitMatchesQuery($0, lowerQuery: nextKw) }) {
+                                stickBottom = false
+                                DispatchQueue.main.async {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        proxy.scrollTo(first.id, anchor: .center)
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                List {
+                Group {
                     if state.items.isEmpty {
-                        Group {
-                            if state.loadingSession != nil {
-                                loadingState
-                            } else {
+                        if state.loadingSession != nil {
+                            loadingState
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(AgyTheme.canvas)
+                        } else {
+                            ScrollView(.vertical, showsIndicators: false) {
                                 emptyState
+                                    .frame(maxWidth: readingMaxWidth)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 14)
                             }
+                            .agyScrollDismissesKeyboardInteractively()
+                            .background(AgyTheme.canvas)
                         }
-                        .frame(maxWidth: readingMaxWidth)
-                        .frame(maxWidth: .infinity)
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
-                    }
-
-                    let lastId = units.last?.id
-                    ForEach(units) { unit in
-                        ChatUnitRow(
-                            unit: unit,
-                            isLive: state.isCurrentTaskRunning && lastId == unit.id,
-                            canRecover: !state.isCurrentTaskRunning && lastId == unit.id,
-                            isSearchHighlighted: activeSearchId == unit.id,
-                            fontScaleRaw: appearance.fontScale.rawValue,
-                            accentThemeRaw: appearance.accentTheme.rawValue,
-                            speakingItemId: speech.speakingItemId,
-                            loadingTTSItemId: speech.loadingTTSItemId,
-                            onShowMenu: { item in callbacks.onShowMenu?(item) },
-                            actions: callbacks.rowActions
-                        )
-                        .equatable()
-                        .frame(maxWidth: readingMaxWidth, alignment: .leading)
-                        .frame(maxWidth: .infinity)
-                        .id(unit.id)
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                    }
-
-                    if state.isCurrentTaskRunning {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .scaleEffect(0.7)
-                                .tint(appearance.accent)
-                            Text(state.items.isEmpty ? "正在准备…" : "正在思考与执行…")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(AgyTheme.textSecondary)
-                            Spacer(minLength: 0)
-                        }
-                        .frame(maxWidth: readingMaxWidth, alignment: .leading)
-                        .frame(maxWidth: .infinity)
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                        .id("running")
-                    }
-
-                    Color.clear
-                        .frame(height: 12)
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0))
-                        .id("bottom-sentinel")
-                        .onAppear {
-                            if showBackToBottom {
-                                withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = false }
+                    } else if #available(iOS 16.0, *) {
+                        List {
+                            let lastId = units.last?.id
+                            ForEach(units) { unit in
+                                ChatUnitRow(
+                                    unit: unit,
+                                    isLive: state.isCurrentTaskRunning && lastId == unit.id,
+                                    canRecover: !state.isCurrentTaskRunning && lastId == unit.id,
+                                    isSearchHighlighted: activeSearchId == unit.id,
+                                    fontScaleRaw: appearance.fontScale.rawValue,
+                                    accentThemeRaw: appearance.accentTheme.rawValue,
+                                    speakingItemId: speech.speakingItemId,
+                                    loadingTTSItemId: speech.loadingTTSItemId,
+                                    onShowMenu: { item in callbacks.onShowMenu?(item) },
+                                    actions: callbacks.rowActions
+                                )
+                                .equatable()
+                                .frame(maxWidth: readingMaxWidth, alignment: .leading)
+                                .frame(maxWidth: .infinity)
+                                .id(unit.id)
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                             }
-                            stickBottom = true
-                        }
-                        .onDisappear {
-                            if !stickBottom && !showBackToBottom {
-                                withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = true }
+
+                            if state.isCurrentTaskRunning {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .scaleEffect(0.7)
+                                        .tint(appearance.accent)
+                                    Text("正在思考与执行…")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(AgyTheme.textSecondary)
+                                    Spacer(minLength: 0)
+                                }
+                                .frame(maxWidth: readingMaxWidth, alignment: .leading)
+                                .frame(maxWidth: .infinity)
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                                .id("running")
                             }
+
+                            Color.clear
+                                .frame(height: 12)
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 8, trailing: 0))
+                                .id("bottom-sentinel")
+                                .onAppear {
+                                    if showBackToBottom {
+                                        withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = false }
+                                    }
+                                    stickBottom = true
+                                }
+                                .onDisappear {
+                                    if !stickBottom && !showBackToBottom {
+                                        withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = true }
+                                    }
+                                }
                         }
-                }
-                .listStyle(.plain)
-                .agyScrollContentBackgroundHidden()
-                .environment(\.defaultMinListRowHeight, 8)
-                .background(AgyTheme.canvas)
-                .simultaneousGesture(
-                    // minimumDistance=26 确保短点按（链接/工具卡片/复制/展开）绝不唤醒拖拽识别器，彻底消除点击粘滞
-                    DragGesture(minimumDistance: 26)
-                        .onEnded { value in
-                            if value.translation.height > 32 && abs(value.translation.height) > abs(value.translation.width) {
+                        .listStyle(.plain)
+                        .agyScrollContentBackgroundHidden()
+                        .environment(\.defaultMinListRowHeight, 8)
+                        .background(AgyTheme.canvas)
+                        .agyScrollDismissesKeyboardInteractively()
+                        .agyObserveScrollDrag(
+                            onUserScrollUp: {
+                                stickBottom = false
                                 if !showBackToBottom {
                                     withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = true }
                                 }
-                                stickBottom = false
-                            } else if value.translation.height < -32 && abs(value.translation.height) > abs(value.translation.width) {
+                            },
+                            onUserScrollDown: {
                                 turnCursor = -1
                             }
+                        )
+                        .id(state.currentSession?.id ?? "draft")
+                    } else {
+                        // iOS 15 专用高性能滚动容器：避开 UITableView-backed List 的估算行高跳帧、白底色差、多按钮串触与手势打架
+                        let showAll = !kw.isEmpty || units.count <= visibleWindowLimit
+                        let hiddenCount = showAll ? 0 : (units.count - visibleWindowLimit)
+                        let visibleUnits = showAll ? units : Array(units.suffix(visibleWindowLimit))
+                        let lastId = units.last?.id
+
+                        ScrollView(.vertical, showsIndicators: true) {
+                            LazyVStack(alignment: .leading, spacing: 12) {
+                                if hiddenCount > 0 {
+                                    HStack {
+                                        Spacer(minLength: 0)
+                                        Button {
+                                            visibleWindowLimit += 80
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "clock.arrow.circlepath")
+                                                    .font(.system(size: 11.5, weight: .semibold))
+                                                Text("展开更早的 \(hiddenCount) 条记录")
+                                                    .font(.system(size: 12.5, weight: .medium))
+                                            }
+                                            .foregroundStyle(AgyTheme.textSecondary)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 7)
+                                            .background(AgyTheme.surface, in: Capsule())
+                                            .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.75))
+                                        }
+                                        .buttonStyle(.plain)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .padding(.top, 4)
+                                }
+
+                                ForEach(visibleUnits) { unit in
+                                    ChatUnitRow(
+                                        unit: unit,
+                                        isLive: state.isCurrentTaskRunning && lastId == unit.id,
+                                        canRecover: !state.isCurrentTaskRunning && lastId == unit.id,
+                                        isSearchHighlighted: activeSearchId == unit.id,
+                                        fontScaleRaw: appearance.fontScale.rawValue,
+                                        accentThemeRaw: appearance.accentTheme.rawValue,
+                                        speakingItemId: speech.speakingItemId,
+                                        loadingTTSItemId: speech.loadingTTSItemId,
+                                        onShowMenu: { item in callbacks.onShowMenu?(item) },
+                                        actions: callbacks.rowActions
+                                    )
+                                    .equatable()
+                                    .frame(maxWidth: readingMaxWidth, alignment: .leading)
+                                    .frame(maxWidth: .infinity)
+                                    .id(unit.id)
+                                }
+
+                                if state.isCurrentTaskRunning {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                            .scaleEffect(0.7)
+                                            .tint(appearance.accent)
+                                        Text("正在思考与执行…")
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(AgyTheme.textSecondary)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .frame(maxWidth: readingMaxWidth, alignment: .leading)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.top, 2)
+                                    .id("running")
+                                }
+
+                                Color.clear
+                                    .frame(height: 12)
+                                    .id("bottom-sentinel")
+                                    .onAppear {
+                                        if showBackToBottom {
+                                            withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = false }
+                                        }
+                                        stickBottom = true
+                                    }
+                                    .onDisappear {
+                                        if !stickBottom && !showBackToBottom {
+                                            withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = true }
+                                        }
+                                    }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
+                            .padding(.bottom, 8)
+                            .agyObserveScrollDrag(
+                                onUserScrollUp: {
+                                    stickBottom = false
+                                    if !showBackToBottom {
+                                        withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = true }
+                                    }
+                                },
+                                onUserScrollDown: {
+                                    turnCursor = -1
+                                }
+                            )
                         }
-                )
-                .id(state.currentSession?.id ?? "draft")
-                .agyScrollDismissesKeyboardInteractively()
-                .overlay {
-                    if state.loadingSession != nil && state.items.isEmpty {
-                        loadingState
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(AgyTheme.canvas)
+                        .background(AgyTheme.canvas)
+                        .id(state.currentSession?.id ?? "draft")
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .bottomTrailing) {
-                    floatingButtons(proxy)
+                    floatingButtons(proxy, totalUnits: units.count)
                         .padding(.trailing, 14)
                         .padding(.bottom, 12)
                         .animation(.easeOut(duration: 0.16), value: showBackToBottom)
@@ -3786,6 +3915,7 @@ private struct ChatMessageListSection: View {
                 }
                 .onChange(of: state.currentSession?.id) { _ in
                     turnCursor = -1
+                    visibleWindowLimit = 90
                     chatSearchQuery = ""
                     chatSearchIndex = 0
                     forceScrollToBottom(proxy)
@@ -3812,7 +3942,7 @@ private struct ChatMessageListSection: View {
     }
 
     @ViewBuilder
-    private func floatingButtons(_ proxy: ScrollViewProxy) -> some View {
+    private func floatingButtons(_ proxy: ScrollViewProxy, totalUnits: Int) -> some View {
         if showBackToBottom {
             let users = userTurns
             VStack(spacing: 8) {
@@ -3820,10 +3950,15 @@ private struct ChatMessageListSection: View {
                     let canUp = prevIndex(in: users) != nil
                     Button {
                         guard let i = prevIndex(in: users) else { return }
+                        if visibleWindowLimit < totalUnits {
+                            visibleWindowLimit = max(totalUnits, 90)
+                        }
                         turnCursor = i
                         stickBottom = false
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            proxy.scrollTo(users[i].1.id, anchor: .top)
+                        DispatchQueue.main.async {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                proxy.scrollTo(users[i].1.id, anchor: .top)
+                            }
                         }
                     } label: {
                         fabIcon("chevron.up", disabled: !canUp)
@@ -3836,9 +3971,15 @@ private struct ChatMessageListSection: View {
                     let canDown = nextIndex(in: users) != nil
                     Button {
                         guard let i = nextIndex(in: users) else { return }
+                        if visibleWindowLimit < totalUnits {
+                            visibleWindowLimit = max(totalUnits, 90)
+                        }
                         turnCursor = i
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            proxy.scrollTo(users[i].1.id, anchor: .top)
+                        stickBottom = false
+                        DispatchQueue.main.async {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                proxy.scrollTo(users[i].1.id, anchor: .top)
+                            }
                         }
                     } label: {
                         fabIcon("chevron.down", disabled: !canDown)

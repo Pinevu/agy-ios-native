@@ -6,6 +6,7 @@ final class AgyAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        AgyIOS15Appearance.configureIfNeeded()
         Task { @MainActor in
             LocalNotificationManager.shared.configureDelegate()
             if SpeakerVerificationManager.shared.isEffectivelyActive {

@@ -142,12 +142,23 @@ final class GlobalOverlayWindowManager {
         self.floatingVoiceHost = host
     }
 
+    private func restoreMainAppKeyWindow() {
+        guard let scene = activeWindowScene else { return }
+        if let mainWin = scene.windows.first(where: { $0.windowLevel == .normal && !$0.isHidden }) {
+            if !mainWin.isKeyWindow {
+                mainWin.makeKey()
+            }
+        }
+    }
+
     /// 同步敏感功能与唤醒声纹门禁顶层窗口（alert+8，覆盖所有 .sheet / 全屏通话，支持备用验证且不冲突）
     func updateVoiceprintGate(speakerVerify: SpeakerVerificationManager, appLock: AppLockManager, visible: Bool) {
         guard visible else {
+            let hadWindow = voiceprintGateWindow != nil
             voiceprintGateWindow?.isHidden = true
             voiceprintGateWindow = nil
             voiceprintGateHost = nil
+            if hadWindow { restoreMainAppKeyWindow() }
             return
         }
 
@@ -182,9 +193,11 @@ final class GlobalOverlayWindowManager {
     func updateLockOverlay(appLock: AppLockManager, showLocked: Bool, privacyShieldOnly: Bool) {
         let shouldShow = showLocked || privacyShieldOnly
         guard shouldShow else {
+            let hadWindow = lockWindow != nil
             lockWindow?.isHidden = true
             lockWindow = nil
             lockHost = nil
+            if hadWindow { restoreMainAppKeyWindow() }
             return
         }
 

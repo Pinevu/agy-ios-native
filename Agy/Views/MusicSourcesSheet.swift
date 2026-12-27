@@ -426,6 +426,7 @@ struct MusicServerEditorSheet: View {
                             Text(k.displayName).tag(k)
                         }
                     }
+                    .pickerStyle(.menu)
                     Text(kind.hintText)
                         .font(.caption)
                         .foregroundStyle(.secondary)

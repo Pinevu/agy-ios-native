@@ -267,6 +267,7 @@ struct AgentMemorySheet: View {
                         Text(lang).tag(lang)
                     }
                 }
+                .pickerStyle(.menu)
                 .onChange(of: soul.language) { _ in dirty = true }
             }
 

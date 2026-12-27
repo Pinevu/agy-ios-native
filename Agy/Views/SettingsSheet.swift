@@ -332,6 +332,7 @@ struct SettingsSheet: View {
                             tint: .orange
                         )
                     }
+                    .pickerStyle(.menu)
 
                     Picker(selection: $appearance.fontScale) {
                         ForEach(FontScaleLevel.allCases) { lv in
@@ -344,6 +345,7 @@ struct SettingsSheet: View {
                             tint: .blue
                         )
                     }
+                    .pickerStyle(.menu)
 
                     VStack(alignment: .leading, spacing: 12) {
                         settingsRow(

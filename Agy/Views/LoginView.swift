@@ -145,7 +145,11 @@ struct LoginView: View {
             }
             .agyScrollDismissesKeyboardInteractively()
         }
-        .onAppear { focused = true }
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                if !showInstances { focused = true }
+            }
+        }
         .sheet(isPresented: $showInstances) {
             InstancesSheet()
                 .agyPresentationDetents([.medium, .large])

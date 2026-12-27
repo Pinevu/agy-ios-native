@@ -40,27 +40,28 @@ struct MarkdownView: View {
             }
 
         case .bullets(let arr):
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(arr.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    HStack(alignment: .top, spacing: 9) {
                         Circle()
                             .fill(AgyTheme.textTertiary)
                             .frame(width: 5, height: 5)
-                            .offset(y: -3)
+                            .padding(.top, max(6, (appearance.bodySize * 0.45).rounded()))
                         ParagraphView(text: item, isLive: isLive, appearance: appearance)
                     }
                 }
             }
 
         case .numbered(let start, let arr):
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(arr.enumerated()), id: \.offset) { idx, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    HStack(alignment: .top, spacing: 9) {
                         Text("\(start + idx).")
                             .font(.system(size: appearance.bodySize - 0.5, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(AgyTheme.textSecondary)
                             .frame(minWidth: 22, alignment: .leading)
+                            .padding(.top, 0.5)
                         ParagraphView(text: item, isLive: isLive, appearance: appearance)
                     }
                 }
@@ -70,20 +71,20 @@ struct MarkdownView: View {
             if let callout = Callout.parse(t) {
                 CalloutView(isLive: isLive, callout: callout, appearance: appearance)
             } else {
-                HStack(alignment: .top, spacing: 10) {
+                ParagraphView(
+                    text: t,
+                    isLive: isLive,
+                    textUIColor: AgyTheme.textSecondaryUI,
+                    textColorTag: "sec",
+                    appearance: appearance
+                )
+                .foregroundStyle(AgyTheme.textSecondary)
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                         .fill(appearance.accent.opacity(0.65))
                         .frame(width: 2.5)
-                    ParagraphView(
-                        text: t,
-                        isLive: isLive,
-                        textUIColor: AgyTheme.textSecondaryUI,
-                        textColorTag: "sec",
-                        appearance: appearance
-                    )
-                    .foregroundStyle(AgyTheme.textSecondary)
                 }
-                .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 2)
             }
 
@@ -166,33 +167,33 @@ struct CalloutView: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Image(systemName: callout.icon)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(callout.title ?? callout.kind.capitalized)
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(tintColor)
+
+            if !callout.body.isEmpty {
+                ParagraphView(
+                    text: callout.body,
+                    isLive: isLive,
+                    textUIColor: AgyTheme.textSecondaryUI,
+                    textColorTag: "sec",
+                    appearance: appearance
+                )
+                .foregroundStyle(AgyTheme.textSecondary)
+            }
+        }
+        .padding(.vertical, 1)
+        .padding(.leading, 12)
+        .overlay(alignment: .leading) {
             RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                 .fill(tintColor.opacity(0.85))
                 .frame(width: 2.5)
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 5) {
-                    Image(systemName: callout.icon)
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(callout.title ?? callout.kind.capitalized)
-                        .font(.system(size: 12, weight: .semibold))
-                    Spacer(minLength: 0)
-                }
-                .foregroundStyle(tintColor)
-
-                if !callout.body.isEmpty {
-                    ParagraphView(
-                        text: callout.body,
-                        isLive: isLive,
-                        textUIColor: AgyTheme.textSecondaryUI,
-                        textColorTag: "sec",
-                        appearance: appearance
-                    )
-                    .foregroundStyle(AgyTheme.textSecondary)
-                }
-            }
-            .padding(.vertical, 1)
         }
         .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -204,7 +205,7 @@ struct CalloutView: View {
     }
 }
 
-/// 段落富文本缓存：避免历史消息滚动/重绘时重复构建 NSAttributedString 与 UIFontDescriptor
+/// 段落富文本缓存：避免历史消息滚动/重绘时重复构建 NSAttributedString / AttributedString 与链接检测
 private enum ParagraphAttrCache {
     static let cache: NSCache<NSString, NSAttributedString> = {
         let c = NSCache<NSString, NSAttributedString>()
@@ -212,6 +213,20 @@ private enum ParagraphAttrCache {
         c.totalCostLimit = 10 * 1024 * 1024
         return c
     }()
+
+    final class SwiftUIAttrBox: NSObject {
+        let value: AttributedString
+        init(_ v: AttributedString) { self.value = v }
+    }
+
+    static let swiftUICache: NSCache<NSString, SwiftUIAttrBox> = {
+        let c = NSCache<NSString, SwiftUIAttrBox>()
+        c.countLimit = 600
+        c.totalCostLimit = 10 * 1024 * 1024
+        return c
+    }()
+
+    static let linkDetector: NSDataDetector? = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
 }
 
 /// 段落：原生 UIKit NSAttributedString 完整保留粗体/标题字重/行内代码/行内公式，混排图片不丢失
@@ -259,7 +274,11 @@ struct ParagraphView: View {
         return out
     }
 
-    private func makeSwiftUIAttributed(_ inputSegs: [InlineSeg]) -> AttributedString {
+    private func makeSwiftUIAttributed(_ inputSegs: [InlineSeg], cacheKey: String? = nil, detectLinks: Bool = false) -> AttributedString {
+        if let cacheKey, let hit = ParagraphAttrCache.swiftUICache.object(forKey: cacheKey as NSString) {
+            return hit.value
+        }
+
         var out = AttributedString()
         let bodyPt = effectiveBodySize
         let codePt = appearance.inlineCodeSize
@@ -276,6 +295,20 @@ struct ParagraphView: View {
                 } else {
                     let weight: Font.Weight = baseBold ? .bold : (bold ? .semibold : .regular)
                     a.font = .system(size: bodyPt, weight: weight)
+                    if detectLinks,
+                       (t.contains("://") || t.contains("www.") || t.contains("mailto:")),
+                       let detector = ParagraphAttrCache.linkDetector {
+                        let ns = t as NSString
+                        let matches = detector.matches(in: t, options: [], range: NSRange(location: 0, length: ns.length))
+                        for m in matches {
+                            guard let url = m.url,
+                                  let strRange = Range(m.range, in: t),
+                                  let lower = AttributedString.Index(strRange.lowerBound, within: a),
+                                  let upper = AttributedString.Index(strRange.upperBound, within: a) else { continue }
+                            a[lower..<upper].link = url
+                            a[lower..<upper].foregroundColor = accent
+                        }
+                    }
                 }
                 out.append(a)
             case .math(let tex):
@@ -285,6 +318,9 @@ struct ParagraphView: View {
             case .image:
                 continue
             }
+        }
+        if let cacheKey {
+            ParagraphAttrCache.swiftUICache.setObject(ParagraphAttrCache.SwiftUIAttrBox(out), forKey: cacheKey as NSString)
         }
         return out
     }
@@ -360,12 +396,12 @@ struct ParagraphView: View {
     @ViewBuilder
     private func inlineRunView(_ runSegs: [InlineSeg], rawCacheSource: String?) -> some View {
         if isLive {
-            Text(makeSwiftUIAttributed(runSegs))
+            Text(makeSwiftUIAttributed(runSegs, cacheKey: nil, detectLinks: false))
                 .foregroundStyle(Color(uiColor: textUIColor))
                 .lineSpacing(5.5)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
+        } else if #available(iOS 16.0, *) {
             let key = rawCacheSource.map { cacheKey(for: $0) }
             SelectableText(
                 attributed: makeNSAttributed(runSegs, cacheKey: key, lineGap: 5.5),
@@ -375,6 +411,15 @@ struct ParagraphView: View {
                 measurementCacheKey: (rawCacheSource?.count ?? 9999) <= 1800 ? key : nil
             )
             .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            // iOS 15 零 UITextView 高性能路径：缓存 AttributedString + 原生可点击链接，彻底消灭每屏十余个 UITextView 引发的滚动卡顿与高度重排跳帧
+            let key = rawCacheSource.map { "su|\(cacheKey(for: $0))" }
+            Text(makeSwiftUIAttributed(runSegs, cacheKey: key, detectLinks: true))
+                .foregroundStyle(Color(uiColor: textUIColor))
+                .lineSpacing(5.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
         }
     }
 

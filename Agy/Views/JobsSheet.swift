@@ -275,6 +275,7 @@ struct JobEditorSheet: View {
                             Text(m.name).tag(m.id)
                         }
                     }
+                    .pickerStyle(.menu)
                 }
 
                 Section("提示词（Prompt）") {
