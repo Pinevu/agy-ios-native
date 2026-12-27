@@ -369,7 +369,7 @@ final class AgyRawWebSocket: NSObject, @unchecked Sendable {
 
             var payload = readBuffer.subdata(in: (readBuffer.startIndex + cursor)..<(readBuffer.startIndex + totalFrameBytes))
             readBuffer.removeSubrange(readBuffer.startIndex..<(readBuffer.startIndex + totalFrameBytes))
-            if readBuffer.isEmpty && readBuffer.capacity > 262_144 {
+            if readBuffer.isEmpty {
                 readBuffer = Data()
             }
 
