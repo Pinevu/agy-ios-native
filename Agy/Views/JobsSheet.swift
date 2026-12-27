@@ -269,13 +269,11 @@ struct JobEditorSheet: View {
                 }
 
                 Section("执行模型") {
-                    Picker("模型", selection: $selectedModel) {
-                        Text("跟随默认").tag("")
-                        ForEach(state.modelOptions) { m in
-                            Text(m.name).tag(m.id)
-                        }
-                    }
-                    .pickerStyle(.menu)
+                    AgyFormMenuPicker(
+                        title: "模型",
+                        selection: $selectedModel,
+                        options: [(value: "", label: "跟随默认")] + state.modelOptions.map { (value: $0.id, label: $0.name) }
+                    )
                 }
 
                 Section("提示词（Prompt）") {

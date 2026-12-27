@@ -421,12 +421,11 @@ struct MusicServerEditorSheet: View {
         AgyNavStack {
             Form {
                 Section {
-                    Picker("服务器协议", selection: $kind) {
-                        ForEach(SelfHostedServerKind.allCases) { k in
-                            Text(k.displayName).tag(k)
-                        }
-                    }
-                    .pickerStyle(.menu)
+                    AgyFormMenuPicker(
+                        title: "服务器协议",
+                        selection: $kind,
+                        options: SelfHostedServerKind.allCases.map { (value: $0, label: $0.displayName) }
+                    )
                     Text(kind.hintText)
                         .font(.caption)
                         .foregroundStyle(.secondary)

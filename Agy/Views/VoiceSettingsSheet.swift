@@ -479,12 +479,14 @@ struct VoiceSettingsSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    Picker("PCM 采样率", selection: $liveDraft.sampleRate) {
-                        Text("24000 Hz（推荐标准）").tag(24000)
-                        Text("16000 Hz（省流量）").tag(16000)
-                    }
-                    .pickerStyle(.menu)
-                    .onChange(of: liveDraft.sampleRate) { _ in dirty = true }
+                    AgyFormMenuPicker(
+                        title: "PCM 采样率",
+                        selection: $liveDraft.sampleRate,
+                        options: [
+                            (value: 24000, label: "24000 Hz（推荐）"),
+                            (value: 16000, label: "16000 Hz（省流量）")
+                        ]
+                    ) { _ in dirty = true }
                 }
             } header: {
                 Text("动态模型与音色")
@@ -493,13 +495,11 @@ struct VoiceSettingsSheet: View {
             }
 
             Section {
-                Picker("Antigravity 桥接模式", selection: $liveDraft.routingMode) {
-                    ForEach(RealtimeRoutingMode.allCases) { m in
-                        Text(m.label).tag(m)
-                    }
-                }
-                .pickerStyle(.menu)
-                .onChange(of: liveDraft.routingMode) { _ in dirty = true }
+                AgyFormMenuPicker(
+                    title: "桥接模式",
+                    selection: $liveDraft.routingMode,
+                    options: RealtimeRoutingMode.allCases.map { (value: $0, label: $0.label) }
+                ) { _ in dirty = true }
 
                 if liveDraft.routingMode != .voiceOnly {
                     Toggle("派发任务前先向我确认", isOn: $liveDraft.confirmBeforeDispatch)
@@ -542,7 +542,7 @@ struct VoiceSettingsSheet: View {
                 Toggle("默认开启实时字幕", isOn: $liveDraft.showCaptionsByDefault)
                     .onChange(of: liveDraft.showCaptionsByDefault) { _ in dirty = true }
 
-                Toggle("默认扬声器外放（硬件回声消除）", isOn: $liveDraft.preferSpeaker)
+                Toggle("默认扬声器外放", isOn: $liveDraft.preferSpeaker)
                     .onChange(of: liveDraft.preferSpeaker) { _ in dirty = true }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -558,48 +558,50 @@ struct VoiceSettingsSheet: View {
                 Text(liveDraft.routingMode.detail)
             }
 
-            Section {
-                Toggle(isOn: Binding(
-                    get: { speakerVerify.config.enabled },
-                    set: { wantOn in
-                        if wantOn && !speakerVerify.isEnrolled {
-                            withAnimation { tab = 3 }
-                            state.showToast("请先录制 3~5 句机主声纹后再开启")
-                        } else {
-                            speakerVerify.setEnabled(wantOn)
+            if !VoiceprintEnrollmentPhrase.defaults.isEmpty {
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { speakerVerify.config.enabled },
+                        set: { wantOn in
+                            if wantOn && !speakerVerify.isEnrolled {
+                                withAnimation { tab = 3 }
+                                state.showToast("请先录制 3~5 句机主声纹后再开启")
+                            } else {
+                                speakerVerify.setEnabled(wantOn)
+                            }
+                        }
+                    )) {
+                        HStack(spacing: 8) {
+                            Image(systemName: speakerVerify.isEffectivelyActive ? "checkmark.shield.fill" : "shield")
+                                .foregroundStyle(speakerVerify.isEffectivelyActive ? Color.green : Color.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("机主声纹门禁")
+                                Text(speakerVerify.isEnrolled
+                                     ? "已注册 \(speakerVerify.profile?.templates.count ?? 0) 条声纹 · 阈值 \(String(format: "%.2f", speakerVerify.config.threshold))"
+                                     : "仅机主声音可触发实时语音，拦截旁人干扰")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
-                )) {
-                    HStack(spacing: 8) {
-                        Image(systemName: speakerVerify.isEffectivelyActive ? "checkmark.shield.fill" : "shield")
-                            .foregroundStyle(speakerVerify.isEffectivelyActive ? Color.green : Color.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("机主声纹门禁")
-                            Text(speakerVerify.isEnrolled
-                                 ? "已注册 \(speakerVerify.profile?.templates.count ?? 0) 条声纹 · 阈值 \(String(format: "%.2f", speakerVerify.config.threshold))"
-                                 : "仅机主声音可触发实时语音，拦截旁人干扰")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
 
-                Button {
-                    withAnimation { tab = 3 }
-                } label: {
-                    HStack {
-                        Label(speakerVerify.isEnrolled ? "管理声纹模板与阈值测试" : "去录制机主声纹（3~5 句）", systemImage: "waveform.circle.fill")
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                    Button {
+                        withAnimation { tab = 3 }
+                    } label: {
+                        HStack {
+                            Label(speakerVerify.isEnrolled ? "管理声纹模板与阈值测试" : "去录制机主声纹（3~5 句）", systemImage: "waveform.circle.fill")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
+                    .buttonStyle(.borderless)
+                } header: {
+                    Text("端侧声纹安全")
+                } footer: {
+                    Text("当前为 iOS 15.1.1 轻量版，已停用端侧声纹大模型（保留系统 Face ID / 密码应用锁）。")
                 }
-                .buttonStyle(.borderless)
-            } header: {
-                Text("端侧声纹安全")
-            } footer: {
-                Text("当前为 iOS 15.1.1 轻量版，已停用端侧声纹大模型（保留系统 Face ID / 密码应用锁）。")
             }
 
             Section("连通性实测") {
@@ -1202,13 +1204,11 @@ struct VoiceSettingsSheet: View {
                             .onChange(of: ttsDraft.voice) { _ in dirty = true }
                     }
 
-                    Picker("音频格式", selection: $ttsDraft.responseFormat) {
-                        ForEach(Self.audioFormats, id: \.self) { fmt in
-                            Text(fmt.uppercased()).tag(fmt)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .onChange(of: ttsDraft.responseFormat) { _ in dirty = true }
+                    AgyFormMenuPicker(
+                        title: "音频格式",
+                        selection: $ttsDraft.responseFormat,
+                        options: Self.audioFormats.map { (value: $0, label: $0.uppercased()) }
+                    ) { _ in dirty = true }
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -1324,12 +1324,14 @@ struct VoiceSettingsSheet: View {
 
             if sttDraft.mode == .system {
                 Section("系统听写语言") {
-                    Picker("默认识别语言", selection: $sttLocaleDraft) {
-                        Text("简体中文 (zh-CN)").tag("zh-CN")
-                        Text("English (en-US)").tag("en-US")
-                    }
-                    .pickerStyle(.menu)
-                    .onChange(of: sttLocaleDraft) { _ in dirty = true }
+                    AgyFormMenuPicker(
+                        title: "默认识别语言",
+                        selection: $sttLocaleDraft,
+                        options: [
+                            (value: "zh-CN", label: "简体中文 (zh-CN)"),
+                            (value: "en-US", label: "English (en-US)")
+                        ]
+                    ) { _ in dirty = true }
                 }
             } else {
                 Section {
@@ -1423,13 +1425,11 @@ struct VoiceSettingsSheet: View {
                             .onChange(of: sttDraft.model) { _ in dirty = true }
                     }
 
-                    Picker("目标语言", selection: $sttDraft.language) {
-                        ForEach(Self.sttLanguages, id: \.id) { opt in
-                            Text(opt.label).tag(opt.id)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .onChange(of: sttDraft.language) { _ in dirty = true }
+                    AgyFormMenuPicker(
+                        title: "目标语言",
+                        selection: $sttDraft.language,
+                        options: Self.sttLanguages.map { (value: $0.id, label: $0.label) }
+                    ) { _ in dirty = true }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("上下文提示词 / 专有名词词表（可选）")

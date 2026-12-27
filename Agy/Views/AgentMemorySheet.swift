@@ -262,13 +262,11 @@ struct AgentMemorySheet: View {
                     TextField("例如：资深 iOS 与 Linux 全栈工程师", text: $soul.role)
                         .onChange(of: soul.role) { _ in dirty = true }
                 }
-                Picker("首选语言", selection: $soul.language) {
-                    ForEach(Self.langOptions, id: \.self) { lang in
-                        Text(lang).tag(lang)
-                    }
-                }
-                .pickerStyle(.menu)
-                .onChange(of: soul.language) { _ in dirty = true }
+                AgyFormMenuPicker(
+                    title: "首选语言",
+                    selection: $soul.language,
+                    options: Self.langOptions.map { (value: $0, label: $0) }
+                ) { _ in dirty = true }
             }
 
             Section {

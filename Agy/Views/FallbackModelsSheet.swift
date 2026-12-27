@@ -416,11 +416,11 @@ struct FallbackProviderEditorSheet: View {
                     }
 
                     if !fetchedModels.isEmpty {
-                        Picker("从接口选择模型", selection: $model) {
-                            ForEach(fetchedModels, id: \.self) { mid in
-                                Text(mid).tag(mid)
-                            }
-                        }
+                        AgyFormMenuPicker(
+                            title: "选择模型",
+                            selection: $model,
+                            options: fetchedModels.map { (value: $0, label: $0) }
+                        )
                     }
 
                     Stepper("兜底优先级：\(priority)（越小越先用）", value: $priority, in: 1...20)

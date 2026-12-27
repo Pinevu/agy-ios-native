@@ -37,9 +37,10 @@ private struct SettingsVoiceRow: View {
                 .background(AgyTheme.surfacePill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AgyTheme.hairline, lineWidth: 0.6))
 
-            Text("语音服务 (Live / TTS / STT)")
+            Text("语音服务")
                 .font(.system(size: 15))
                 .foregroundStyle(AgyTheme.textPrimary)
+                .lineLimit(1)
 
             Spacer(minLength: 4)
 
@@ -50,6 +51,7 @@ private struct SettingsVoiceRow: View {
                 .padding(.vertical, 3)
                 .background(AgyTheme.surfacePill, in: Capsule())
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.vertical, 1)
     }
@@ -135,6 +137,14 @@ struct SettingsSheet: View {
 
     private var memoryActiveBadge: String? {
         (!state.globalMemory.isEmpty || !state.memoryFiles.isEmpty || !state.agentSoul.rules.isEmpty) ? "已生效" : nil
+    }
+
+    private var appearanceModeLabel: String {
+        switch state.appearanceMode {
+        case "light": return "浅色"
+        case "dark": return "深色"
+        default: return "跟随系统"
+        }
     }
 
     private var accountSummaryBadge: String? {
@@ -243,7 +253,7 @@ struct SettingsSheet: View {
 
                     settingsNavLink(route: .fallbackModels) {
                         settingsRow(
-                            title: "备用第三方模型 (OpenAI)",
+                            title: "备用第三方模型",
                             icon: "arrow.triangle.branch",
                             tint: .orange,
                             badge: "兜底"
@@ -321,31 +331,53 @@ struct SettingsSheet: View {
                         SettingsVoiceRow()
                     }
 
-                    Picker(selection: $state.appearanceMode) {
-                        Text("跟随系统").tag("system")
-                        Text("浅色").tag("light")
-                        Text("深色").tag("dark")
-                    } label: {
+                    HStack(spacing: 8) {
                         settingsRow(
                             title: "外观主题",
                             icon: state.isDarkEffective ? "moon.fill" : "sun.max.fill",
                             tint: .orange
                         )
-                    }
-                    .pickerStyle(.menu)
-
-                    Picker(selection: $appearance.fontScale) {
-                        ForEach(FontScaleLevel.allCases) { lv in
-                            Text(lv.label).tag(lv)
+                        Menu {
+                            ForEach([("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")], id: \.0) { value, label in
+                                Button {
+                                    state.appearanceMode = value
+                                } label: {
+                                    if state.appearanceMode == value {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            AgyMenuPillLabel(text: appearanceModeLabel)
                         }
-                    } label: {
+                        .buttonStyle(.borderless)
+                    }
+
+                    HStack(spacing: 8) {
                         settingsRow(
                             title: "聊天字号",
                             icon: "textformat.size",
                             tint: .blue
                         )
+                        Menu {
+                            ForEach(FontScaleLevel.allCases) { lv in
+                                Button {
+                                    appearance.fontScale = lv
+                                } label: {
+                                    if appearance.fontScale == lv {
+                                        Label(lv.label, systemImage: "checkmark")
+                                    } else {
+                                        Text(lv.label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            AgyMenuPillLabel(text: appearance.fontScale.label)
+                        }
+                        .buttonStyle(.borderless)
                     }
-                    .pickerStyle(.menu)
 
                     VStack(alignment: .leading, spacing: 12) {
                         settingsRow(
@@ -391,23 +423,25 @@ struct SettingsSheet: View {
                     .padding(.vertical, 4)
                 }
 
-                // 4. 灵动岛与隐私安全
+                // 4. 通知与隐私安全（iOS 15.1.1 不支持灵动岛，自动隐藏灵动岛与组件剥离提示）
                 Section {
-                    Toggle(isOn: $state.liveActivityEnabled) {
-                        settingsRow(
-                            title: "任务灵动岛",
-                            icon: "capsule.inset.filled",
-                            tint: .blue,
-                            badge: AgySharedStore.hasEmbeddedWidgetExtension ? nil : "当前包已剥离"
-                        )
-                    }
+                    if #available(iOS 16.1, *) {
+                        Toggle(isOn: $state.liveActivityEnabled) {
+                            settingsRow(
+                                title: "任务灵动岛",
+                                icon: "capsule.inset.filled",
+                                tint: .blue,
+                                badge: AgySharedStore.hasEmbeddedWidgetExtension ? nil : "当前包已剥离"
+                            )
+                        }
 
-                    Toggle(isOn: $state.liveActivityPrivacyMode) {
-                        settingsRow(
-                            title: "锁屏隐私模式",
-                            icon: "eye.slash.fill",
-                            tint: .gray
-                        )
+                        Toggle(isOn: $state.liveActivityPrivacyMode) {
+                            settingsRow(
+                                title: "锁屏隐私模式",
+                                icon: "eye.slash.fill",
+                                tint: .gray
+                            )
+                        }
                     }
 
                     Toggle(isOn: Binding(
@@ -452,13 +486,19 @@ struct SettingsSheet: View {
                         )
                     }
 
-                    settingsNavLink(route: .voiceprint) {
-                        SettingsVoiceprintRow()
+                    if !VoiceprintEnrollmentPhrase.defaults.isEmpty {
+                        settingsNavLink(route: .voiceprint) {
+                            SettingsVoiceprintRow()
+                        }
                     }
                 } header: {
-                    Text("灵动岛与隐私安全")
+                    if #available(iOS 16.1, *) {
+                        Text("灵动岛与隐私安全")
+                    } else {
+                        Text("通知与隐私安全")
+                    }
                 } footer: {
-                    if !AgySharedStore.hasEmbeddedWidgetExtension {
+                    if #available(iOS 16.1, *), !AgySharedStore.hasEmbeddedWidgetExtension {
                         Text("当前安装的签名包未包含 Widget 扩展（个人单包签名已剥离 PlugIns），灵动岛与桌面小组件不可用；本地任务完成通知与生物识别应用锁可正常使用。")
                             .font(.system(size: 11.5))
                     }
@@ -574,7 +614,9 @@ struct SettingsSheet: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            capTag("灵动岛扩展", active: AgySharedStore.hasEmbeddedWidgetExtension)
+                            if #available(iOS 16.1, *) {
+                                capTag("灵动岛扩展", active: AgySharedStore.hasEmbeddedWidgetExtension)
+                            }
                             capTag("App Group", active: AgySharedStore.resolvedAppGroupId != nil)
                             capTag("大内存上限", active: info.hasIncreasedMemory)
                             capTag("时效通知", active: info.hasTimeSensitiveNotifications)
@@ -895,6 +937,7 @@ struct SettingsSheet: View {
             Text(title)
                 .font(.system(size: 15))
                 .foregroundStyle(AgyTheme.textPrimary)
+                .lineLimit(1)
 
             Spacer(minLength: 4)
 
@@ -906,6 +949,7 @@ struct SettingsSheet: View {
                     .padding(.vertical, 3)
                     .background(AgyTheme.surfacePill, in: Capsule())
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.vertical, 1)

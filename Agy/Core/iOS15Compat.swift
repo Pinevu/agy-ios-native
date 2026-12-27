@@ -431,6 +431,74 @@ struct AgyLabeledRow: View {
     }
 }
 
+/// 统一的下拉菜单值胶囊（解决 iOS 15 下 Form/List 内 Picker(.menu) 丢标题丢图标、变裸蓝字的缺陷）
+struct AgyMenuPillLabel: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 4.5) {
+            Text(text)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(AgyTheme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(AgyTheme.textTertiary)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(AgyTheme.surfacePill, in: Capsule())
+        .overlay(Capsule().stroke(AgyTheme.hairline, lineWidth: 0.6))
+        .contentShape(Capsule())
+    }
+}
+
+/// 兼容 iOS 15 的表单下拉选择行（左标题、右胶囊 Menu，杜绝 iOS 15 丢失标题）
+struct AgyFormMenuPicker<SelectionValue: Hashable>: View {
+    let title: String
+    @Binding var selection: SelectionValue
+    let options: [(value: SelectionValue, label: String)]
+    var onChange: ((SelectionValue) -> Void)? = nil
+
+    private var currentLabel: String {
+        options.first(where: { $0.value == selection })?.label ?? ""
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.system(size: 15))
+                .foregroundStyle(AgyTheme.textPrimary)
+                .lineLimit(1)
+                .layoutPriority(1)
+
+            Spacer(minLength: 8)
+
+            Menu {
+                ForEach(Array(options.enumerated()), id: \.offset) { _, opt in
+                    Button {
+                        if selection != opt.value {
+                            selection = opt.value
+                            onChange?(opt.value)
+                        }
+                    } label: {
+                        if selection == opt.value {
+                            Label(opt.label, systemImage: "checkmark")
+                        } else {
+                            Text(opt.label)
+                        }
+                    }
+                }
+            } label: {
+                AgyMenuPillLabel(text: currentLabel)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.vertical, 1)
+    }
+}
+
 /// 兼容 iOS 15 的日期格式化工具（替代 Date.formatted(date:time:)）
 enum AgyDateFormat {
     private static let shortDateTimeFmt: DateFormatter = {
