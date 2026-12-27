@@ -1156,13 +1156,13 @@ extension AppState {
     func sendQueuedPromptToBackgroundSession(_ prompt: String, sessionKey: String, conversationId targetConv: String?) async -> Bool {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        let model = sessionModels[sessionKey]
+        let targetModel = sessionModels[sessionKey]
             ?? targetConv.flatMap { sessionModels[$0] }
-            ?? selectedModel
+            ?? self.model
         do {
-            let r = try await api.send(
+            let r = try await api.run(
                 prompt: trimmed,
-                model: model,
+                model: targetModel,
                 conversationId: targetConv,
                 sessionId: sessionKey.hasPrefix("draft-") ? nil : sessionKey,
                 effort: reasoningEffort.isEmpty ? nil : reasoningEffort,
@@ -1171,8 +1171,8 @@ extension AppState {
             )
             let newTaskId = r.id
             let resolvedConv = (r.conversationId?.isEmpty == false ? r.conversationId : targetConv)
-            rememberModel(model, forSessionId: sessionKey, conversationId: resolvedConv)
-            let userBubble = ChatItem(kind: .user(text: trimmed, attachments: [], remotePaths: []), rawText: trimmed, taskId: newTaskId)
+            rememberModel(targetModel, forSessionId: sessionKey, conversationId: resolvedConv)
+            let userBubble = ChatItem(kind: .user(text: trimmed, attachments: [], remotePaths: []), taskId: newTaskId, rawText: trimmed)
             var buf = sessionItems[sessionKey] ?? []
             buf.append(userBubble)
             sessionItems[sessionKey] = buf
