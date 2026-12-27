@@ -249,7 +249,7 @@ struct LiveCaptionEntry: Identifiable, Equatable {
     }
 }
 
-// MARK: - 线程安全传输态（供后台 WebSocket 收发直接读写，零 MainActor 阻塞）
+// MARK: - 线程安全传输态（供后台 WebSocket 收发直接读写，零 MainActor 阻塞 + 背压保护 + 活跃度追踪）
 
 private final class RealtimeTransportGuard: @unchecked Sendable {
     private let lock = NSLock()
@@ -258,14 +258,25 @@ private final class RealtimeTransportGuard: @unchecked Sendable {
     private var muted: Bool = false
     private var cancelledResponseIds: Set<String> = []
     private var wsTask: URLSessionWebSocketTask?
+    private var inFlightMicSends: Int = 0
+    private var consecutiveSendFailures: Int = 0
+    private var consecutivePingFailures: Int = 0
+    private var lastInboundAt: CFTimeInterval = 0
+    private var speakingNotified: Bool = false
 
     func reset(epoch: Int, wsTask: URLSessionWebSocketTask?) {
+        let now = CACurrentMediaTime()
         lock.lock()
         self.epoch = epoch
         self.wsTask = wsTask
         self.sessionReady = false
         self.muted = false
         self.cancelledResponseIds.removeAll()
+        self.inFlightMicSends = 0
+        self.consecutiveSendFailures = 0
+        self.consecutivePingFailures = 0
+        self.lastInboundAt = now
+        self.speakingNotified = false
         lock.unlock()
     }
 
@@ -275,6 +286,10 @@ private final class RealtimeTransportGuard: @unchecked Sendable {
         self.wsTask = nil
         self.sessionReady = false
         self.cancelledResponseIds.removeAll()
+        self.inFlightMicSends = 0
+        self.consecutiveSendFailures = 0
+        self.consecutivePingFailures = 0
+        self.speakingNotified = false
         lock.unlock()
     }
 
@@ -310,12 +325,72 @@ private final class RealtimeTransportGuard: @unchecked Sendable {
         return hit
     }
 
-    func currentTaskForMicSend(epoch: Int) -> URLSessionWebSocketTask? {
+    func markInboundActivity(epoch: Int) {
+        let now = CACurrentMediaTime()
         lock.lock()
-        let ok = (self.epoch == epoch && self.sessionReady && !self.muted)
-        let task = ok ? self.wsTask : nil
+        if self.epoch == epoch {
+            self.lastInboundAt = now
+            self.consecutivePingFailures = 0
+        }
         lock.unlock()
+    }
+
+    func secondsSinceLastInbound(epoch: Int) -> CFTimeInterval {
+        let now = CACurrentMediaTime()
+        lock.lock()
+        let delta: CFTimeInterval = (self.epoch == epoch) ? max(0, now - self.lastInboundAt) : 0
+        lock.unlock()
+        return delta
+    }
+
+    func recordPingFailure(epoch: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.epoch == epoch else { return 0 }
+        self.consecutivePingFailures += 1
+        return self.consecutivePingFailures
+    }
+
+    func claimSpeakingUINotify(epoch: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.epoch == epoch, !self.speakingNotified else { return false }
+        self.speakingNotified = true
+        return true
+    }
+
+    func resetSpeakingUINotify() {
+        lock.lock()
+        self.speakingNotified = false
+        lock.unlock()
+    }
+
+    /// 申请发送麦克风帧（带背压上限，防止弱网/热点抖动时几十个并发 ws.send 冲垮 iOS 15 CFNetwork 队列）
+    func tryAcquireMicSend(epoch: Int, maxInFlight: Int = 6) -> URLSessionWebSocketTask? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.epoch == epoch,
+              self.sessionReady,
+              !self.muted,
+              self.inFlightMicSends < maxInFlight,
+              let task = self.wsTask else {
+            return nil
+        }
+        self.inFlightMicSends += 1
         return task
+    }
+
+    func finishMicSend(epoch: Int, failed: Bool) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard self.epoch == epoch else { return 0 }
+        self.inFlightMicSends = max(0, self.inFlightMicSends - 1)
+        if failed {
+            self.consecutiveSendFailures += 1
+        } else {
+            self.consecutiveSendFailures = 0
+        }
+        return self.consecutiveSendFailures
     }
 
     func isCurrentEpoch(_ epoch: Int) -> Bool {
@@ -556,7 +631,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             self.isCurrentRunVPIOActive = false
             self.isSystemRoutePickerOpen = false
             self.lastConfiguredHardwareSampleRate = 0
-            self.chunkByteThreshold = max(960, Int(self.targetSampleRate * 0.03) * 2)
+            self.chunkByteThreshold = max(1920, Int(self.targetSampleRate * 0.06) * 2)
             let prebufFrames = max(480, Int(self.targetSampleRate * 0.04))
             self.speakerGate?.onAsyncWakeup = nil
             self.speakerGate = speakerGate
@@ -612,7 +687,7 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
             let clamped = Double(max(8000, min(48000, sampleRate)))
             guard abs(self.targetSampleRate - clamped) > 1.0 else { return }
             self.targetSampleRate = clamped
-            self.chunkByteThreshold = max(960, Int(clamped * 0.03) * 2)
+            self.chunkByteThreshold = max(1920, Int(clamped * 0.06) * 2)
             let prebufFrames = max(480, Int(clamped * 0.04))
             self.playbackQueue.sync {
                 self.prebufferThresholdFrames = prebufFrames
@@ -2130,13 +2205,13 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                         let bargeInThresh = self.isExternalSpeakerPlayback
                             ? max(0.08, echoState.playbackRMS * 0.72)
                             : max(0.065, echoState.playbackRMS * 0.60)
-                        let requiredStreak = self.isExternalSpeakerPlayback ? 6 : 5
+                        let requiredStreak = 3
                         if !self.echoGateBargeInUnlocked {
                             if curRaw >= bargeInThresh {
                                 self.echoGateBargeInStreak += 1
                                 self.echoGatePreRollChunks.append(chunk)
-                                if self.echoGatePreRollChunks.count > 6 {
-                                    self.echoGatePreRollChunks.removeFirst(self.echoGatePreRollChunks.count - 6)
+                                if self.echoGatePreRollChunks.count > 3 {
+                                    self.echoGatePreRollChunks.removeFirst(self.echoGatePreRollChunks.count - 3)
                                 }
                                 if self.echoGateBargeInStreak >= requiredStreak {
                                     self.echoGateBargeInUnlocked = true
@@ -2150,8 +2225,8 @@ private final class RealtimeAudioPipeline: @unchecked Sendable {
                             } else {
                                 self.echoGateBargeInStreak = 0
                                 self.echoGatePreRollChunks.append(chunk)
-                                if self.echoGatePreRollChunks.count > 4 {
-                                    self.echoGatePreRollChunks.removeFirst(self.echoGatePreRollChunks.count - 4)
+                                if self.echoGatePreRollChunks.count > 2 {
+                                    self.echoGatePreRollChunks.removeFirst(self.echoGatePreRollChunks.count - 2)
                                 }
                                 return
                             }
@@ -2523,7 +2598,10 @@ final class RealtimeVoiceManager: ObservableObject {
     private var wsDelegate: RealtimeWSDelegate?
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
+    private var controlConsumerTask: Task<Void, Never>?
+    private var controlContinuation: AsyncStream<(String, Data)>.Continuation?
     private var pingTask: Task<Void, Never>?
+    private var stabilizeResetTask: Task<Void, Never>?
     private var handshakeFallbackTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var activeToolTasks: [String: Task<Void, Never>] = [:]
@@ -2537,6 +2615,8 @@ final class RealtimeVoiceManager: ObservableObject {
     private var connectionEpoch: Int = 0
     private var reconnectAttempts: Int = 0
     private var lastHTTPStatusCode: Int? = nil
+    private var lastWSCloseCode: URLSessionWebSocketTask.CloseCode? = nil
+    private var lastWSCloseReason: String? = nil
     private var audioStartedForCurrentConnection = false
 
     private var isAudioPlaying = false
@@ -2683,7 +2763,8 @@ final class RealtimeVoiceManager: ObservableObject {
 
     private static func buildWebSocketRequest(url: URL, model: String, apiKey: String) -> URLRequest {
         var req = URLRequest(url: url)
-        req.timeoutInterval = 15
+        // iOS 15 CFNetwork WebSocket 会继承 URLRequest.timeoutInterval；使用 60s 避免 15s 短超时误杀活跃语音连接
+        req.timeoutInterval = 60
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !key.isEmpty {
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
@@ -2893,6 +2974,8 @@ final class RealtimeVoiceManager: ObservableObject {
 
         sessionUpdateSent = false
         lastHTTPStatusCode = nil
+        lastWSCloseCode = nil
+        lastWSCloseReason = nil
         isResponseInProgress = false
         activeResponseId = nil
         awaitingCancelAck = false
@@ -2903,9 +2986,13 @@ final class RealtimeVoiceManager: ObservableObject {
 
         let req = Self.buildWebSocketRequest(url: wsURL, model: config.trimmedModel, apiKey: apiKey)
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 25
-        cfg.timeoutIntervalForResource = 3600
-        cfg.waitsForConnectivity = false
+        // 长连接语音专用配置：彻底消除 iOS 15 下 25s timeoutIntervalForRequest 误杀与热点瞬断
+        cfg.timeoutIntervalForRequest = 300
+        cfg.timeoutIntervalForResource = 7200
+        cfg.waitsForConnectivity = true
+        cfg.shouldUseExtendedBackgroundIdleMode = true
+        cfg.networkServiceType = .responsiveData
+        cfg.multipathServiceType = .none
 
         let delegate = RealtimeWSDelegate()
         delegate.onOpen = { [weak self] in
@@ -2919,9 +3006,17 @@ final class RealtimeVoiceManager: ObservableObject {
                 self.lastHTTPStatusCode = code
             }
         }
+        delegate.onClose = { [weak self] closeCode, reason in
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionEpoch == epoch else { return }
+                self.lastWSCloseCode = closeCode
+                self.lastWSCloseReason = reason
+            }
+        }
 
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         let task = session.webSocketTask(with: req)
+        task.maximumMessageSize = 16 * 1024 * 1024
         wsDelegate = delegate
         wsSession = session
         wsTask = task
@@ -2929,14 +3024,30 @@ final class RealtimeVoiceManager: ObservableObject {
         transportGuard.setMuted(isMuted)
         task.resume()
 
-        // P1-4: 在独立后台任务收包，音频 Base64 解码与播放完全不占 @MainActor
+        // 有序非阻塞控制事件通道：receiveTask 绝不 await MainActor，保证 TCP 接收窗高速吸干、不因 UI 动画拖死连接
+        var contRef: AsyncStream<(String, Data)>.Continuation?
+        let stream = AsyncStream<(String, Data)> { cont in
+            contRef = cont
+        }
+        let continuation = contRef
+        controlContinuation = continuation
+        controlConsumerTask = Task { @MainActor [weak self] in
+            for await (eventType, rawData) in stream {
+                guard let self, !Task.isCancelled, self.connectionEpoch == epoch else { break }
+                self.handleControlEvent(type: eventType, rawData: rawData, epoch: epoch)
+            }
+        }
+
+        // P1-4: 在独立后台任务全速收包，音频 Base64 解码与播放完全不占 @MainActor、零同步阻塞
         let guardRef = transportGuard
         let pipelineRef = audioPipeline
         receiveTask = Task.detached(priority: .userInitiated) { [weak self] in
+            defer { continuation?.finish() }
             while !Task.isCancelled && guardRef.isCurrentEpoch(epoch) {
                 do {
                     let message = try await task.receive()
                     guard guardRef.isCurrentEpoch(epoch) else { return }
+                    guardRef.markInboundActivity(epoch: epoch)
                     let text: String?
                     switch message {
                     case .string(let s): text = s
@@ -2950,7 +3061,7 @@ final class RealtimeVoiceManager: ObservableObject {
                     }
 
                     // 音频 Delta 快速通道：直接在后台解码 PCM16 并送入音频引擎；
-                    // 仅当音频引擎当前确实接收播放帧时才推进 .speaking 与声纹门禁播报态，杜绝引擎重启/来电中断期间丢包反锁门禁
+                    // 通过 claimSpeakingUINotify 原子去重，每轮仅非阻塞通知 MainActor 一次，彻底解除对 receiveLoop 的卡顿拖拽
                     if type == "response.output_audio.delta" || type == "response.audio.delta" {
                         let respId = obj["response_id"] as? String
                         if guardRef.isResponseCancelled(respId) {
@@ -2959,11 +3070,9 @@ final class RealtimeVoiceManager: ObservableObject {
                         if let b64 = obj["delta"] as? String,
                            let pcm = Data(base64Encoded: b64), !pcm.isEmpty {
                             let accepted = pipelineRef.enqueuePCM16Output(pcm)
-                            if accepted {
-                                await MainActor.run { [weak self] in
+                            if accepted && guardRef.claimSpeakingUINotify(epoch: epoch) {
+                                Task { @MainActor [weak self] in
                                     guard let self, self.connectionEpoch == epoch else { return }
-                                    // 声纹门禁的 isAssistantSpeaking 已由 audioPipeline.playbackQueue 精确同步维护，
-                                    // 此处仅更新 UI 播报态，杜绝 MainActor 异步滞后把门禁反锁在播报高门槛状态
                                     if !self.isAudioPlaying {
                                         self.isAudioPlaying = true
                                         MusicPlayerManager.shared.setVoiceSpeechDeepDuck(true)
@@ -2977,9 +3086,7 @@ final class RealtimeVoiceManager: ObservableObject {
                         continue
                     }
 
-                    await MainActor.run { [weak self] in
-                        self?.handleControlEvent(type: type, rawData: data, epoch: epoch)
-                    }
+                    continuation?.yield((type, data))
                 } catch {
                     await MainActor.run { [weak self] in
                         self?.handleConnectionDropped(error: error, epoch: epoch)
@@ -2989,15 +3096,34 @@ final class RealtimeVoiceManager: ObservableObject {
             }
         }
 
-        // P1-1: 心跳检测失败主动触发断线重连/失败清理
+        // 静默探活策略：仅当超过 28s 未收到任何入站数据时才发 Ping；且兼容不回 Pong 的网关与 iOS 15 sendPing 瞬态异常，绝不误杀活跃通话
         pingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard let self, self.connectionEpoch == epoch, let ws = self.wsTask else { return }
+                if ws.state != .running {
+                    let err = NSError(
+                        domain: "RealtimeVoice",
+                        code: -1005,
+                        userInfo: [NSLocalizedDescriptionKey: "WebSocket 连接已关闭"]
+                    )
+                    self.handleConnectionDropped(error: err, epoch: epoch)
+                    return
+                }
+                let idleSec = self.transportGuard.secondsSinceLastInbound(epoch: epoch)
+                guard idleSec >= 28 else { continue }
+                let pingGuard = self.transportGuard
                 ws.sendPing { [weak self] err in
-                    guard let err else { return }
-                    Task { @MainActor [weak self] in
-                        self?.handleConnectionDropped(error: err, epoch: epoch)
+                    if let err {
+                        let fails = pingGuard.recordPingFailure(epoch: epoch)
+                        let notRunning = (ws.state != .running)
+                        if notRunning || fails >= 2 {
+                            Task { @MainActor [weak self] in
+                                self?.handleConnectionDropped(error: err, epoch: epoch)
+                            }
+                        }
+                    } else {
+                        pingGuard.markInboundActivity(epoch: epoch)
                     }
                 }
             }
@@ -3006,7 +3132,13 @@ final class RealtimeVoiceManager: ObservableObject {
 
     private func handleWebSocketOpened(epoch: Int) {
         guard connectionEpoch == epoch else { return }
-        reconnectAttempts = 0
+        // 连接连续稳定 15s 后再归零重连计数，防止闪断死循环
+        stabilizeResetTask?.cancel()
+        stabilizeResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard let self, !Task.isCancelled, self.connectionEpoch == epoch, self.phase.isActiveSession else { return }
+            self.reconnectAttempts = 0
+        }
         // P2-2: 握手成功后再抢占系统音频，避免 401/断网秒败时误打断用户音乐
         startAudioPipelineIfNeeded(epoch: epoch)
 
@@ -3043,14 +3175,17 @@ final class RealtimeVoiceManager: ObservableObject {
             hasEarpiece: hasEarpiece,
             speakerGate: gate,
             onMicChunk: { [weak self] pcmData, _ in
-                // P1-4: 麦克风 Base64 编码与 WS 发送完全在音频串行队列完成，零 MainActor 阻塞
-                if let ws = guardRef.currentTaskForMicSend(epoch: epoch) {
+                // P1-4: 麦克风 Base64 编码与 WS 发送完全在音频串行队列完成，带背压保护与瞬态抖动容错
+                if let ws = guardRef.tryAcquireMicSend(epoch: epoch, maxInFlight: 6) {
                     let b64 = pcmData.base64EncodedString()
                     let payload = #"{"type":"input_audio_buffer.append","audio":"\#(b64)"}"#
                     ws.send(.string(payload)) { [weak self] err in
+                        let consecutiveFails = guardRef.finishMicSend(epoch: epoch, failed: err != nil)
                         guard let err else { return }
-                        Task { @MainActor [weak self] in
-                            self?.handleConnectionDropped(error: err, epoch: epoch)
+                        if ws.state != .running || consecutiveFails >= 3 {
+                            Task { @MainActor [weak self] in
+                                self?.handleConnectionDropped(error: err, epoch: epoch)
+                            }
                         }
                     }
                 }
@@ -3078,6 +3213,7 @@ final class RealtimeVoiceManager: ObservableObject {
             onPlaybackFinished: { [weak self] forcedReset in
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionEpoch == epoch else { return }
+                    self.transportGuard.resetSpeakingUINotify()
                     let wasPlaying = self.isAudioPlaying || self.phase == .speaking
                     self.isAudioPlaying = false
                     if wasPlaying {
@@ -3110,30 +3246,96 @@ final class RealtimeVoiceManager: ObservableObject {
         )
     }
 
+    private func shortDisconnectHint(error: Error) -> String {
+        if let close = lastWSCloseCode, close != .invalid {
+            let reason = lastWSCloseReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !reason.isEmpty {
+                return "对端关闭 \(close.rawValue)：\(String(reason.prefix(32)))"
+            }
+            return "对端关闭 \(close.rawValue)"
+        }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorTimedOut: return "连接超时"
+            case NSURLErrorNetworkConnectionLost: return "网络链路中断"
+            case NSURLErrorNotConnectedToInternet: return "网络不可用"
+            default: return "网络错误 \(ns.code)"
+            }
+        }
+        if ns.domain == NSPOSIXErrorDomain {
+            switch ns.code {
+            case 54: return "连接被重置"
+            case 57: return "套接字已断开"
+            case 60: return "连接超时"
+            default: return "链路异常 \(ns.code)"
+            }
+        }
+        return "网络波动"
+    }
+
+    private func mergeLiveCaptionsIntoReconnectContext() {
+        let dialogLines: [String] = captions.compactMap { entry in
+            let txt = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !txt.isEmpty else { return nil }
+            switch entry.role {
+            case .user: return "用户：\(String(txt.prefix(200)))"
+            case .assistant: return "语音助手：\(String(txt.prefix(260)))"
+            default: return nil
+            }
+        }
+        guard !dialogLines.isEmpty else { return }
+        let liveTail = dialogLines.suffix(8).joined(separator: "\n")
+        if pendingContextSummary.isEmpty {
+            pendingContextSummary = "（断线重连续接，以下是刚才通话的最近对话，请自然承接不要重复寒暄）：\n\(liveTail)"
+        } else if !pendingContextSummary.contains(liveTail) {
+            let combined = pendingContextSummary + "\n\n（以下是刚才语音通话最新对话，请无缝承接）：\n" + liveTail
+            pendingContextSummary = String(combined.suffix(2200))
+        }
+    }
+
     private func handleConnectionDropped(error: Error, epoch: Int) {
         guard connectionEpoch == epoch else { return }
+        // 防止同一次断连由 receiveTask / send 回调 / pingTask 并发重复触发重连计数
+        guard wsTask != nil else { return }
         // 鉴权/路由明确错误（400/401/403/404）不重试，直接给出明确诊断
         if let code = lastHTTPStatusCode, (400..<500).contains(code) {
             failSession(message: "实时语音握手失败（HTTP \(code)），请检查 API Key、模型 ID 或网关 WebSocket 配置")
             return
         }
-        // 已成功建连过且网络瞬断：最多自动指数退避重连 2 次
-        if audioStartedForCurrentConnection && reconnectAttempts < 2 {
+        let hint = shortDisconnectHint(error: error)
+        // 已成功建连过且网络瞬断：最多自动指数退避重连 5 次，并保留本通最近对话上下文
+        if audioStartedForCurrentConnection && reconnectAttempts < 5 {
             reconnectAttempts += 1
             let attempt = reconnectAttempts
-            let delaySec: UInt64 = attempt == 1 ? 1 : 3
+            let delayNs: UInt64
+            switch attempt {
+            case 1: delayNs = 600_000_000
+            case 2: delayNs = 1_500_000_000
+            case 3: delayNs = 2_500_000_000
+            case 4: delayNs = 4_000_000_000
+            default: delayNs = 6_000_000_000
+            }
+            archiveActiveAssistantCaptionText()
+            activeAssistantCaptionId = nil
+            mergeLiveCaptionsIntoReconnectContext()
             teardownConnectionOnly(keepAudioRunning: true)
             phase = .reconnecting(attempt: attempt)
-            appendCaption(role: .system, text: "网络波动，正在第 \(attempt) 次重连…")
+            let notice = "\(hint)，正在第 \(attempt) 次重连…"
+            if let last = captions.last, last.role == .system, last.text.contains("次重连") {
+                captions[captions.count - 1].text = notice
+            } else {
+                appendCaption(role: .system, text: notice)
+            }
             reconnectTask?.cancel()
             reconnectTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: delaySec * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: delayNs)
                 guard let self, self.connectionEpoch == epoch, !Task.isCancelled else { return }
                 self.openWebSocketConnection(epoch: epoch, isReconnect: true)
             }
             return
         }
-        failSession(message: "实时语音连接中断：\(error.localizedDescription)")
+        failSession(message: "实时语音连接中断（\(hint)）：\(error.localizedDescription)")
     }
 
     /// 将当前进行中的全屏实时语音界面最小化为全局悬浮按钮，保持 WebSocket 与 AVAudioSession 零中断
@@ -3237,14 +3439,21 @@ final class RealtimeVoiceManager: ObservableObject {
     private func teardownConnectionOnly(keepAudioRunning: Bool) {
         handshakeFallbackTask?.cancel()
         handshakeFallbackTask = nil
+        stabilizeResetTask?.cancel()
+        stabilizeResetTask = nil
         cancelResponseFallbackTask?.cancel()
         cancelResponseFallbackTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         receiveTask?.cancel()
         receiveTask = nil
+        controlContinuation?.finish()
+        controlContinuation = nil
+        controlConsumerTask?.cancel()
+        controlConsumerTask = nil
         pingTask?.cancel()
         pingTask = nil
+        transportGuard.resetSpeakingUINotify()
 
         wsTask?.cancel(with: .normalClosure, reason: nil)
         wsTask = nil
@@ -3418,6 +3627,7 @@ final class RealtimeVoiceManager: ObservableObject {
             transportGuard.markResponseCancelled(rid)
         }
         audioPipeline.interruptPlayback()
+        transportGuard.resetSpeakingUINotify()
         isAudioPlaying = false
         SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
         SpeakerVerificationManager.shared.realtimeGate.onSpeechCandidateDetected = nil
@@ -3972,6 +4182,7 @@ final class RealtimeVoiceManager: ObservableObject {
                 suppressEchoResponseUntil = nil
             }
             audioPipeline.interruptPlayback()
+            transportGuard.resetSpeakingUINotify()
             isAudioPlaying = false
             SpeakerVerificationManager.shared.realtimeGate.setAssistantSpeaking(false)
             MusicPlayerManager.shared.setVoiceSpeechDeepDuck(true)
@@ -4159,6 +4370,7 @@ final class RealtimeVoiceManager: ObservableObject {
             awaitingCancelAck = false
             pendingCancelResponseId = nil
             activeAssistantCaptionId = nil
+            transportGuard.resetSpeakingUINotify()
             audioPipeline.markAssistantAudioStreamDone()
 
             // P1-2: 显式检查 response.status == "failed"，不再静默吞掉限流/配额错误

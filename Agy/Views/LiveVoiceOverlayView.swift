@@ -907,17 +907,27 @@ struct LiveVoiceOverlayView: View {
 
     private var compactLiveStatusBar: some View {
         let isPaused = !live.phase.isActiveSession || showSettings || showQuickModelSheet
+        let fpsInterval: TimeInterval = {
+            if #available(iOS 16.0, *) { return 1.0 / 24.0 }
+            return 1.0 / 16.0
+        }()
         return HStack(spacing: 12) {
-            TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: isPaused)) { timeline in
+            TimelineView(.animation(minimumInterval: fpsInterval, paused: isPaused)) { timeline in
                 let t = timeline.date.timeIntervalSinceReferenceDate
                 let energy = Double(min(1.0, max(0.0, live.audioLevel)))
                 let pulse = 1.0 + sin(t * 2.4) * 0.05 + energy * 0.18
 
                 ZStack {
                     Circle()
-                        .fill(phaseColors[0].opacity(0.32))
-                        .frame(width: 36, height: 36)
-                        .blur(radius: 6)
+                        .fill(
+                            RadialGradient(
+                                colors: [phaseColors[0].opacity(0.36), phaseColors[0].opacity(0.0)],
+                                center: .center,
+                                startRadius: 8,
+                                endRadius: 20
+                            )
+                        )
+                        .frame(width: 40, height: 40)
                         .scaleEffect(pulse)
 
                     Circle()
@@ -1051,9 +1061,13 @@ struct LiveVoiceOverlayView: View {
         let haloSize = containerSize * 0.82
         let ringBase = containerSize * 0.86
         let isPaused = !live.phase.isActiveSession || showSettings || showQuickModelSheet
+        let orbInterval: TimeInterval = {
+            if #available(iOS 16.0, *) { return 1.0 / 30.0 }
+            return 1.0 / 20.0
+        }()
 
         return VStack(spacing: compactLayout ? 8 : (containerSize < 190 ? 12 : 18)) {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { timeline in
+            TimelineView(.animation(minimumInterval: orbInterval, paused: isPaused)) { timeline in
                 let t = timeline.date.timeIntervalSinceReferenceDate
                 let energy = Double(min(1.0, max(0.0, live.audioLevel)))
                 let breathe = sin(t * 2.2) * 0.045 + energy * 0.22
@@ -1075,9 +1089,19 @@ struct LiveVoiceOverlayView: View {
                         .opacity(live.phase.isActiveSession ? 0.8 : 0.25)
 
                     Circle()
-                        .fill(phaseColors[0].opacity(0.28 + energy * 0.22))
-                        .frame(width: haloSize, height: haloSize)
-                        .blur(radius: compactLayout ? 22 : 30)
+                        .fill(
+                            RadialGradient(
+                                colors: [
+                                    phaseColors[0].opacity(0.34 + energy * 0.20),
+                                    phaseColors[0].opacity(0.12 + energy * 0.08),
+                                    phaseColors[0].opacity(0.0)
+                                ],
+                                center: .center,
+                                startRadius: coreSize * 0.28,
+                                endRadius: haloSize * 0.62
+                            )
+                        )
+                        .frame(width: haloSize * 1.24, height: haloSize * 1.24)
                         .scaleEffect(1.0 + breathe)
 
                     ZStack {
@@ -1113,7 +1137,7 @@ struct LiveVoiceOverlayView: View {
                             .stroke(.white.opacity(0.28), lineWidth: 1)
                             .frame(width: coreSize, height: coreSize)
                     )
-                    .shadow(color: phaseColors[0].opacity(0.52), radius: compactLayout ? 18 : 24, y: 4)
+                    .shadow(color: phaseColors[0].opacity(0.38), radius: compactLayout ? 10 : 14, y: 3)
 
                     orbCenterGlyph(size: coreSize * 0.24)
                         .foregroundStyle(.white)
