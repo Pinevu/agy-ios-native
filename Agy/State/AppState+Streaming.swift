@@ -456,7 +456,7 @@ extension AppState {
             steerTargetSessionId = cur.sessionId
             detachRunningTaskForSteer(
                 taskId: cur.taskId,
-                notice: "⚡ 已响应中途插话，安全中止本轮并切入新指令"
+                notice: "已响应中途插话，安全中止本轮并切入新指令"
             )
         } else if steer, let sr = serverRunning[activeSessionKey] {
             steerTargetTaskId = sr.taskId
@@ -526,7 +526,7 @@ extension AppState {
             if liveActivityEnabled {
                 LiveActivityManager.shared.start(
                     title: displayTitleForCurrent(fallback: fallbackTitle),
-                    sessionKey: sid,
+                    sessionKey: (returnedConvId?.isEmpty == false ? returnedConvId! : sid),
                     step: didSteer ? "中途插话执行中…" : "正在思考…",
                     startedAt: now,
                     subagentCount: max(0, running.count)
@@ -544,7 +544,7 @@ extension AppState {
             listen(taskId: newTaskId)
             syncWidgetSnapshot()
             if didSteer {
-                showToast("⚡ 已安全中止上一轮并插话继续")
+                showToast("已安全中止上一轮并插话继续")
             }
         } catch let apiErr as APIError {
             if case .unauthorized = apiErr {
@@ -748,10 +748,10 @@ extension AppState {
 
         // 若目标会话正在执行任务，不再拒接，而是自动脱离旧流并调用 /api/steer 安全中止当前步骤并无缝继续
         if let activeTarget {
-            onStep("⚡ 正在安全中止上一轮并切入插话…")
+            onStep("正在安全中止上一轮并切入插话…")
             detachRunningTaskForSteer(
                 taskId: activeTarget.taskId,
-                notice: "⚡ 已响应实时语音中途插话，安全中止本轮并切入新指令"
+                notice: "已响应实时语音中途插话，安全中止本轮并切入新指令"
             )
         }
 
@@ -820,7 +820,7 @@ extension AppState {
                 }()
                 LiveActivityManager.shared.start(
                     title: activityTitle,
-                    sessionKey: targetSessionKey,
+                    sessionKey: (resolvedConvId?.isEmpty == false ? resolvedConvId! : targetSessionKey),
                     step: shouldSteer ? "语音中途插话执行中…" : "语音任务执行中…",
                     startedAt: now,
                     subagentCount: max(0, running.count)
@@ -1152,6 +1152,68 @@ extension AppState {
         }
     }
 
+    /// 后台会话结束时定向消费排队提示词（不碰全局 draft / activeSessionKey，彻底避免跨会话错发）
+    func sendQueuedPromptToBackgroundSession(_ prompt: String, sessionKey: String, conversationId targetConv: String?) async -> Bool {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let model = sessionModels[sessionKey]
+            ?? targetConv.flatMap { sessionModels[$0] }
+            ?? selectedModel
+        do {
+            let r = try await api.send(
+                prompt: trimmed,
+                model: model,
+                conversationId: targetConv,
+                sessionId: sessionKey.hasPrefix("draft-") ? nil : sessionKey,
+                effort: reasoningEffort.isEmpty ? nil : reasoningEffort,
+                mode: agentMode == "auto" ? nil : agentMode,
+                resume: false
+            )
+            let newTaskId = r.id
+            let resolvedConv = (r.conversationId?.isEmpty == false ? r.conversationId : targetConv)
+            rememberModel(model, forSessionId: sessionKey, conversationId: resolvedConv)
+            let userBubble = ChatItem(kind: .user(text: trimmed, attachments: [], remotePaths: []), rawText: trimmed, taskId: newTaskId)
+            var buf = sessionItems[sessionKey] ?? []
+            buf.append(userBubble)
+            sessionItems[sessionKey] = buf
+            if let resolvedConv, !resolvedConv.isEmpty {
+                sessionItems[resolvedConv] = buf
+            }
+            if activeSessionKey == sessionKey {
+                items = buf
+                streamTick &+= 1
+            }
+            let now = Date()
+            if liveActivityEnabled {
+                let titleText = sessions.first(where: { $0.id == sessionKey }).map { title(of: $0) } ?? String(trimmed.prefix(18))
+                LiveActivityManager.shared.start(
+                    title: titleText,
+                    sessionKey: resolvedConv ?? sessionKey,
+                    step: "排队任务执行中…",
+                    startedAt: now,
+                    subagentCount: max(0, running.count)
+                )
+            }
+            running[newTaskId] = RunningTask(
+                taskId: newTaskId,
+                sessionId: sessionKey,
+                conversationId: resolvedConv,
+                title: String(trimmed.prefix(18)),
+                startedAt: now,
+                accountEmail: activeAccount?.email
+            )
+            taskBuffers[newTaskId] = buf
+            listen(taskId: newTaskId)
+            syncWidgetSnapshot()
+            showToast("后台会话排队任务已开始执行")
+            return true
+        } catch {
+            pendingPrompts[sessionKey] = trimmed
+            showToast("排队任务自动发送失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
     func finish(taskId: String, needsImmediateReconcile: Bool = false) {
         guard let rt = running[taskId] else { return }
         let sid = rt.sessionId
@@ -1159,15 +1221,19 @@ extension AppState {
         let taskTitle = rt.title
         rt.stream?.cancel()
 
-        if running.count <= 1 && serverRunning.values.allSatisfy({ $0.taskId == taskId }) {
-            LiveActivityManager.shared.end()
-            endBackgroundGraceTask()
-        }
         let hasTrailingError: Bool = {
             let checkArr = taskBuffers[taskId] ?? (activeSessionKey == sid ? items : [])
             if let last = checkArr.last, case .error = last.kind { return true }
             return false
         }()
+        let queuedForSid = pendingPrompts[sid]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasQueuedFollowup = (queuedForSid?.isEmpty == false)
+        if running.count <= 1 && serverRunning.values.allSatisfy({ $0.taskId == taskId }) {
+            if !hasQueuedFollowup {
+                LiveActivityManager.shared.end(step: hasTrailingError ? "任务已中断" : "已完成")
+            }
+            endBackgroundGraceTask()
+        }
         LocalNotificationManager.shared.notifyTaskFinished(
             title: taskTitle,
             sessionId: convId ?? sid,
@@ -1218,8 +1284,28 @@ extension AppState {
 
         if let queued = pendingPrompts[sid], !queued.isEmpty {
             pendingPrompts.removeValue(forKey: sid)
-            draft = queued
-            Task { await self.send() }
+            if activeSessionKey == sid {
+                let prevDraft = draft
+                draft = queued
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let ok = await self.send()
+                    if !ok && self.draft.isEmpty {
+                        self.draft = prevDraft
+                    }
+                }
+            } else {
+                // 后台会话完成后按目标会话定向续发，绝不覆盖用户当前浏览会话的 draft 或误发到错误会话
+                let targetConv = convId
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    _ = await self.sendQueuedPromptToBackgroundSession(
+                        queued,
+                        sessionKey: sid,
+                        conversationId: targetConv
+                    )
+                }
+            }
         }
 
         let target = replayTargetId(forSessionKey: sid, taskId: taskId, conversationId: convId)
@@ -1647,13 +1733,16 @@ extension AppState {
             assistantIndex = nil
             if let n = ev.name {
                 running[taskId]?.latestTool = n
+                var updatedSubagentCount: Int? = nil
                 if n.contains("subagent") || n == "swarm" || n == "run_workflow" {
-                    running[taskId]?.subagentCount += 1
+                    let nextCount = (running[taskId]?.subagentCount ?? 0) + 1
+                    running[taskId]?.subagentCount = nextCount
+                    updatedSubagentCount = nextCount
                 }
                 liveVoiceHooks[taskId]?.onStep(ToolDescribe.title(n))
                 LiveActivityManager.shared.update(
                     step: ToolDescribe.title(n),
-                    subagentCount: running[taskId]?.subagentCount ?? 0
+                    subagentCount: updatedSubagentCount
                 )
             }
             items.append(ChatItem(kind: .tool(
@@ -1668,6 +1757,12 @@ extension AppState {
             for i in stride(from: items.count - 1, through: 0, by: -1) {
                 if case .tool(let n, let inp, _, _, true) = items[i].kind {
                     items[i].kind = .tool(name: n, input: inp, output: ev.output, seconds: ev.secs, running: false)
+                    if (n.contains("subagent") || n == "swarm" || n == "run_workflow"),
+                       let cur = running[taskId], cur.subagentCount > 0 {
+                        let nextCount = max(0, cur.subagentCount - 1)
+                        running[taskId]?.subagentCount = nextCount
+                        LiveActivityManager.shared.update(subagentCount: nextCount)
+                    }
                     break
                 }
             }

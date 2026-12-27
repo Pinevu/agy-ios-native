@@ -138,6 +138,19 @@ enum MarkdownParser {
                 continue
             }
 
+            // MEDIA:/abs/path.png 与 [附件] /abs/path.png —— 对齐 Web 端本地图片路径直渲染（位于代码围栏之外）
+            if line.range(of: #"^(?:MEDIA:|\[附件\])\s*(?:file://)?(/[^<>"'()\s]+\.(?:png|jpg|jpeg|webp|gif))$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                flushParagraph(&para)
+                let cleaned = line
+                    .replacingOccurrences(of: #"^(?:MEDIA:|\[附件\])\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
+                let normalized = APIClient.normalizeImageTarget(cleaned)
+                if !normalized.isEmpty {
+                    blocks.append(.paragraph("![图片](\(normalized))"))
+                }
+                i += 1
+                continue
+            }
+
             // 数学块 $$
             if line.hasPrefix("$$") {
                 flushParagraph(&para)

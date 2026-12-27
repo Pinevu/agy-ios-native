@@ -165,17 +165,19 @@ final class MusicPlayerManager: ObservableObject {
 
     /// 区分外放免提与耳机/蓝牙的声学混音曲线：
     /// - 耳机/AirPods 无扬声器串麦，直接采用用户设定的全额 voiceBGMVolume；
-    /// - 外放免提/车载公放下扬声器声学回流极强，施加保守感知曲线压低漏音基底，开口/探测瞬间再深压至 0.005（-46 dB）。
+    /// - 外放免提/车载公放下保持全量程（5%–85%）单调可感知曲线（0.025–0.32），杜绝 48% 以上锁死无体感变化；
+    ///   真正开口/探测瞬间仍深压至 0.005（-46 dB）防止回声误触发。
     private func effectiveCoexistenceVolume(foreground: Bool = false) -> Float {
         if foreground {
             return currentVoiceUsesBuiltInSpeaker
-                ? max(0.025, min(0.14, voiceBGMVolume * 0.40))
+                ? max(0.03, min(0.36, voiceBGMVolume * 0.45))
                 : Self.foregroundCoexistenceVolume
         }
         guard currentVoiceUsesBuiltInSpeaker else {
             return voiceBGMVolume
         }
-        return max(0.025, min(0.14, powf(voiceBGMVolume, 1.65) * 0.48))
+        let norm = max(0.0, min(1.0, (voiceBGMVolume - 0.05) / 0.80))
+        return max(0.025, min(0.32, 0.025 + powf(norm, 1.35) * 0.295))
     }
 
     private func applyCoexistenceVolume(immediate: Bool = true, foreground: Bool? = nil) {
@@ -2067,7 +2069,10 @@ final class MusicPlayerManager: ObservableObject {
             if dir.contains("up") || dir.contains("loud") || dir.contains("大") || dir.contains("高") {
                 voiceBGMVolume = min(0.85, voiceBGMVolume + 0.12)
             } else if dir.contains("down") || dir.contains("quiet") || dir.contains("low") || dir.contains("小") || dir.contains("低") {
-                voiceBGMVolume = max(0.06, voiceBGMVolume - 0.10)
+                voiceBGMVolume = max(0.05, voiceBGMVolume - 0.10)
+            }
+            if (isPlaying || isDuckedForVoice) && !isAnyMicVoiceActive() {
+                player?.volume = min(1.0, voiceBGMVolume)
             }
         }
 

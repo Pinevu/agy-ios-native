@@ -363,12 +363,21 @@ final class MusicSelfHostedService {
 
     // MARK: - Jellyfin / Emby 实现
 
+    private func getCachedJellyfinAuth(_ serverId: String) -> (token: String, userId: String)? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return jellyfinAuthCache[serverId]
+    }
+
+    private func setCachedJellyfinAuth(_ serverId: String, value: (token: String, userId: String)) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        jellyfinAuthCache[serverId] = value
+    }
+
     private func resolveJellyfinAuth(server: SelfHostedMusicServer, secret: String, forceRefresh: Bool = false) async -> (token: String, userId: String)? {
         if !forceRefresh {
-            cacheLock.lock()
-            let cached = jellyfinAuthCache[server.id]
-            cacheLock.unlock()
-            if let cached, !cached.token.isEmpty {
+            if let cached = getCachedJellyfinAuth(server.id), !cached.token.isEmpty {
                 return cached
             }
         }
@@ -392,9 +401,7 @@ final class MusicSelfHostedService {
                 let uid = ((obj["User"] as? [String: Any])?["Id"] as? String) ?? server.userId
                 if !uid.isEmpty {
                     let result = (tok, uid)
-                    cacheLock.lock()
-                    jellyfinAuthCache[server.id] = result
-                    cacheLock.unlock()
+                    setCachedJellyfinAuth(server.id, value: result)
                     return result
                 }
             }
@@ -420,9 +427,7 @@ final class MusicSelfHostedService {
         }
         guard !resolvedUserId.isEmpty else { return nil }
         let result = (secret, resolvedUserId)
-        cacheLock.lock()
-        jellyfinAuthCache[server.id] = result
-        cacheLock.unlock()
+        setCachedJellyfinAuth(server.id, value: result)
         return result
     }
 

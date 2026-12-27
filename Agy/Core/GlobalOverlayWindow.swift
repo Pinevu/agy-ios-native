@@ -54,7 +54,7 @@ private struct GlobalToastWindowView: View {
                 )
                 .shadow(color: Color.black.opacity(0.10), radius: 8, y: 3)
                 .padding(.horizontal, 20)
-                .padding(.top, 56)
+                .padding(.top, 8)
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }

@@ -3008,9 +3008,7 @@ final class RealtimeVoiceManager: ObservableObject {
             return (true, ms, "WebSocket 握手成功（\(ms) ms）")
         } catch {
             let ms = max(1, Int(Date().timeIntervalSince(started) * 1000))
-            codeLock.lock()
-            let httpCode = capturedHTTPCode
-            codeLock.unlock()
+            let httpCode = codeLock.withLock { capturedHTTPCode }
             if let code = httpCode {
                 return (false, ms, "握手被拒（HTTP \(code)），请检查 API Key、模型名或网关 WebSocket 反代配置")
             }
@@ -5036,7 +5034,7 @@ final class RealtimeVoiceManager: ObservableObject {
         activeToolCallIds.removeAll()
 
         if Self.isPureStopTaskCommand(clean) {
-            appendCaption(role: .agent, text: "⚡ 已收到语音中止指令，正在安全停止当前任务")
+            appendCaption(role: .agent, text: "已收到语音中止指令，正在安全停止当前任务")
             activeAgentStep = nil
             if phase.isActiveSession {
                 phase = .thinking
@@ -5112,10 +5110,10 @@ final class RealtimeVoiceManager: ObservableObject {
         preActiveTaskUserItemIds = Set(recentObservedUserItemIds)
         postActiveTaskUserItemIds.removeAll()
         userSpokeSinceActiveTaskStarted = false
-        let stepText = forceSteer ? "⚡ 中途插话安全中止并继续…" : "正在派发任务…"
+        let stepText = forceSteer ? "中途插话安全中止并继续…" : "正在派发任务…"
         activeAgentStep = stepText
         phase = .runningAgent(step: stepText)
-        appendCaption(role: .agent, text: forceSteer ? "⚡ 中途插话：\(prompt)" : "派发任务：\(prompt)")
+        appendCaption(role: .agent, text: forceSteer ? "中途插话：\(prompt)" : "派发任务：\(prompt)")
 
         let expectedSid = boundSessionId
         let expectedCid = boundConversationId
@@ -5299,7 +5297,7 @@ final class RealtimeVoiceManager: ObservableObject {
             if let title = resultObj["title"] as? String, !title.isEmpty {
                 let artist = (resultObj["artist"] as? String) ?? ""
                 let src = (resultObj["source"] as? String) ?? ""
-                let label = artist.isEmpty ? "🎵 正在播放：\(title)" : "🎵 正在播放：\(title) · \(artist)"
+                let label = artist.isEmpty ? "正在播放：\(title)" : "正在播放：\(title) · \(artist)"
                 self.appendCaption(role: .system, text: src.isEmpty ? label : "\(label)（\(src)）")
             }
             // stripTools: false，方便紧接着连续口头切歌/暂停/调音量

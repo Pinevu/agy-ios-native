@@ -401,7 +401,7 @@ final class KaldiFbankExtractor: @unchecked Sendable {
             guard let srcBase = srcSamples.baseAddress else { return }
             for t in 0..<numFrames {
                 let offset = t * Self.frameShift
-                frameBuf.withUnsafeMutableBufferPointer { fPtr in
+                _ = frameBuf.withUnsafeMutableBufferPointer { fPtr in
                     memcpy(fPtr.baseAddress!, srcBase.advanced(by: offset), frameLen * MemoryLayout<Float>.size)
                 }
 

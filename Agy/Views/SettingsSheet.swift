@@ -32,7 +32,7 @@ private struct SettingsVoiceRow: View {
         HStack(spacing: 12) {
             Image(systemName: "waveform")
                 .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(.pink)
+                .foregroundStyle(AgyTheme.textSecondary)
                 .frame(width: 29, height: 29)
                 .background(AgyTheme.surfacePill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AgyTheme.hairline, lineWidth: 0.6))
@@ -65,7 +65,7 @@ private struct SettingsVoiceprintRow: View {
         HStack(spacing: 12) {
             Image(systemName: active ? "checkmark.shield.fill" : "person.wave.2.fill")
                 .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(active ? AgyTheme.mint : .indigo)
+                .foregroundStyle(active ? AgyTheme.mint : AgyTheme.textSecondary)
                 .frame(width: 29, height: 29)
                 .background(AgyTheme.surfacePill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AgyTheme.hairline, lineWidth: 0.6))
@@ -189,7 +189,7 @@ struct SettingsSheet: View {
                         settingsRow(
                             title: "Antigravity 账号",
                             icon: "person.crop.circle.badge.checkmark",
-                            tint: .indigo,
+                            tint: AgyTheme.textSecondary,
                             badge: accountSummaryBadge
                         )
                     }
@@ -198,7 +198,7 @@ struct SettingsSheet: View {
                         settingsRow(
                             title: "用量与配额",
                             icon: "gauge.with.needle",
-                            tint: .green,
+                            tint: AgyTheme.textSecondary,
                             badge: state.lastQuotaSnapshot?.plan
                         )
                     }
@@ -207,7 +207,7 @@ struct SettingsSheet: View {
                         settingsRow(
                             title: "备用第三方模型 (OpenAI)",
                             icon: "arrow.triangle.branch",
-                            tint: .orange,
+                            tint: AgyTheme.textSecondary,
                             badge: "兜底"
                         )
                     }
@@ -218,16 +218,16 @@ struct SettingsSheet: View {
                     NavigationLink(value: SettingsRoute.files) {
                         settingsRow(
                             title: "VPS 工作区文件",
-                            icon: "folder.fill",
-                            tint: .blue
+                            icon: "folder",
+                            tint: AgyTheme.textSecondary
                         )
                     }
 
                     NavigationLink(value: SettingsRoute.terminal) {
                         settingsRow(
                             title: "VPS 远程终端",
-                            icon: "terminal.fill",
-                            tint: .gray
+                            icon: "terminal",
+                            tint: AgyTheme.textSecondary
                         )
                     }
 
@@ -235,7 +235,7 @@ struct SettingsSheet: View {
                         settingsRow(
                             title: "技能商店",
                             icon: "square.grid.2x2",
-                            tint: .teal,
+                            tint: AgyTheme.textSecondary,
                             badge: state.skills.isEmpty ? nil : "\(state.skills.count)"
                         )
                     }
@@ -244,7 +244,7 @@ struct SettingsSheet: View {
                         settingsRow(
                             title: "MCP 服务器",
                             icon: "point.3.connected.trianglepath.dotted",
-                            tint: .blue,
+                            tint: AgyTheme.textSecondary,
                             badge: state.mcpServers.isEmpty ? nil : "\(state.enabledMCPCount)/\(state.mcpServers.count)"
                         )
                     }
@@ -252,8 +252,8 @@ struct SettingsSheet: View {
                     NavigationLink(value: SettingsRoute.env) {
                         settingsRow(
                             title: "环境变量",
-                            icon: "key.radiowaves.forward",
-                            tint: .orange,
+                            icon: "key",
+                            tint: AgyTheme.textSecondary,
                             badge: state.envVars.isEmpty ? nil : "\(state.enabledEnvCount)"
                         )
                     }
@@ -262,7 +262,7 @@ struct SettingsSheet: View {
                         settingsRow(
                             title: "记忆与设定",
                             icon: "brain.head.profile",
-                            tint: .purple,
+                            tint: AgyTheme.textSecondary,
                             badge: memoryActiveBadge
                         )
                     }
@@ -270,8 +270,8 @@ struct SettingsSheet: View {
                     NavigationLink(value: SettingsRoute.jobs) {
                         settingsRow(
                             title: "定时任务",
-                            icon: "clock.badge.checkmark",
-                            tint: .indigo,
+                            icon: "clock",
+                            tint: AgyTheme.textSecondary,
                             badge: state.jobs.isEmpty ? nil : "\(state.jobs.count)"
                         )
                     }
@@ -290,8 +290,8 @@ struct SettingsSheet: View {
                     } label: {
                         settingsRow(
                             title: "外观主题",
-                            icon: state.isDarkEffective ? "moon.fill" : "sun.max.fill",
-                            tint: .orange
+                            icon: state.isDarkEffective ? "moon" : "sun.max",
+                            tint: AgyTheme.textSecondary
                         )
                     }
 
@@ -303,7 +303,7 @@ struct SettingsSheet: View {
                         settingsRow(
                             title: "聊天字号",
                             icon: "textformat.size",
-                            tint: .blue
+                            tint: AgyTheme.textSecondary
                         )
                     }
 
@@ -357,7 +357,7 @@ struct SettingsSheet: View {
                         settingsRow(
                             title: "任务灵动岛",
                             icon: "capsule.inset.filled",
-                            tint: .blue,
+                            tint: AgyTheme.textSecondary,
                             badge: AgySharedStore.hasEmbeddedWidgetExtension ? nil : "当前包已剥离"
                         )
                     }
@@ -365,8 +365,8 @@ struct SettingsSheet: View {
                     Toggle(isOn: $state.liveActivityPrivacyMode) {
                         settingsRow(
                             title: "锁屏隐私模式",
-                            icon: "eye.slash.fill",
-                            tint: .gray
+                            icon: "eye.slash",
+                            tint: AgyTheme.textSecondary
                         )
                     }
 
@@ -387,8 +387,8 @@ struct SettingsSheet: View {
                             title: AgySharedStore.provisioningInfo.hasTimeSensitiveNotifications
                                 ? "任务完成通知（时效）"
                                 : "任务完成通知",
-                            icon: "bell.badge.fill",
-                            tint: .red
+                            icon: "bell.badge",
+                            tint: AgyTheme.textSecondary
                         )
                     }
 
@@ -408,7 +408,7 @@ struct SettingsSheet: View {
                         settingsRow(
                             title: "\(appLock.biometryTitle) 应用锁",
                             icon: appLock.biometryIcon,
-                            tint: .green
+                            tint: AgyTheme.textSecondary
                         )
                     }
 

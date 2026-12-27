@@ -13,6 +13,48 @@ struct AgyWidgetBundle: WidgetBundle {
     }
 }
 
+// MARK: - Obsidian Studio Widget 语义视觉令牌（对齐 Stitch Design System）
+
+private enum AgyWidgetTheme {
+    private static func dynamic(light: UInt32, dark: UInt32) -> Color {
+        Color(uiColor: UIColor { traits in
+            let hex = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(
+                red: CGFloat((hex >> 16) & 0xFF) / 255.0,
+                green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+                blue: CGFloat(hex & 0xFF) / 255.0,
+                alpha: 1
+            )
+        })
+    }
+
+    static let canvas = dynamic(light: 0xF6F6F8, dark: 0x0B0C0F)
+    static let surface = dynamic(light: 0xFFFFFF, dark: 0x13151B)
+    static let hairline = dynamic(light: 0xE2E5EE, dark: 0x232732)
+    static let textPrimary = dynamic(light: 0x14161C, dark: 0xECEEF2)
+    static let textSecondary = dynamic(light: 0x5E6575, dark: 0x9096A6)
+    static let ember = dynamic(light: 0xE05626, dark: 0xF26B3A)
+    static let mint = dynamic(light: 0x199E6A, dark: 0x34C98E)
+    static let amber = dynamic(light: 0xD67E14, dark: 0xE8A23B)
+    static let crimson = dynamic(light: 0xD93B3B, dark: 0xE85454)
+
+    static let fallbackOpenURL = URL(string: "antigravity://open")!
+
+    static func sessionURL(for id: String) -> URL {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("draft-"),
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "antigravity://session/\(encoded)") else {
+            return fallbackOpenURL
+        }
+        return url
+    }
+
+    static func routeURL(_ route: String) -> URL {
+        URL(string: "antigravity://\(route)") ?? fallbackOpenURL
+    }
+}
+
 // MARK: - iOS 16.2 / 17+ Widget 容器背景兼容
 
 private extension View {
@@ -26,7 +68,7 @@ private extension View {
     }
 }
 
-// MARK: - 1. 灵动岛与锁屏实时活动（零轮询原生计时）
+// MARK: - 1. 灵动岛与锁屏实时活动（零轮询原生计时 + Obsidian Studio 视觉）
 
 struct AgyLiveActivity: Widget {
     var body: some WidgetConfiguration {
@@ -34,13 +76,16 @@ struct AgyLiveActivity: Widget {
             let s = context.state
             let stale = context.isStale
             let active = s.running && !stale
+            let isErrorStep = !s.running && (s.step.contains("中断") || s.step.contains("失败") || s.step.contains("错误"))
+            let dotColor: Color = active ? AgyWidgetTheme.ember : (stale ? AgyWidgetTheme.textSecondary : (isErrorStep ? AgyWidgetTheme.crimson : AgyWidgetTheme.mint))
+
             HStack(spacing: 12) {
-                statusLogo(s, isStale: stale)
+                statusLogo(s, isStale: stale, isError: isErrorStep, badgeBacking: AgyWidgetTheme.canvas)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 5) {
                         Text(displayTitle(s))
                             .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Color.black)
+                            .foregroundStyle(AgyWidgetTheme.textPrimary)
                             .lineLimit(1)
                         if s.subagentCount > 0 && !s.privacyMode && active {
                             Text("+\(s.subagentCount)")
@@ -48,35 +93,38 @@ struct AgyLiveActivity: Widget {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
-                                .background(Color.orange, in: Capsule())
+                                .background(AgyWidgetTheme.ember, in: Capsule())
                         }
                     }
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(active ? Color.orange : (stale ? Color.gray : Color.green))
+                            .fill(dotColor)
                             .frame(width: 6, height: 6)
                         Text(displayStep(s, isStale: stale))
                             .font(.system(size: 12))
-                            .foregroundStyle(Color.black.opacity(0.62))
+                            .foregroundStyle(AgyWidgetTheme.textSecondary)
                             .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 6)
-                timerLabel(s, isStale: stale, compact: false, color: Color.black.opacity(0.65), size: 12.5)
+                timerLabel(s, isStale: stale, compact: false, color: AgyWidgetTheme.textSecondary, size: 12.5)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .widgetURL(deepLink(for: context.attributes.sessionKey))
-            .activityBackgroundTint(Color.white.opacity(0.94))
-            .activitySystemActionForegroundColor(.black)
+            .widgetURL(AgyWidgetTheme.sessionURL(for: context.attributes.sessionKey))
+            .activityBackgroundTint(AgyWidgetTheme.canvas.opacity(0.95))
+            .activitySystemActionForegroundColor(AgyWidgetTheme.textPrimary)
 
         } dynamicIsland: { context in
             let s = context.state
             let stale = context.isStale
             let active = s.running && !stale
+            let isErrorStep = !s.running && (s.step.contains("中断") || s.step.contains("失败") || s.step.contains("错误"))
+            let accentTint: Color = active ? AgyWidgetTheme.ember : (stale ? .gray : (isErrorStep ? AgyWidgetTheme.crimson : AgyWidgetTheme.mint))
+
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    statusLogo(s, isStale: stale)
+                    statusLogo(s, isStale: stale, isError: isErrorStep, badgeBacking: .black)
                         .padding(.leading, 4)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
@@ -91,7 +139,7 @@ struct AgyLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.bottom) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(active ? Color.orange : (stale ? Color.gray : Color.green))
+                            .fill(accentTint)
                             .frame(width: 6, height: 6)
                         Text(displayStep(s, isStale: stale))
                             .font(.system(size: 12))
@@ -101,22 +149,22 @@ struct AgyLiveActivity: Widget {
                         if s.subagentCount > 0 && !s.privacyMode && active {
                             Text("并发 \(s.subagentCount + 1)")
                                 .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(AgyWidgetTheme.ember)
                         }
                     }
                     .padding(.horizontal, 4)
                     .padding(.bottom, 2)
                 }
             } compactLeading: {
-                statusLogo(s, isStale: stale)
+                statusLogo(s, isStale: stale, isError: isErrorStep, badgeBacking: .black)
             } compactTrailing: {
-                timerLabel(s, isStale: stale, compact: true, color: active ? .orange : (stale ? .secondary : .green), size: 12)
-                    .frame(maxWidth: 44, alignment: .trailing)
+                timerLabel(s, isStale: stale, compact: true, color: accentTint, size: 11.5)
+                    .frame(maxWidth: 52, alignment: .trailing)
             } minimal: {
-                statusLogo(s, isStale: stale)
+                statusLogo(s, isStale: stale, isError: isErrorStep, badgeBacking: .black)
             }
-            .widgetURL(deepLink(for: context.attributes.sessionKey))
-            .keylineTint(active ? .orange : (stale ? .gray : .green))
+            .widgetURL(AgyWidgetTheme.sessionURL(for: context.attributes.sessionKey))
+            .keylineTint(accentTint)
         }
     }
 
@@ -127,15 +175,8 @@ struct AgyLiveActivity: Widget {
 
     private func displayStep(_ s: AgyActivityAttributes.ContentState, isStale: Bool) -> String {
         if isStale && s.running { return "后台连接已断开，点按查看结果" }
-        if s.privacyMode { return s.running ? "任务执行中…" : "任务已完成" }
+        if s.privacyMode { return s.running ? "任务执行中…" : (s.step.contains("中断") ? "任务已中断" : "任务已完成") }
         return s.step.isEmpty ? (s.running ? "正在思考…" : "已完成") : s.step
-    }
-
-    private func deepLink(for sessionKey: String) -> URL? {
-        if sessionKey.isEmpty || sessionKey.hasPrefix("draft-") {
-            return URL(string: "antigravity://open")
-        }
-        return URL(string: "antigravity://session/\(sessionKey)")
     }
 
     @ViewBuilder
@@ -159,30 +200,34 @@ struct AgyLiveActivity: Widget {
     }
 
     @ViewBuilder
-    private func statusLogo(_ s: AgyActivityAttributes.ContentState, isStale: Bool) -> some View {
+    private func statusLogo(_ s: AgyActivityAttributes.ContentState, isStale: Bool, isError: Bool, badgeBacking: Color) -> some View {
         Image("AppLogo")
             .resizable()
+            .interpolation(.high)
             .scaledToFit()
             .frame(width: 22, height: 22)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay(alignment: .bottomTrailing) {
                 if !s.running {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(.green)
-                        .background(Circle().fill(.black).padding(1))
+                    Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(isError ? AgyWidgetTheme.crimson : AgyWidgetTheme.mint)
+                        .background(Circle().fill(badgeBacking).padding(0.5))
                 } else if isStale {
                     Image(systemName: "pause.circle.fill")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(.gray)
-                        .background(Circle().fill(.black).padding(1))
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(AgyWidgetTheme.textSecondary)
+                        .background(Circle().fill(badgeBacking).padding(0.5))
                 }
             }
     }
 
     private func formatSeconds(_ sec: Int) -> String {
-        let m = sec / 60
+        let h = sec / 3600
+        let m = (sec % 3600) / 60
         let s = sec % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
         return m > 0 ? String(format: "%d:%02d", m, s) : "\(s)s"
     }
 }
@@ -218,7 +263,7 @@ struct AgyRecentSessionsWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: AgySnapshotProvider()) { entry in
             AgyRecentSessionsWidgetView(snapshot: entry.snapshot)
-                .agyWidgetBackground(Color(.systemBackground))
+                .agyWidgetBackground(AgyWidgetTheme.canvas)
         }
         .configurationDisplayName("最近对话")
         .description("快速查看运行状态并直达最近对话")
@@ -235,11 +280,12 @@ private struct AgyRecentSessionsWidgetView: View {
             HStack(spacing: 6) {
                 Image("AppLogo")
                     .resizable()
+                    .interpolation(.high)
                     .scaledToFit()
                     .frame(width: 18, height: 18)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 Text(snapshot.instanceName)
                     .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(AgyWidgetTheme.textPrimary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if snapshot.runningCount > 0 {
@@ -248,7 +294,7 @@ private struct AgyRecentSessionsWidgetView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.orange, in: Capsule())
+                        .background(AgyWidgetTheme.ember, in: Capsule())
                 }
             }
 
@@ -256,20 +302,20 @@ private struct AgyRecentSessionsWidgetView: View {
                 Spacer(minLength: 0)
                 Text("打开 Antigravity 同步最近对话")
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AgyWidgetTheme.textSecondary)
                     .lineLimit(2)
                 Spacer(minLength: 0)
             } else {
                 let limit = family == .systemSmall ? 2 : 3
                 ForEach(snapshot.recentSessions.prefix(limit)) { item in
-                    Link(destination: URL(string: "antigravity://session/\(item.id)")!) {
+                    Link(destination: AgyWidgetTheme.sessionURL(for: item.id)) {
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(item.running ? Color.orange : (item.unread ? Color.blue : Color.secondary.opacity(0.35)))
+                                .fill(item.running ? AgyWidgetTheme.ember : (item.unread ? AgyWidgetTheme.ember.opacity(0.65) : AgyWidgetTheme.textSecondary.opacity(0.35)))
                                 .frame(width: 6, height: 6)
                             Text(item.title)
                                 .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(AgyWidgetTheme.textPrimary)
                                 .lineLimit(1)
                             Spacer(minLength: 0)
                         }
@@ -279,7 +325,7 @@ private struct AgyRecentSessionsWidgetView: View {
                 Spacer(minLength: 0)
             }
         }
-        .widgetURL(URL(string: "antigravity://open"))
+        .widgetURL(AgyWidgetTheme.fallbackOpenURL)
     }
 }
 
@@ -291,7 +337,7 @@ struct AgyQuickActionsWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: AgySnapshotProvider()) { entry in
             AgyQuickActionsWidgetView(snapshot: entry.snapshot)
-                .agyWidgetBackground(Color(.systemBackground))
+                .agyWidgetBackground(AgyWidgetTheme.canvas)
         }
         .configurationDisplayName("快捷入口")
         .description("一键新对话、语音提问、定时任务与技能商店")
@@ -304,42 +350,58 @@ private struct AgyQuickActionsWidgetView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 6) {
                 Image("AppLogo")
                     .resizable()
+                    .interpolation(.high)
                     .scaledToFit()
                     .frame(width: 18, height: 18)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 Text("Antigravity")
                     .font(.system(size: 13.5, weight: .bold))
+                    .foregroundStyle(AgyWidgetTheme.textPrimary)
                 Spacer()
-                Text(snapshot.runningCount > 0 ? "⚡ \(snapshot.runningCount) 运行中" : snapshot.instanceName)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if snapshot.runningCount > 0 {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(AgyWidgetTheme.ember)
+                            .frame(width: 5.5, height: 5.5)
+                        Text("\(snapshot.runningCount) 运行中")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(AgyWidgetTheme.ember)
+                    }
+                } else {
+                    Text(snapshot.instanceName)
+                        .font(.system(size: 11))
+                        .foregroundStyle(AgyWidgetTheme.textSecondary)
+                        .lineLimit(1)
+                }
             }
 
             HStack(spacing: 8) {
-                actionTile("新对话", icon: "square.and.pencil", color: .blue, url: "antigravity://new")
-                actionTile("语音", icon: "mic.fill", color: .orange, url: "antigravity://voice")
-                actionTile("定时", icon: "clock.badge.checkmark", color: .purple, url: "antigravity://jobs")
-                actionTile("技能", icon: "square.grid.2x2.fill", color: .green, url: "antigravity://skills")
+                actionTile("新对话", icon: "square.and.pencil", route: "new", highlighted: true)
+                actionTile("语音", icon: "mic", route: "voice")
+                actionTile("定时", icon: "clock", route: "jobs")
+                actionTile("技能", icon: "square.grid.2x2", route: "skills")
             }
         }
     }
 
-    private func actionTile(_ title: String, icon: String, color: Color, url: String) -> some View {
-        Link(destination: URL(string: url)!) {
+    private func actionTile(_ title: String, icon: String, route: String, highlighted: Bool = false) -> some View {
+        Link(destination: AgyWidgetTheme.routeURL(route)) {
             VStack(spacing: 6) {
                 Image(systemName: icon)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(color)
+                    .font(.system(size: 16.5, weight: .semibold))
+                    .foregroundStyle(highlighted ? AgyWidgetTheme.ember : AgyWidgetTheme.textPrimary)
                 Text(title)
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(AgyWidgetTheme.textSecondary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(AgyWidgetTheme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(highlighted ? AgyWidgetTheme.ember.opacity(0.32) : AgyWidgetTheme.hairline, lineWidth: 0.75)
+            )
         }
     }
 }
@@ -352,7 +414,7 @@ struct AgyQuotaWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: AgySnapshotProvider()) { entry in
             AgyQuotaWidgetView(snapshot: entry.snapshot)
-                .agyWidgetBackground(Color(.systemBackground))
+                .agyWidgetBackground(AgyWidgetTheme.canvas)
         }
         .configurationDisplayName("用量与运行态")
         .description("在桌面或锁屏一眼查看剩余用量")
@@ -398,13 +460,13 @@ private struct AgyQuotaWidgetView: View {
                 HStack {
                     Image("AppLogo")
                         .resizable()
+                        .interpolation(.high)
                         .scaledToFit()
                         .frame(width: 20, height: 20)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     Spacer()
                     Text(snapshot.quotaPlan ?? "Antigravity")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AgyWidgetTheme.textSecondary)
                         .lineLimit(1)
                 }
 
@@ -413,21 +475,23 @@ private struct AgyQuotaWidgetView: View {
                 if let q = snapshot.quotaPrimary {
                     Text("\(Int(pct * 100))%")
                         .font(.system(size: 28, weight: .bold, design: .rounded))
-                        .foregroundStyle(pct < 0.2 ? .red : (pct < 0.5 ? .orange : .green))
+                        .monospacedDigit()
+                        .foregroundStyle(pct < 0.2 ? AgyWidgetTheme.crimson : (pct < 0.5 ? AgyWidgetTheme.amber : AgyWidgetTheme.mint))
                     Text(q.label)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AgyWidgetTheme.textSecondary)
                         .lineLimit(1)
                 } else {
                     Text(snapshot.runningCount > 0 ? "\(snapshot.runningCount) 运行中" : "就绪")
                         .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(AgyWidgetTheme.textPrimary)
                     Text(snapshot.instanceName)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AgyWidgetTheme.textSecondary)
                         .lineLimit(1)
                 }
             }
-            .widgetURL(URL(string: "antigravity://quota"))
+            .widgetURL(AgyWidgetTheme.routeURL("quota"))
         }
     }
 }

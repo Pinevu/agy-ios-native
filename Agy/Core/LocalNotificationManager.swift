@@ -41,7 +41,7 @@ final class LocalNotificationManager: NSObject, ObservableObject, UNUserNotifica
         guard UIApplication.shared.applicationState != .active else { return }
 
         let content = UNMutableNotificationContent()
-        content.title = isError ? "⚠️ 任务已中断" : "✅ 任务执行完成"
+        content.title = isError ? "任务已中断" : "任务执行完成"
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         content.body = cleanTitle.isEmpty ? "点击返回 Antigravity 查看最新结果" : cleanTitle
         content.sound = .default

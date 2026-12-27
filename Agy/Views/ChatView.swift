@@ -1520,10 +1520,10 @@ struct ChatView: View {
                         if state.agentMode == "plan" {
                             Text("Plan")
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.indigo)
+                                .foregroundStyle(appearance.accent)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
-                                .background(Color.indigo.opacity(0.14), in: Capsule())
+                                .background(appearance.accent.opacity(0.14), in: Capsule())
                                 .fixedSize()
                         }
                         if let eff = state.effortDisplayBadge {
@@ -2347,31 +2347,34 @@ struct ChatView: View {
                 .padding(.bottom, 2)
             }
 
-            // 排队中的追加提示词
-            if let sid = state.currentSession?.id,
-               let queued = state.pendingPrompts[sid], !queued.isEmpty {
+            // 排队中的追加提示词（兼容新会话 draft-... 与已持久化会话）
+            let queuedKey = state.activeSessionKey
+            if let queued = state.pendingPrompts[queuedKey], !queued.isEmpty {
                 HStack(spacing: 7) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(AgyTheme.emberCoral)
                     Text("排队中：\(queued)")
                         .font(.system(size: 12.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AgyTheme.textSecondary)
                         .lineLimit(1)
                     Spacer(minLength: 6)
                     Button {
-                        state.pendingPrompts.removeValue(forKey: sid)
+                        state.pendingPrompts.removeValue(forKey: queuedKey)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(AgyTheme.textTertiary)
                     }
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.08))
+                .background(AgyTheme.emberWash)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(AgyTheme.emberEdge).frame(height: 0.6)
+                }
             }
 
             // 导入 / 上传实时进度卡片（含百分比、速度、进度条与取消按钮）

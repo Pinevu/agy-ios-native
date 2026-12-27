@@ -15,6 +15,8 @@ final class LiveActivityManager {
     private var startedAt: Date = Date()
     private var lastStepPush: Date = .distantPast
     private var lastHeartbeatPush: Date = .distantPast
+    private var lifecycleGeneration: Int = 0
+    private var pendingEndTask: Task<Void, Never>?
     private var state = AgyActivityAttributes.ContentState(
         title: "",
         startedAt: Date(),
@@ -40,6 +42,23 @@ final class LiveActivityManager {
         Date().addingTimeInterval(Self.staleHorizon)
     }
 
+    /// 进程重启后重新收编系统存活的孤儿灵动岛时，同步还原其原有标题/步骤/起始时间，避免被空默认值覆盖
+    @available(iOS 16.2, *)
+    private func adoptExistingActivityIfNeeded() -> Activity<AgyActivityAttributes>? {
+        if let activity { return activity }
+        let existing = Activity<AgyActivityAttributes>.activities
+        guard let first = existing.first else { return nil }
+        activity = first
+        let adoptedState = first.content.state
+        state = adoptedState
+        startedAt = adoptedState.startedAt
+        let emptyContent: ActivityContent<AgyActivityAttributes.ContentState>? = nil
+        for dup in existing.dropFirst() {
+            Task { await dup.end(emptyContent, dismissalPolicy: .immediate) }
+        }
+        return first
+    }
+
     func start(
         title: String,
         sessionKey: String,
@@ -49,21 +68,14 @@ final class LiveActivityManager {
     ) {
         guard available, #available(iOS 16.2, *) else { return }
 
+        // 取消任何尚未落地的 2.5s 延迟 end() 任务，杜绝新任务刚收编同一灵动岛就被旧任务协程误杀
+        lifecycleGeneration &+= 1
+        pendingEndTask?.cancel()
+        pendingEndTask = nil
+
         let privacy = AgySharedStore.liveActivityPrivacyMode
 
-        // 优先收编系统里已存活的实时活动（如划掉重进后的残留实例），绝不重复创建多条灵动岛
-        if activity == nil {
-            let existing = Activity<AgyActivityAttributes>.activities
-            if let first = existing.first {
-                activity = first
-                let emptyContent: ActivityContent<AgyActivityAttributes.ContentState>? = nil
-                for dup in existing.dropFirst() {
-                    Task { await dup.end(emptyContent, dismissalPolicy: .immediate) }
-                }
-            }
-        }
-
-        if let act = activity {
+        if let act = adoptExistingActivityIfNeeded() {
             self.startedAt = startedAt
             let next = AgyActivityAttributes.ContentState(
                 title: title.isEmpty ? state.title : title,
@@ -108,10 +120,7 @@ final class LiveActivityManager {
         subagentCount: Int? = nil
     ) {
         guard available, #available(iOS 16.2, *) else { return }
-        if activity == nil {
-            activity = Activity<AgyActivityAttributes>.activities.first
-        }
-        guard let act = activity else { return }
+        guard let act = adoptExistingActivityIfNeeded() else { return }
 
         // 纯步骤更新 1.5 秒节流，避免高频工具事件拖慢主线程
         if title == nil, running == nil, subagentCount == nil {
@@ -138,19 +147,21 @@ final class LiveActivityManager {
 
     func refreshPrivacyMode() {
         guard available, #available(iOS 16.2, *) else { return }
-        if activity == nil {
-            activity = Activity<AgyActivityAttributes>.activities.first
-        }
-        guard let act = activity else { return }
+        guard let act = adoptExistingActivityIfNeeded() else { return }
         state.privacyMode = AgySharedStore.liveActivityPrivacyMode
         let snapshot = state
         let staleAt = nextStaleDate()
         Task { await act.update(.init(state: snapshot, staleDate: staleAt)) }
     }
 
-    /// 结束当前以及所有系统残留的灵动岛（修复划掉重进后 self.activity == nil 导致孤儿灵动岛永不消失的 Bug）
+    /// 结束当前以及所有系统残留的灵动岛（带代际令牌与可取消延迟任务，杜绝 end->start 竞态误杀新任务）
     func end(step: String = "已完成", immediate: Bool = false) {
         guard #available(iOS 16.2, *) else { return }
+        lifecycleGeneration &+= 1
+        let gen = lifecycleGeneration
+        pendingEndTask?.cancel()
+        pendingEndTask = nil
+
         let localAct = activity
         activity = nil
 
@@ -164,7 +175,7 @@ final class LiveActivityManager {
 
         // 孤儿残留（本次进程没有持有 localAct）或显式要求 immediate 时，直接 0 延迟销毁
         if immediate || localAct == nil {
-            Task {
+            pendingEndTask = Task {
                 for act in all {
                     await act.end(emptyContent, dismissalPolicy: .immediate)
                 }
@@ -179,16 +190,23 @@ final class LiveActivityManager {
         let finalState = state
         let primaryId = localAct?.id
 
-        Task {
+        pendingEndTask = Task { [weak self] in
             for act in all where act.id != primaryId {
                 await act.end(emptyContent, dismissalPolicy: .immediate)
             }
-            if let primary = localAct {
-                await primary.update(.init(state: finalState, staleDate: nil))
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
-                await primary.end(.init(state: finalState, staleDate: nil),
-                                  dismissalPolicy: .after(Date().addingTimeInterval(3)))
+            guard let primary = localAct else { return }
+            await primary.update(.init(state: finalState, staleDate: nil))
+            do {
+                try await Task.sleep(nanoseconds: 2_500_000_000)
+            } catch {
+                return
             }
+            guard !Task.isCancelled, let self, self.lifecycleGeneration == gen else { return }
+            await primary.end(
+                .init(state: finalState, staleDate: nil),
+                dismissalPolicy: .after(Date().addingTimeInterval(3))
+            )
+            self.pendingEndTask = nil
         }
     }
 

@@ -229,6 +229,7 @@ private struct DrawerSessionRowView: View, Equatable {
             && lhs.isUnread == rhs.isUnread
             && lhs.batchMode == rhs.batchMode
             && lhs.isSelected == rhs.isSelected
+            && lhs.accent == rhs.accent
             && lhs.showLiveVoiceButton == rhs.showLiveVoiceButton
     }
 
