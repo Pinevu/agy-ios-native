@@ -1427,6 +1427,7 @@ extension AppState {
             || (targetTid != nil && (s.latestTaskId == targetTid || s.id == targetTid))
         }) else { return }
         let oldDraftKey = draftSessionKey
+        promotedSessionId = matched.id
         currentSession = matched
         if let mc = matched.conversationId { conversationId = mc }
         rememberModel(model, forSessionId: matched.id, conversationId: matched.conversationId ?? conversationId)
@@ -1445,7 +1446,9 @@ extension AppState {
             let existing = pendingPrompts[matched.id] ?? ""
             pendingPrompts[matched.id] = existing.isEmpty ? pending : existing + "\n" + pending
         }
-        if let draftText = sessionDrafts.removeValue(forKey: oldDraftKey), !draftText.isEmpty,
+        let newKey = draftStorageKey(for: nil)
+        let migratedDraft = sessionDrafts.removeValue(forKey: newKey) ?? sessionDrafts.removeValue(forKey: oldDraftKey)
+        if let draftText = migratedDraft, !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            (sessionDrafts[matched.id] ?? "").isEmpty {
             sessionDrafts[matched.id] = draftText
         }

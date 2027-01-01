@@ -95,10 +95,18 @@ final class AppState: ObservableObject {
     @Published var draftSessionKey = "draft-\(UUID().uuidString)"
     /// 列表身份键：首轮新对话落库升格为正式会话时保持不变，避免任务刚完成就销毁重建整张 List
     @Published var listSessionKey = ""
+    /// 显式发起新对话时递增，确保即使从空会话再点新对话也会清空输入框残留
+    @Published var newSessionDraftResetSeq: Int = 0
+    /// 仅由 bindDraftSessionIfAvailable 在草稿首轮落库升格为正式会话时标记，区分「升格」与「从新对话打开历史会话」
+    var promotedSessionId: String? = nil
     var assistantIndex: Int?
 
     init() {
         listSessionKey = draftSessionKey
+        // 清理旧版跨会话草稿污染的 v1 缓存，避免升级后残留幽灵草稿
+        if UserDefaults.standard.object(forKey: "agy_session_drafts_v1") != nil {
+            UserDefaults.standard.removeObject(forKey: "agy_session_drafts_v1")
+        }
     }
     var titleMemo: [String: (stamp: Double, text: String)] = [:]
     var liveVoiceHooks: [String: LiveVoiceTaskHook] = [:]
@@ -121,9 +129,15 @@ final class AppState: ObservableObject {
     @Published var uploadingProgress: Double = 0
     @Published var uploadingDetailText: String? = nil
     var activeUploadTask: Task<[String]?, Never>? = nil
-    @Published var sessionDrafts: [String: String] =
-        (UserDefaults.standard.dictionary(forKey: "agy_session_drafts_v1") as? [String: String]) ?? [:] {
-        didSet { UserDefaults.standard.set(sessionDrafts, forKey: "agy_session_drafts_v1") }
+    @Published var sessionDrafts: [String: String] = {
+        let raw = (UserDefaults.standard.dictionary(forKey: "agy_session_drafts_v2") as? [String: String]) ?? [:]
+        return raw.filter { $0.key != "__new__" && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }() {
+        didSet {
+            // 仅持久化具名历史会话的草稿，不把临时新会话 "__new__" 写入冷启动缓存，避免下次打开残留旧字
+            let persisted = sessionDrafts.filter { $0.key != "__new__" && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            UserDefaults.standard.set(persisted, forKey: "agy_session_drafts_v2")
+        }
     }
     @Published var pendingUndoTransfer: DraftTransferUndo?
 
@@ -441,6 +455,7 @@ final class AppState: ObservableObject {
         reconciledTaskIds = []
         lastActiveTaskId = nil
         liveStream.reset()
+        promotedSessionId = nil
         draftSessionKey = "draft-\(UUID().uuidString)"
         listSessionKey = draftSessionKey
 

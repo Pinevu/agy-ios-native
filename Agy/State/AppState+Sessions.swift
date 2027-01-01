@@ -228,6 +228,7 @@ extension AppState {
     func open(_ session: Session) async {
         let epoch = instanceEpoch
         commitLiveStreamForActiveSession()
+        promotedSessionId = nil
         if let cur = currentSession?.id, cur != session.id {
             sessionItems[cur] = items
         }
@@ -359,8 +360,9 @@ extension AppState {
         }
     }
 
-    func newSession() {
+    func newSession(clearDraft: Bool = true) {
         commitLiveStreamForActiveSession()
+        promotedSessionId = nil
         if let cur = currentSession?.id { sessionItems[cur] = items }
         draftSessionKey = "draft-\(UUID().uuidString)"
         listSessionKey = draftSessionKey
@@ -371,7 +373,20 @@ extension AppState {
         conversationId = nil
         items = []
         assistantIndex = nil
+        if clearDraft {
+            sessionDrafts.removeValue(forKey: draftStorageKey(for: nil))
+            newSessionDraftResetSeq &+= 1
+        }
         restoreDefaultModelForNewSession()
+    }
+
+    func consumePromotedSessionId(matching sid: String?) -> Bool {
+        guard let sid, let promoted = promotedSessionId, promoted == sid else {
+            promotedSessionId = nil
+            return false
+        }
+        promotedSessionId = nil
+        return true
     }
 
     // MARK: - 跨会话草稿持久化 & 转移（含 5 秒撤回）

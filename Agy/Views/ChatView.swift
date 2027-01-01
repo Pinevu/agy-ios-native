@@ -932,14 +932,26 @@ struct ChatView: View {
             mentionHits = []
             isSearchingMentions = false
             activeMentionQuery = nil
-            // P1-8: 新草稿页升格为正式会话（nil -> id）时保留用户尚未发送的草稿，避免静默清空；
-            // 若在录音/转录中途切换会话，则放弃半成品录音，绝不带入目标会话
+            // 仅在真正由当前新对话首轮落库升格为正式会话时，才保留用户正在输入的续聊草稿；
+            // 从新对话点击打开历史会话时严禁把新对话草稿带入并污染历史会话！
+            let isDraftPromotion = (prevSid == nil && newSid != nil && state.consumePromotedSessionId(matching: newSid))
             let saved = state.savedDraft(for: newSid)
-            if !hadActiveVoice && prevSid == nil && newSid != nil && saved.isEmpty && !input.isEmpty {
+            if isDraftPromotion && !hadActiveVoice && saved.isEmpty && !input.isEmpty {
                 state.saveDraft(input, for: newSid)
+                state.saveDraft("", for: nil)
             } else {
                 input = saved
             }
+        }
+        .onChange(of: state.newSessionDraftResetSeq) { _ in
+            cancelActiveVoiceInput(restoreDraft: false)
+            editingItem = nil
+            editingPaths = []
+            showChatSearch = false
+            mentionHits = []
+            isSearchingMentions = false
+            activeMentionQuery = nil
+            input = ""
         }
         .onChange(of: state.draftSessionKey) { _ in
             let hadActiveVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput || pendingAutoSendAfterVoice
@@ -963,6 +975,12 @@ struct ChatView: View {
         }
         .onChange(of: input) { newVal in
             scheduleMentionSearch(for: newVal)
+            // 用户手动删空输入框时同步清理已持久化草稿，杜绝下次切回/重开时“复活”
+            if editingItem == nil && !speech.isRecording && !speech.isTranscribing && !isStartingVoiceInput,
+               newVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !state.savedDraft(for: state.currentSession?.id).isEmpty {
+                state.saveDraft("", for: state.currentSession?.id)
+            }
         }
         .onChange(of: router.pending) { _ in
             consumePendingDeepLink()
@@ -1270,11 +1288,12 @@ struct ChatView: View {
         let wasVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
         let wasEditing = (editingItem != nil)
         cancelActiveVoiceInput(restoreDraft: wasVoice)
-        if !wasEditing {
-            state.saveDraft(input, for: state.currentSession?.id)
+        // 仅保留具名历史会话的草稿；主动点「发起新对话」总是得到干净的空白输入框
+        if !wasEditing, let curSid = state.currentSession?.id {
+            state.saveDraft(input, for: curSid)
         }
-        state.newSession()
-        input = state.savedDraft(for: nil)
+        state.newSession(clearDraft: true)
+        input = ""
         editingItem = nil
         editingPaths = []
         inputFocused = false
@@ -1439,10 +1458,11 @@ struct ChatView: View {
             let wasVoice = speech.isRecording || speech.isTranscribing || isStartingVoiceInput
             let wasEditing = (editingItem != nil)
             cancelActiveVoiceInput(restoreDraft: wasVoice)
-            if !wasEditing {
-                state.saveDraft(input, for: state.currentSession?.id)
+            if !wasEditing, let curSid = state.currentSession?.id {
+                state.saveDraft(input, for: curSid)
             }
-            state.newSession()
+            let hasPrefill = (prompt?.isEmpty == false) && !autoSend
+            state.newSession(clearDraft: !hasPrefill)
             editingItem = nil
             editingPaths = []
             if let p = prompt, !p.isEmpty {

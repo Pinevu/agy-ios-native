@@ -512,11 +512,17 @@ enum InlineParser {
                 }
             }
 
-            // 粗体 **...**
+            // 粗体 **...**（兼容 **`code`** 嵌套行内代码，不露出原始反引号）
             if c == "*" && i + 1 < chars.count && chars[i + 1] == "*" {
                 if let end = indexOfSeq("**", in: chars, from: i + 2) {
                     flush()
-                    segs.append(.text(String(chars[(i + 2)..<end]), bold: true, code: false))
+                    let inner = String(chars[(i + 2)..<end])
+                    if inner.count >= 3, inner.hasPrefix("`"), inner.hasSuffix("`"),
+                       !inner.dropFirst().dropLast().contains("`") {
+                        segs.append(.text(String(inner.dropFirst().dropLast()), bold: true, code: true))
+                    } else {
+                        segs.append(.text(inner, bold: true, code: false))
+                    }
                     i = end + 2
                     continue
                 }
