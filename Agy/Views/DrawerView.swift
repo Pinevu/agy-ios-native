@@ -55,16 +55,33 @@ private struct SideSlideMotionShell<Inner: View>: View {
     @State private var didSlideIn: Bool = false
     @State private var isClosing: Bool = false
     @State private var isEdgeDragging: Bool = false
+    @State private var openTask: Task<Void, Never>? = nil
+    @State private var closeTask: Task<Void, Never>? = nil
 
-    private func triggerClose(width: CGFloat) {
+    private func smoothCurve(duration: Double) -> Animation {
+        .timingCurve(0.22, 1.0, 0.36, 1.0, duration: duration)
+    }
+
+    private func triggerClose(width: CGFloat, duration customDuration: Double? = nil) {
         guard !isClosing else { return }
+        openTask?.cancel()
+        openTask = nil
+        closeTask?.cancel()
         isClosing = true
         isEdgeDragging = false
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.96)) {
+
+        let remainingFrac = max(0.0, min(1.0, Double((width - offsetX) / max(1, width))))
+        let dur = customDuration ?? max(0.16, min(0.28, 0.28 * remainingFrac))
+        withAnimation(smoothCurve(duration: dur)) {
             offsetX = width
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.23) {
+        // 等减速曲线 100% 滑出右边界后再无动画卸载，彻底杜绝滑到 85% 突然消失的截断感
+        let waitNs = UInt64((dur + 0.035) * 1_000_000_000)
+        closeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: waitNs)
+            guard !Task.isCancelled else { return }
+            closeTask = nil
             var tx = Transaction()
             tx.disablesAnimations = true
             withTransaction(tx) {
@@ -110,6 +127,8 @@ private struct SideSlideMotionShell<Inner: View>: View {
                                         if !isEdgeDragging {
                                             guard v.translation.width > 4,
                                                   abs(v.translation.width) >= abs(v.translation.height) * 0.9 else { return }
+                                            openTask?.cancel()
+                                            openTask = nil
                                             isEdgeDragging = true
                                             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                                         }
@@ -118,10 +137,14 @@ private struct SideSlideMotionShell<Inner: View>: View {
                                     .onEnded { v in
                                         guard !isClosing, isEdgeDragging || offsetX > 0 else { return }
                                         isEdgeDragging = false
+                                        let flickVelocity = max(0, v.predictedEndTranslation.width - v.translation.width)
                                         if v.translation.width > 78 || v.predictedEndTranslation.width > 165 {
-                                            triggerClose(width: containerWidth)
+                                            let rem = max(0.05, Double((containerWidth - offsetX) / containerWidth))
+                                            let dur = max(0.14, min(0.28, rem * 0.30 - min(0.08, Double(flickVelocity) / 4500.0)))
+                                            triggerClose(width: containerWidth, duration: dur)
                                         } else {
-                                            withAnimation(.spring(response: 0.24, dampingFraction: 0.94)) {
+                                            let rem = max(0.05, Double(offsetX / containerWidth))
+                                            withAnimation(smoothCurve(duration: max(0.16, min(0.26, rem * 0.28)))) {
                                                 offsetX = 0
                                             }
                                         }
@@ -138,11 +161,21 @@ private struct SideSlideMotionShell<Inner: View>: View {
                 }
                 offsetX = containerWidth
                 didSlideIn = true
-                DispatchQueue.main.async {
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.95)) {
+                // 等首帧布局在屏外落稳后再推入，避免重子页（设置/音乐/用量）入场前 2 帧掉帧
+                openTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 16_000_000)
+                    guard !Task.isCancelled, !isClosing else { return }
+                    withAnimation(smoothCurve(duration: 0.32)) {
                         offsetX = 0
                     }
+                    openTask = nil
                 }
+            }
+            .onDisappear {
+                openTask?.cancel()
+                openTask = nil
+                closeTask?.cancel()
+                closeTask = nil
             }
             .onChange(of: containerWidth) { newWidth in
                 dismissBox.closeHandler = {
@@ -472,7 +505,13 @@ struct DrawerView: View {
         ZStack {
             VStack(spacing: 0) {
                 header
-                if showSearch { searchBar }
+                VStack(spacing: 0) {
+                    if showSearch {
+                        searchBar
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                .clipped()
                 if !state.sessionMeta.groups.isEmpty || showNewGroup {
                     groupChipsBar
                 }
@@ -487,7 +526,10 @@ struct DrawerView: View {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     state.newSession()
                                     if !isSidebarEmbedded {
-                                        dismissDrawer()
+                                        // 先在全屏抽屉遮挡下切好空会话，下一帧再丝滑收起抽屉，避免滑行途中重建
+                                        DispatchQueue.main.async {
+                                            dismissDrawer()
+                                        }
                                     }
                                 } label: {
                                     HStack(spacing: 11) {
@@ -527,7 +569,7 @@ struct DrawerView: View {
 
                             if !buckets.pinned.isEmpty {
                                 Button {
-                                    withAnimation(.easeOut(duration: 0.16)) { state.togglePinnedCollapsed() }
+                                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.22)) { state.togglePinnedCollapsed() }
                                 } label: {
                                     HStack(spacing: 6) {
                                         Image(systemName: "pin.fill")
@@ -720,7 +762,7 @@ struct DrawerView: View {
                 Spacer(minLength: 0)
 
                 Button {
-                    withAnimation(.easeOut(duration: 0.16)) { showSearch.toggle() }
+                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)) { showSearch.toggle() }
                     if !showSearch {
                         query = ""
                         state.searchResults = []
@@ -1035,7 +1077,7 @@ struct DrawerView: View {
             }
             Spacer(minLength: 0)
             Button {
-                withAnimation(.easeOut(duration: 0.15)) {
+                withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.22)) {
                     batchMode.toggle()
                     selectedIds.removeAll()
                 }
@@ -1092,11 +1134,16 @@ struct DrawerView: View {
                 } else {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     if !isSidebarEmbedded {
-                        dismissDrawer()
-                        // 让抽屉先启动 120fps 收起首帧，避免点击瞬间与重列表重建抢占同一帧导致点击卡顿
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 55_000_000)
-                            await state.open(s)
+                        if state.currentSession?.id == s.id {
+                            // 已在当前会话：直接零重建 120fps 滑回
+                            dismissDrawer()
+                        } else {
+                            // 切换到新会话：先在全屏抽屉覆盖下启动切换，待底层首帧就绪再平滑退场，消除中途卡顿与旧会话闪现
+                            Task { @MainActor in
+                                Task { await state.open(s) }
+                                try? await Task.sleep(nanoseconds: 35_000_000)
+                                dismissDrawer()
+                            }
                         }
                     } else {
                         Task { await state.open(s) }

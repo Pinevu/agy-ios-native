@@ -90,10 +90,14 @@ struct MusicPlayerView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if let current = music.currentTrack {
-                miniPlayerBar(current)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            VStack(spacing: 0) {
+                if let current = music.currentTrack {
+                    miniPlayerBar(current)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .clipped()
+            .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.26), value: music.currentTrack?.id != nil)
 
             bottomTabBar
         }
@@ -1687,103 +1691,108 @@ struct ChatMusicMiniBar: View {
     var onOpenPlayer: () -> Void
 
     var body: some View {
-        if let track = music.currentTrack {
-            let progress = music.duration > 0 ? min(1, max(0, music.currentTime / music.duration)) : 0
-            VStack(spacing: 0) {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(AgyTheme.hairline)
-                        Capsule()
-                            .fill(AgyTheme.emberCoral)
-                            .frame(width: geo.size.width * progress)
-                    }
-                }
-                .frame(height: 2)
-                .padding(.horizontal, 14)
-
-                HStack(spacing: 10) {
-                    MusicArtworkView(urlString: track.artworkURL, cornerRadius: 8, maxPixelSize: 128)
-                        .frame(width: 34, height: 34)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(AgyTheme.hairline, lineWidth: 0.6)
-                        )
-
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text(track.title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(AgyTheme.textPrimary)
-                            .lineLimit(1)
-                        Text(music.isSuspendedByVoice
-                             ? "语音暂避 · 结束自动续播"
-                             : (music.isDuckedForVoice ? "\(track.artist) · 语音共存" : track.artist))
-                            .font(.system(size: 11))
-                            .foregroundStyle(music.isSuspendedByVoice || music.isDuckedForVoice ? AgyTheme.mint : AgyTheme.textSecondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        music.togglePlayPause()
-                    } label: {
-                        Group {
-                            if music.isBuffering {
-                                ProgressView().scaleEffect(0.7)
-                            } else {
-                                Image(systemName: music.isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(AgyTheme.textPrimary)
-                            }
+        VStack(spacing: 0) {
+            if let track = music.currentTrack {
+                let progress = music.duration > 0 ? min(1, max(0, music.currentTime / music.duration)) : 0
+                VStack(spacing: 0) {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(AgyTheme.hairline)
+                            Capsule()
+                                .fill(AgyTheme.emberCoral)
+                                .frame(width: geo.size.width * progress)
                         }
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(music.isPlaying ? "暂停音乐" : "继续播放")
+                    .frame(height: 2)
+                    .padding(.horizontal, 14)
 
-                    Button {
-                        music.nextTrack(userInitiated: true)
-                    } label: {
-                        Image(systemName: "forward.end.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(AgyTheme.textSecondary)
-                            .frame(width: 30, height: 32)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("下一首")
+                    HStack(spacing: 10) {
+                        MusicArtworkView(urlString: track.artworkURL, cornerRadius: 8, maxPixelSize: 128)
+                            .frame(width: 34, height: 34)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(AgyTheme.hairline, lineWidth: 0.6)
+                            )
 
-                    Button {
-                        music.stop()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(AgyTheme.textTertiary)
-                            .frame(width: 26, height: 32)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(track.title)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textPrimary)
+                                .lineLimit(1)
+                            Text(music.isSuspendedByVoice
+                                 ? "语音暂避 · 结束自动续播"
+                                 : (music.isDuckedForVoice ? "\(track.artist) · 语音共存" : track.artist))
+                                .font(.system(size: 11))
+                                .foregroundStyle(music.isSuspendedByVoice || music.isDuckedForVoice ? AgyTheme.mint : AgyTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            music.togglePlayPause()
+                        } label: {
+                            Group {
+                                if music.isBuffering {
+                                    ProgressView().scaleEffect(0.7)
+                                } else {
+                                    Image(systemName: music.isPlaying ? "pause.fill" : "play.fill")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(AgyTheme.textPrimary)
+                                }
+                            }
+                            .frame(width: 32, height: 32)
                             .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(music.isPlaying ? "暂停音乐" : "继续播放")
+
+                        Button {
+                            music.nextTrack(userInitiated: true)
+                        } label: {
+                            Image(systemName: "forward.end.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textSecondary)
+                                .frame(width: 30, height: 32)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("下一首")
+
+                        Button {
+                            music.stop()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(AgyTheme.textTertiary)
+                                .frame(width: 26, height: 32)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭音乐条")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭音乐条")
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .fill(AgyTheme.surface)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .stroke(AgyTheme.hairline, lineWidth: 0.75)
-            )
-            .padding(.horizontal, 14)
-            .padding(.bottom, 6)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onOpenPlayer()
+                .background(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .fill(AgyTheme.surface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .stroke(AgyTheme.hairline, lineWidth: 0.75)
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onOpenPlayer()
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .clipped()
+        .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24), value: music.currentTrack?.id != nil)
     }
 }
 
@@ -1885,10 +1894,10 @@ struct MusicFullPlayerSheet: View {
             // YouTube Music 顶部「歌曲 / 歌词」快速切换胶囊
             HStack(spacing: 2) {
                 topModePill("歌曲", isSelected: activePanel != .lyrics) {
-                    withAnimation(.easeInOut(duration: 0.2)) { activePanel = .player }
+                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)) { activePanel = .player }
                 }
                 topModePill("歌词", isSelected: activePanel == .lyrics) {
-                    withAnimation(.easeInOut(duration: 0.2)) { activePanel = .lyrics }
+                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)) { activePanel = .lyrics }
                 }
             }
             .padding(3)
@@ -2118,7 +2127,7 @@ struct MusicFullPlayerSheet: View {
                    let idx = music.activeLyricIndex,
                    lines.indices.contains(idx) {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { activePanel = .lyrics }
+                        withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)) { activePanel = .lyrics }
                     } label: {
                         Text(lines[idx].text)
                             .font(.system(size: 13.5, weight: .medium))
@@ -2168,7 +2177,7 @@ struct MusicFullPlayerSheet: View {
         .padding(.vertical, 10)
         .contentShape(Rectangle())
         .onTapGesture {
-            withAnimation(.easeInOut(duration: 0.2)) { activePanel = .player }
+            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)) { activePanel = .player }
         }
     }
 

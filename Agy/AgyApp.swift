@@ -104,12 +104,17 @@ struct RootView: View {
             Group {
                 if state.isBooting {
                     splash
+                        .transition(.opacity)
                 } else if state.isLoggedIn {
                     ChatView()
+                        .transition(.opacity)
                 } else {
                     LoginView()
+                        .transition(.opacity)
                 }
             }
+            .animation(.easeOut(duration: 0.24), value: state.isBooting)
+            .animation(.easeOut(duration: 0.24), value: state.isLoggedIn)
 
             if appLock.isLocked || appLock.isPrivacyShieldActive {
                 AppLockOverlay(privacyShieldOnly: !appLock.isLocked)

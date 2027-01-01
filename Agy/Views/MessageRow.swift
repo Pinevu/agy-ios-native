@@ -596,7 +596,7 @@ struct ToolGroupView: View {
                 // Stitch 风格折叠态：左侧结构胶囊 + 右侧独立圆形全屏详情键
                 HStack(spacing: 8) {
                     Button {
-                        withAnimation(.easeOut(duration: 0.16)) { expanded = true }
+                        withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.22)) { expanded = true }
                     } label: {
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.circle")
@@ -644,7 +644,7 @@ struct ToolGroupView: View {
                 let split = liveSplit
                 if isLiveGroup && split.hiddenToolCount > 0 {
                     Button {
-                        withAnimation(.easeOut(duration: 0.16)) { expanded = true }
+                        withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.22)) { expanded = true }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "chevron.down.circle")
@@ -666,7 +666,7 @@ struct ToolGroupView: View {
                 } else if expanded {
                     HStack(spacing: 8) {
                         Button {
-                            withAnimation(.easeOut(duration: 0.16)) { expanded = false }
+                            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.22)) { expanded = false }
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "checkmark.circle")
@@ -770,7 +770,7 @@ struct ToolCardView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() }
+                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.22)) { expanded.toggle() }
                 } label: {
                     HStack(spacing: 10) {
                         ZStack {

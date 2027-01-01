@@ -372,31 +372,38 @@ private final class ChatListCallbacksBox: ObservableObject {
     var onInsertSlash: (() -> Void)?
 }
 
+/// 稳定抽屉控制句柄：点击关闭或滑出时直接驱动纯 GPU 位移，
+/// 不在动画第 0 帧触发 ChatView / DrawerView 重建，杜绝首帧掉帧与收尾提前截断
+@MainActor
+private final class DrawerMotionController: ObservableObject {
+    var closeHandler: ((Double?) -> Void)?
+}
+
 /// 1:1 满帧跟手抽屉容器：外层仅在挂载/卸载抽屉时重算，内层纯 GPU 位移合成不重建 ChatView / DrawerView
 private struct InteractiveDrawerContainer<Main: View, Drawer: View>: View {
     let isTwoColumn: Bool
     @Binding var isOpen: Bool
     @Binding var isSidebarVisible: Bool
+    let openRequestSeq: Int
     let drawerSubpageOpen: Bool
     let containerWidth: CGFloat
     let onPrepareOpen: () -> Void
     let main: Main
     @ViewBuilder let makeDrawer: (@escaping () -> Void) -> Drawer
 
+    @StateObject private var controller = DrawerMotionController()
     @State private var isMounted = false
-    @State private var unmountTask: Task<Void, Never>? = nil
 
-    private func setMounted(_ mounted: Bool) {
-        unmountTask?.cancel()
-        unmountTask = nil
-        if mounted {
-            if !isMounted { isMounted = true }
-        } else {
-            unmountTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 260_000_000)
-                guard !Task.isCancelled, !isOpen else { return }
-                isMounted = false
-            }
+    private func mountImmediately() {
+        if !isMounted { isMounted = true }
+    }
+
+    private func unmountImmediately() {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            if isMounted { isMounted = false }
+            if isOpen { isOpen = false }
         }
     }
 
@@ -406,27 +413,35 @@ private struct InteractiveDrawerContainer<Main: View, Drawer: View>: View {
             isTwoColumn: isTwoColumn,
             isOpen: $isOpen,
             isSidebarVisible: $isSidebarVisible,
+            openRequestSeq: openRequestSeq,
             drawerSubpageOpen: drawerSubpageOpen,
             containerWidth: containerWidth,
             isDrawerMounted: shouldBuildDrawer,
-            onRequestMount: { setMounted($0) },
+            controller: controller,
+            onRequestMount: { mountImmediately() },
+            onRequestUnmountImmediate: { unmountImmediately() },
             onPrepareOpen: onPrepareOpen,
             main: main,
             drawer: shouldBuildDrawer ? makeDrawer {
-                isOpen = false
+                if let close = controller.closeHandler {
+                    close(nil)
+                } else {
+                    isOpen = false
+                }
             } : nil
         )
         .onChange(of: isOpen) { open in
             if open {
-                setMounted(true)
-            } else {
-                setMounted(false)
+                mountImmediately()
             }
+        }
+        .onChange(of: openRequestSeq) { _ in
+            guard !isTwoColumn else { return }
+            mountImmediately()
         }
         .onChange(of: isTwoColumn) { wide in
             if wide {
-                unmountTask?.cancel()
-                isMounted = false
+                unmountImmediately()
             }
         }
     }
@@ -436,10 +451,13 @@ private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
     let isTwoColumn: Bool
     @Binding var isOpen: Bool
     @Binding var isSidebarVisible: Bool
+    let openRequestSeq: Int
     let drawerSubpageOpen: Bool
     let containerWidth: CGFloat
     let isDrawerMounted: Bool
-    let onRequestMount: (Bool) -> Void
+    let controller: DrawerMotionController
+    let onRequestMount: () -> Void
+    let onRequestUnmountImmediate: () -> Void
     let onPrepareOpen: () -> Void
     let main: Main
     let drawer: Drawer?
@@ -447,9 +465,74 @@ private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
     @State private var progress: CGFloat = 0
     @State private var isEdgeOpening = false
     @State private var isDraggingClose = false
+    @State private var isClosing = false
+    @State private var openTask: Task<Void, Never>? = nil
+    @State private var closeTask: Task<Void, Never>? = nil
+    @State private var suppressNextOpenAnim = false
 
     private var drawerWidth: CGFloat {
         max(1, containerWidth)
+    }
+
+    private func smoothCurve(duration: Double) -> Animation {
+        .timingCurve(0.22, 1.0, 0.36, 1.0, duration: duration)
+    }
+
+    private func cancelPendingTasks() {
+        openTask?.cancel()
+        openTask = nil
+        closeTask?.cancel()
+        closeTask = nil
+    }
+
+    private func animateOpen(duration: Double = 0.32, waitOneFrame: Bool = false) {
+        cancelPendingTasks()
+        isClosing = false
+        if waitOneFrame {
+            // 让新挂载的 DrawerView 在屏外先完成首帧布局，下一帧再纯 GPU 平滑滑入，避免第 1~2 帧掉帧
+            openTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 16_000_000)
+                guard !Task.isCancelled, isOpen, !isClosing else { return }
+                withAnimation(smoothCurve(duration: duration)) {
+                    progress = 1
+                }
+                openTask = nil
+            }
+        } else {
+            withAnimation(smoothCurve(duration: duration)) {
+                progress = 1
+            }
+        }
+    }
+
+    private func triggerClose(duration customDuration: Double? = nil) {
+        guard !isClosing else { return }
+        cancelPendingTasks()
+        isClosing = true
+        isEdgeOpening = false
+        isDraggingClose = false
+
+        let remaining = max(0.0, min(1.0, Double(progress)))
+        if remaining <= 0.002 {
+            progress = 0
+            isClosing = false
+            onRequestUnmountImmediate()
+            return
+        }
+
+        let dur = customDuration ?? max(0.18, min(0.30, 0.30 * remaining))
+        withAnimation(smoothCurve(duration: dur)) {
+            progress = 0
+        }
+        // 严格等待减速曲线 100% 滑出屏幕后再无动画卸载，彻底消除尾巴截断闪跳
+        let waitNs = UInt64((dur + 0.035) * 1_000_000_000)
+        closeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: waitNs)
+            guard !Task.isCancelled else { return }
+            isClosing = false
+            closeTask = nil
+            onRequestUnmountImmediate()
+        }
     }
 
     var body: some View {
@@ -458,9 +541,10 @@ private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
 
         ZStack(alignment: .leading) {
             main
+                .offset(x: isTwoColumn ? 0 : dw * 0.14 * clamped)
 
             // 独立左边缘 22pt 唤出条（避开顶栏侧栏键与底栏 + 键）：不与正文 ScrollView / 点击争抢手势
-            if (!isTwoColumn && !isOpen) || (isTwoColumn && !isSidebarVisible) {
+            if (!isTwoColumn && (!isOpen || isClosing)) || (isTwoColumn && !isSidebarVisible) {
                 Color.clear
                     .frame(width: 22)
                     .frame(maxHeight: .infinity)
@@ -475,35 +559,34 @@ private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
                                           abs(v.translation.width) > abs(v.translation.height) * 1.25 else { return }
                                     if !isSidebarVisible {
                                         onPrepareOpen()
-                                        withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
-                                            isSidebarVisible = true
-                                        }
+                                        isSidebarVisible = true
                                     }
                                     return
                                 }
                                 if !isEdgeOpening {
                                     guard v.translation.width > 4,
                                           abs(v.translation.width) >= abs(v.translation.height) * 0.9 else { return }
+                                    cancelPendingTasks()
+                                    isClosing = false
                                     isEdgeOpening = true
                                     onPrepareOpen()
-                                    onRequestMount(true)
+                                    onRequestMount()
                                 }
                                 progress = max(0, min(1, v.translation.width / dw))
                             }
                             .onEnded { v in
                                 guard !isTwoColumn, isEdgeOpening else { return }
-                                if v.translation.width > 68 || v.predictedEndTranslation.width > 155 {
+                                isEdgeOpening = false
+                                let extraVelocity = max(0, v.predictedEndTranslation.width - v.translation.width)
+                                if v.translation.width > dw * 0.22 || v.predictedEndTranslation.width > dw * 0.40 {
+                                    let rem = max(0.05, 1.0 - Double(progress))
+                                    let dur = max(0.16, min(0.30, rem * 0.34 - min(0.08, Double(extraVelocity) / 4500.0)))
+                                    suppressNextOpenAnim = true
                                     isOpen = true
-                                    isEdgeOpening = false
-                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.94)) {
-                                        progress = 1
-                                    }
+                                    animateOpen(duration: dur, waitOneFrame: false)
                                 } else {
-                                    isEdgeOpening = false
-                                    withAnimation(.spring(response: 0.22, dampingFraction: 0.96)) {
-                                        progress = 0
-                                    }
-                                    onRequestMount(false)
+                                    let dur = max(0.14, min(0.24, Double(progress) * 0.28))
+                                    triggerClose(duration: dur)
                                 }
                             }
                     )
@@ -511,29 +594,40 @@ private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
             }
 
             if !isTwoColumn && isDrawerMounted, let drawer {
-                // 抽屉滑动时的底层轻暗幕（全屏展开后由 drawer 完全覆盖，滑动过程提供层次感）
+                // 抽屉滑动时的底层柔和暗幕（与主界面右移视差同步淡入淡出）
                 Color.black
-                    .opacity(0.28 * Double(clamped))
+                    .opacity(0.24 * Double(clamped))
                     .ignoresSafeArea()
-                    .allowsHitTesting(clamped > 0.02)
+                    .allowsHitTesting(!isClosing && clamped > 0.02)
                     .transition(.identity)
                     .onTapGesture {
-                        isOpen = false
+                        triggerClose()
                     }
                     .zIndex(3)
 
                 drawer
                     .frame(width: dw)
                     .frame(maxHeight: .infinity)
+                    .overlay(alignment: .trailing) {
+                        if clamped > 0.005 && clamped < 0.995 {
+                            Rectangle()
+                                .fill(AgyTheme.hairlineStrong)
+                                .frame(width: 0.6)
+                                .ignoresSafeArea()
+                                .allowsHitTesting(false)
+                        }
+                    }
                     .offset(x: -dw * (1 - clamped))
+                    .allowsHitTesting(!isClosing)
                     .transition(.identity)
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 14, coordinateSpace: .global)
                             .onChanged { v in
-                                guard isOpen, !drawerSubpageOpen else { return }
+                                guard isOpen, !isClosing, !drawerSubpageOpen else { return }
                                 if !isDraggingClose {
                                     guard v.translation.width < -12,
                                           abs(v.translation.width) > abs(v.translation.height) * 1.35 else { return }
+                                    cancelPendingTasks()
                                     isDraggingClose = true
                                 }
                                 progress = max(0, min(1, 1 + (v.translation.width + 12) / dw))
@@ -541,36 +635,55 @@ private struct InteractiveDrawerMotionLayer<Main: View, Drawer: View>: View {
                             .onEnded { v in
                                 guard isDraggingClose else { return }
                                 isDraggingClose = false
+                                let flickVelocity = max(0, v.translation.width - v.predictedEndTranslation.width)
                                 if v.translation.width < -66 || v.predictedEndTranslation.width < -155 {
-                                    isOpen = false
+                                    let rem = max(0.05, Double(progress))
+                                    let dur = max(0.14, min(0.28, rem * 0.30 - min(0.08, Double(flickVelocity) / 4500.0)))
+                                    triggerClose(duration: dur)
                                 } else {
-                                    withAnimation(.spring(response: 0.24, dampingFraction: 0.94)) {
-                                        progress = 1
-                                    }
+                                    let rem = max(0.05, 1.0 - Double(progress))
+                                    let dur = max(0.16, min(0.26, rem * 0.30))
+                                    animateOpen(duration: dur, waitOneFrame: false)
                                 }
                             }
                     )
                     .zIndex(4)
             }
         }
+        .onAppear {
+            controller.closeHandler = { dur in
+                triggerClose(duration: dur)
+            }
+        }
+        .onDisappear {
+            cancelPendingTasks()
+        }
+        .onChange(of: openRequestSeq) { _ in
+            guard !isTwoColumn else { return }
+            if !isOpen {
+                isOpen = true
+            } else if isClosing || progress < 0.99 {
+                let rem = max(0.05, 1.0 - Double(progress))
+                animateOpen(duration: max(0.16, min(0.30, rem * 0.30)), waitOneFrame: false)
+            }
+        }
         .onChange(of: isOpen) { open in
             if open {
-                if progress < 0.01 {
-                    DispatchQueue.main.async {
-                        guard isOpen else { return }
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.94)) {
-                            progress = 1
-                        }
-                    }
-                } else {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.94)) {
-                        progress = 1
-                    }
+                if suppressNextOpenAnim {
+                    suppressNextOpenAnim = false
+                    return
                 }
-            } else {
-                isDraggingClose = false
-                withAnimation(.spring(response: 0.23, dampingFraction: 0.96)) {
-                    progress = 0
+                if progress < 0.01 {
+                    animateOpen(duration: 0.32, waitOneFrame: true)
+                } else {
+                    let rem = max(0.05, 1.0 - Double(progress))
+                    animateOpen(duration: max(0.16, min(0.30, rem * 0.30)), waitOneFrame: false)
+                }
+            } else if !isClosing {
+                if progress > 0.002 {
+                    triggerClose(duration: 0.28)
+                } else {
+                    onRequestUnmountImmediate()
                 }
             }
         }
@@ -589,6 +702,7 @@ struct ChatView: View {
     @AppStorage("agy_ipad_sidebar_visible") private var isSidebarVisible: Bool = true
     @StateObject private var listCallbacks = ChatListCallbacksBox()
     @State private var showDrawer = false
+    @State private var drawerOpenSeq = 0
     @State private var drawerSubpageOpen = false
     @State private var chatSubpage: FullScreenSubpage? = nil
     @State private var chatSettingsNested = false
@@ -653,6 +767,7 @@ struct ChatView: View {
                     isTwoColumn: isTwoColumnLayout,
                     isOpen: $showDrawer,
                     isSidebarVisible: $isSidebarVisible,
+                    openRequestSeq: drawerOpenSeq,
                     drawerSubpageOpen: drawerSubpageOpen,
                     containerWidth: rootGeo.size.width,
                     onPrepareOpen: {
@@ -682,11 +797,16 @@ struct ChatView: View {
 
                         VStack(spacing: 0) {
                             header(isTwoColumn: isTwoColumnLayout)
-                            if let active = activeBannerTask {
-                                activeTaskBar(active)
-                                    .frame(maxWidth: readingMaxWidth)
-                                    .frame(maxWidth: .infinity)
+                            VStack(spacing: 0) {
+                                if let active = activeBannerTask {
+                                    activeTaskBar(active)
+                                        .frame(maxWidth: readingMaxWidth)
+                                        .frame(maxWidth: .infinity)
+                                        .transition(.move(edge: .top).combined(with: .opacity))
+                                }
                             }
+                            .clipped()
+                            .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24), value: activeBannerTask?.taskId)
                             Rectangle()
                                 .fill(AgyTheme.hairline)
                                 .frame(height: 0.5)
@@ -695,11 +815,16 @@ struct ChatView: View {
                                 showChatSearch: $showChatSearch,
                                 callbacks: listCallbacks
                             )
-                            if state.pendingUndoTransfer != nil {
-                                undoTransferBar
-                                    .frame(maxWidth: readingMaxWidth)
-                                    .frame(maxWidth: .infinity)
+                            VStack(spacing: 0) {
+                                if state.pendingUndoTransfer != nil {
+                                    undoTransferBar
+                                        .frame(maxWidth: readingMaxWidth)
+                                        .frame(maxWidth: .infinity)
+                                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                                }
                             }
+                            .clipped()
+                            .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.22), value: state.pendingUndoTransfer != nil)
                             ChatMusicMiniBar {
                                 openChatSubpage(.music)
                             }
@@ -745,7 +870,7 @@ struct ChatView: View {
                     )
                 }
             }
-            .animation(.spring(response: 0.26, dampingFraction: 0.92), value: isSidebarVisible)
+            .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.28), value: isSidebarVisible)
             .onChange(of: isTwoColumnLayout) { wide in
                 if wide && showDrawer {
                     showDrawer = false
@@ -1127,17 +1252,15 @@ struct ChatView: View {
             state.saveDraft(isVoiceActive ? draftBeforeVoice : input, for: state.currentSession?.id)
         }
         if isTwoColumn {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
-                isSidebarVisible.toggle()
-            }
+            isSidebarVisible.toggle()
         } else {
-            showDrawer.toggle()
+            drawerOpenSeq &+= 1
         }
     }
 
     private func toggleChatSearchAction() {
         dismissKeyboard()
-        withAnimation(.easeOut(duration: 0.16)) {
+        withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)) {
             showChatSearch.toggle()
         }
     }
@@ -2323,115 +2446,127 @@ struct ChatView: View {
     }
 
     private func composer(readingMaxWidth: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            slashCommandBar
-            fileMentionBar
+        let queuedKey = state.activeSessionKey
+        let queuedPrompt = state.pendingPrompts[queuedKey]
+        let hasSlash = input.hasPrefix("/") && !slashMenuItems.isEmpty
+        let hasMention = activeMentionQuery != nil
+        let accessorySignature = "\(hasSlash ? 1 : 0)-\(hasMention ? 1 : 0)-\(editingItem != nil ? 1 : 0)-\((queuedPrompt?.isEmpty == false) ? 1 : 0)-\(isImportingFiles || state.isUploadingAttachments ? 1 : 0)-\(state.attachments.count)"
 
-            // 编辑态提示条
-            if let editing = editingItem {
-                HStack(spacing: 8) {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 12, weight: .semibold))
-                    Text(editBannerText(editing))
-                        .font(.system(size: 12.5))
-                        .lineLimit(1)
-                    Spacer(minLength: 6)
-                    Button { cancelEditing() } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 15))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .foregroundStyle(appearance.accent)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 2)
-            }
+        return VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                slashCommandBar
+                fileMentionBar
 
-            // 排队中的追加提示词（兼容新会话 draft-... 与已持久化会话）
-            let queuedKey = state.activeSessionKey
-            if let queued = state.pendingPrompts[queuedKey], !queued.isEmpty {
-                HStack(spacing: 7) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(AgyTheme.emberCoral)
-                    Text("排队中：\(queued)")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(AgyTheme.textSecondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 6)
-                    Button {
-                        state.pendingPrompts.removeValue(forKey: queuedKey)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(AgyTheme.textTertiary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(AgyTheme.emberWash)
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(AgyTheme.emberEdge).frame(height: 0.6)
-                }
-            }
-
-            // 导入 / 上传实时进度卡片（含百分比、速度、进度条与取消按钮）
-            if isImportingFiles || state.isUploadingAttachments {
-                VStack(alignment: .leading, spacing: 6) {
+                // 编辑态提示条
+                if let editing = editingItem {
                     HStack(spacing: 8) {
-                        ProgressView()
-                            .scaleEffect(0.74)
-                        Text(state.uploadingStatusText ?? "正在读取所选文件…")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
+                        Image(systemName: "pencil")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(editBannerText(editing))
+                            .font(.system(size: 12.5))
                             .lineLimit(1)
-                            .truncationMode(.middle)
                         Spacer(minLength: 6)
-                        if state.isUploadingAttachments {
-                            Text("\(Int((state.uploadingProgress * 100).rounded()))%")
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(appearance.accent)
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                state.cancelAttachmentUpload()
-                            } label: {
-                                Text("取消")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 3.5)
-                                    .background(Color(.tertiarySystemFill), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("取消上传附件")
-                        }
-                    }
-
-                    if state.isUploadingAttachments {
-                        ProgressView(value: min(1.0, max(0.0, state.uploadingProgress)))
-                            .progressViewStyle(.linear)
-                            .tint(appearance.accent)
-                            .animation(.easeOut(duration: 0.12), value: state.uploadingProgress)
-
-                        if let detail = state.uploadingDetailText, !detail.isEmpty {
-                            Text(detail)
-                                .font(.system(size: 11, design: .monospaced))
-                                .monospacedDigit()
+                        Button { cancelEditing() } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
                                 .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .foregroundStyle(appearance.accent)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
+                // 排队中的追加提示词（兼容新会话 draft-... 与已持久化会话）
+                if let queued = queuedPrompt, !queued.isEmpty {
+                    HStack(spacing: 7) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(AgyTheme.emberCoral)
+                        Text("排队中：\(queued)")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(AgyTheme.textSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        Button {
+                            state.pendingPrompts.removeValue(forKey: queuedKey)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(AgyTheme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AgyTheme.emberWash)
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(AgyTheme.emberEdge).frame(height: 0.6)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
+                // 导入 / 上传实时进度卡片（含百分比、速度、进度条与取消按钮）
+                if isImportingFiles || state.isUploadingAttachments {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .scaleEffect(0.74)
+                            Text(state.uploadingStatusText ?? "正在读取所选文件…")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.primary)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 6)
+                            if state.isUploadingAttachments {
+                                Text("\(Int((state.uploadingProgress * 100).rounded()))%")
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(appearance.accent)
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    state.cancelAttachmentUpload()
+                                } label: {
+                                    Text("取消")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 3.5)
+                                        .background(Color(.tertiarySystemFill), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("取消上传附件")
+                            }
+                        }
+
+                        if state.isUploadingAttachments {
+                            ProgressView(value: min(1.0, max(0.0, state.uploadingProgress)))
+                                .progressViewStyle(.linear)
+                                .tint(appearance.accent)
+                                .animation(.easeOut(duration: 0.12), value: state.uploadingProgress)
+
+                            if let detail = state.uploadingDetailText, !detail.isEmpty {
+                                Text(detail)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(appearance.accent.opacity(0.07))
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(appearance.accent.opacity(0.07))
             }
+            .clipped()
+            .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.22), value: accessorySignature)
 
             // 附件预览（待发图片支持点击全屏缩放预览）
             if !state.attachments.isEmpty {
@@ -3611,7 +3746,7 @@ private struct ChatMessageListSection: View {
 
                         Button("完成") {
                             chatSearchFocused = false
-                            withAnimation(.easeOut(duration: 0.16)) {
+                            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.24)) {
                                 showChatSearch = false
                                 chatSearchQuery = ""
                                 chatSearchIndex = 0
@@ -3628,6 +3763,7 @@ private struct ChatMessageListSection: View {
                     .overlay(alignment: .bottom) {
                         Rectangle().fill(AgyTheme.hairline).frame(height: 0.6)
                     }
+                    .transition(.move(edge: .top).combined(with: .opacity))
                     .onChange(of: chatSearchQuery) { _ in
                         chatSearchIndex = 0
                         let nextKw = chatSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
