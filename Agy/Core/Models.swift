@@ -840,6 +840,33 @@ struct ChatItem: Identifiable {
     var rawText: String? = nil
 }
 
+/// 统一比较两条消息内容是否完全一致（忽略 UUID），供列表行记忆化与回放去抖复用
+func sameChatKind(_ a: ChatItemKind, _ b: ChatItemKind) -> Bool {
+    switch (a, b) {
+    case (.user(let t1, let at1, let p1), .user(let t2, let at2, let p2)):
+        return t1 == t2 && p1 == p2 && at1.count == at2.count
+    case (.assistant(let x), .assistant(let y)): return x == y
+    case (.note(let x), .note(let y)): return x == y
+    case (.thought(let x), .thought(let y)): return x == y
+    case (.tool(let n1, let i1, let o1, let sec1, let r1),
+          .tool(let n2, let i2, let o2, let sec2, let r2)):
+        return n1 == n2 && r1 == r2 && sec1 == sec2 && i1 == i2
+            && (o1?.count ?? -1) == (o2?.count ?? -1) && o1 == o2
+    case (.usage(let x), .usage(let y)): return x == y
+    case (.error(let x), .error(let y)): return x == y
+    case (.images(let x), .images(let y)): return x == y
+    default: return false
+    }
+}
+
+func sameChatItems(_ a: [ChatItem], _ b: [ChatItem]) -> Bool {
+    guard a.count == b.count else { return false }
+    for i in a.indices {
+        if !sameChatKind(a[i].kind, b[i].kind) { return false }
+    }
+    return true
+}
+
 // MARK: - VPS 工作区文件浏览器 & 远程终端（对标 OpenMinis FileBrowser + Terminal）
 
 struct FSRootItem: Decodable, Identifiable, Hashable {

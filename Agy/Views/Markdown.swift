@@ -96,11 +96,82 @@ enum MarkdownParser {
         cache.object(forKey: src as NSString)?.blocks
     }
 
-    static func parse(_ src: String) -> [MDBlock] {
+    static func parse(_ src: String, useCache: Bool = true) -> [MDBlock] {
+        if !useCache { return parseUncached(src) }
         let key = src as NSString
         if let hit = cache.object(forKey: key) { return hit.blocks }
         let out = parseUncached(src)
         cache.setObject(CacheBox(out), forKey: key, cost: src.utf8.count)
+        return out
+    }
+
+    /// 流式输出增量拆分：定位最后一个位于代码围栏/公式块之外的 `\n\n` 段落边界，
+    /// 使已完成前缀 100% 命中缓存且不随新字重算，把流式解析复杂度降到 O(1)/帧。
+    static func splitStablePrefix(forStreaming src: String) -> (stable: String, tail: String) {
+        guard src.contains("\n\n") else { return ("", src) }
+        var inCodeFence = false
+        var inMathBlock = false
+        var lastBoundary: String.Index? = nil
+        var idx = src.startIndex
+        var lineStart = src.startIndex
+        var prevLineWasBlank = false
+
+        while idx < src.endIndex {
+            let nl = src[idx...].firstIndex(of: "\n") ?? src.endIndex
+            let trimmed = src[lineStart..<nl].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inCodeFence.toggle()
+            } else if !inCodeFence && trimmed == "$$" {
+                inMathBlock.toggle()
+            }
+
+            let isBlank = trimmed.isEmpty
+            if !inCodeFence && !inMathBlock && isBlank && !prevLineWasBlank {
+                if nl < src.endIndex {
+                    lastBoundary = src.index(after: nl)
+                }
+            }
+            prevLineWasBlank = isBlank
+            if nl < src.endIndex {
+                lineStart = src.index(after: nl)
+                idx = lineStart
+            } else {
+                break
+            }
+        }
+
+        guard let boundary = lastBoundary, boundary > src.startIndex, boundary < src.endIndex else {
+            return ("", src)
+        }
+        return (String(src[..<boundary]), String(src[boundary...]))
+    }
+
+    /// 轻量稳态化流式尾段：闭合尚未输完的成对 `**` 或单行 `` ` ``，减少流式期间标记符闪烁跳动
+    static func stabilizeStreamingTail(_ tail: String) -> String {
+        guard !tail.isEmpty else { return tail }
+        // 位于未闭合代码围栏内时原样透传
+        let fenceCount = tail.components(separatedBy: "```").count - 1
+        if fenceCount % 2 == 1 { return tail }
+
+        var out = tail
+        // 检查最后一段非空行内是否有未闭合的 `**`（排除代码块后）
+        let backtickCount = out.reduce(0) { $1 == "`" ? $0 + 1 : $0 }
+        if backtickCount % 2 == 1 {
+            if out.hasSuffix("`") {
+                out.removeLast()
+            } else {
+                out.append("`")
+            }
+        } else {
+            let boldCount = out.components(separatedBy: "**").count - 1
+            if boldCount % 2 == 1 {
+                if out.hasSuffix("**") {
+                    out.removeLast(2)
+                } else if !out.hasSuffix("\n") {
+                    out.append("**")
+                }
+            }
+        }
         return out
     }
 
@@ -483,10 +554,22 @@ enum InlineParser {
 
     private static func indexOfSeq(_ target: String, in chars: [Character], from: Int) -> Int? {
         let t = Array(target)
-        guard !t.isEmpty else { return nil }
+        let tCount = t.count
+        guard tCount > 0, from >= 0 else { return nil }
+        let limit = chars.count - tCount
+        guard from <= limit else { return nil }
         var i = from
-        while i + t.count <= chars.count {
-            if Array(chars[i..<(i + t.count)]) == t { return i }
+        while i <= limit {
+            var matched = true
+            var k = 0
+            while k < tCount {
+                if chars[i + k] != t[k] {
+                    matched = false
+                    break
+                }
+                k += 1
+            }
+            if matched { return i }
             i += 1
         }
         return nil

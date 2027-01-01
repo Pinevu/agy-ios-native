@@ -19,6 +19,20 @@ struct SelectableText: UIViewRepresentable {
         return c
     }()
 
+    /// 与真实 SelectableLabel 完全一致的离线测高视图，消除 boundingRect 与 TextKit 2 行高偏差导致的裁切/高度冻结
+    @MainActor
+    private static let measureView: UITextView = {
+        let v = UITextView()
+        v.isEditable = false
+        v.isSelectable = false
+        v.isScrollEnabled = false
+        v.textContainerInset = .zero
+        v.textContainer.lineFragmentPadding = 0
+        v.textContainer.lineBreakMode = .byWordWrapping
+        v.dataDetectorTypes = []
+        return v
+    }()
+
     private static func mayContainLink(_ str: String) -> Bool {
         str.contains("://") || str.contains("www.") || str.contains("mailto:")
     }
@@ -37,6 +51,7 @@ struct SelectableText: UIViewRepresentable {
         v.textContainer.lineBreakMode = .byWordWrapping
         v.dataDetectorTypes = Self.mayContainLink(attributed.string) ? [.link] : []
         v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        v.setContentHuggingPriority(.required, for: .vertical)
         return v
     }
 
@@ -99,11 +114,10 @@ struct SelectableText: UIViewRepresentable {
         }
 
         let targetAttr = isPreNormalized ? attributed : Self.normalized(attributed, fallbackSize: fallbackFontSize)
-        let rect = targetAttr
-            .boundingRect(with: CGSize(width: width, height: .greatestFiniteMagnitude),
-                          options: [.usesLineFragmentOrigin, .usesFontLeading],
-                          context: nil)
-        let h = max(21, ceil(rect.height) + 4)
+        let mv = Self.measureView
+        mv.attributedText = targetAttr
+        let fitted = mv.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        let h = max(21, ceil(fitted.height) + 2)
         c.measuredSource = attributed
         c.measuredWidth = width
         c.measuredFallbackSize = fallbackFontSize

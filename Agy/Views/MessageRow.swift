@@ -15,6 +15,20 @@ struct MessageActions {
     static let none = MessageActions()
 }
 
+/// 仅订阅单个流式气泡的文本缓冲，避免 60fps 吐字拖累整个 ChatView / MessageList 重绘
+private struct StreamingAssistantView: View {
+    let itemId: UUID
+    let fallbackText: String
+    @ObservedObject var liveStream: LiveStreamStore
+    let appearance: AppearanceSnapshot
+
+    var body: some View {
+        let shown = (liveStream.activeItemId == itemId) ? liveStream.text : fallbackText
+        MarkdownView(text: shown, isLive: true, appearance: appearance)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct MessageRow: View {
     let item: ChatItem
     /// 这条正在被流式写入：正文用 SwiftUI 渲染，保证贴底跟手
@@ -25,6 +39,8 @@ struct MessageRow: View {
     var isSpeaking: Bool = false
     var isLoadingTTS: Bool = false
     var appearance: AppearanceSnapshot = .default
+    /// 仅当前流式助手消息订阅此隔离缓冲，历史消息完全不受影响
+    var liveStream: LiveStreamStore? = nil
     /// 点按弹出的消息菜单回调（单向触发，不持 Binding 避免打开菜单时重绘全列表）
     var onShowMenu: ((ChatItem) -> Void)? = nil
     @State private var copiedBody = false
@@ -39,9 +55,17 @@ struct MessageRow: View {
 
         case .assistant(let text):
             VStack(alignment: .leading, spacing: 6) {
-                MarkdownView(text: text, isLive: isLive, appearance: appearance)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                if isLive, let liveStream {
+                    StreamingAssistantView(
+                        itemId: item.id,
+                        fallbackText: text,
+                        liveStream: liveStream,
+                        appearance: appearance
+                    )
+                } else {
+                    MarkdownView(text: text, isLive: isLive, appearance: appearance)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
 
                 if !isLive && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     assistantActionBar(text: text)

@@ -89,8 +89,17 @@ final class AppState: ObservableObject {
     var streamEpoch: [String: Int] = [:]
     var lastRemoteReconcile: [String: Date] = [:]
     var remoteRecoveryInFlight: Set<String> = []
+    var reconcileInFlight: Set<String> = []
+    /// 隔离式 60fps 流式缓冲：不加 @Published，杜绝吐字时触发全局 AppState 广播
+    let liveStream = LiveStreamStore()
     @Published var draftSessionKey = "draft-\(UUID().uuidString)"
+    /// 列表身份键：首轮新对话落库升格为正式会话时保持不变，避免任务刚完成就销毁重建整张 List
+    @Published var listSessionKey = ""
     var assistantIndex: Int?
+
+    init() {
+        listSessionKey = draftSessionKey
+    }
     var titleMemo: [String: (stamp: Double, text: String)] = [:]
     var liveVoiceHooks: [String: LiveVoiceTaskHook] = [:]
     /// 切换实例世代号：所有异步响应返回时必须比对世代号，杜绝旧实例的延迟回包污染新实例
@@ -428,9 +437,12 @@ final class AppState: ObservableObject {
         streamEpoch = [:]
         lastRemoteReconcile = [:]
         remoteRecoveryInFlight = []
+        reconcileInFlight = []
         reconciledTaskIds = []
         lastActiveTaskId = nil
+        liveStream.reset()
         draftSessionKey = "draft-\(UUID().uuidString)"
+        listSessionKey = draftSessionKey
 
         sessions = []
         currentSession = nil

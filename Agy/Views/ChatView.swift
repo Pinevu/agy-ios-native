@@ -181,21 +181,21 @@ private enum ChatDisplayUnit: Identifiable {
     }
 }
 
-private func sameChatKind(_ a: ChatItemKind, _ b: ChatItemKind) -> Bool {
-    switch (a, b) {
-    case (.user(let t1, let at1, let p1), .user(let t2, let at2, let p2)):
-        return t1 == t2 && p1 == p2 && at1.count == at2.count
-    case (.assistant(let x), .assistant(let y)): return x == y
-    case (.note(let x), .note(let y)): return x == y
-    case (.thought(let x), .thought(let y)): return x == y
-    case (.tool(let n1, let i1, let o1, let sec1, let r1),
-          .tool(let n2, let i2, let o2, let sec2, let r2)):
-        return n1 == n2 && r1 == r2 && sec1 == sec2 && i1 == i2
-            && (o1?.count ?? -1) == (o2?.count ?? -1) && o1 == o2
-    case (.usage(let x), .usage(let y)): return x == y
-    case (.error(let x), .error(let y)): return x == y
-    case (.images(let x), .images(let y)): return x == y
-    default: return false
+// MARK: - 隔离式流式跟底监听（仅订阅 LiveStreamStore.layoutTick，零列表 diff）
+
+private struct StreamingScrollObserver: View {
+    @ObservedObject var liveStream: LiveStreamStore
+    let isRunning: Bool
+    let onLayoutGrow: () -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .onChange(of: liveStream.layoutTick) { _ in
+                guard isRunning else { return }
+                onLayoutGrow()
+            }
     }
 }
 
@@ -246,6 +246,7 @@ private struct ChatUnitRow: View, Equatable {
     let accentThemeRaw: String
     let speakingItemId: UUID?
     let loadingTTSItemId: UUID?
+    let liveStream: LiveStreamStore
     let onShowMenu: (ChatItem) -> Void
     let actions: MessageActions
 
@@ -289,6 +290,7 @@ private struct ChatUnitRow: View, Equatable {
                     isSpeaking: speakingItemId == item.id,
                     isLoadingTTS: loadingTTSItemId == item.id,
                     appearance: snapshot,
+                    liveStream: liveStream,
                     onShowMenu: onShowMenu
                 )
             case .toolGroup(_, let groupItems, let isLiveGroup):
@@ -3665,6 +3667,7 @@ private struct ChatMessageListSection: View {
                             accentThemeRaw: appearance.accentTheme.rawValue,
                             speakingItemId: speech.speakingItemId,
                             loadingTTSItemId: speech.loadingTTSItemId,
+                            liveStream: state.liveStream,
                             onShowMenu: { item in callbacks.onShowMenu?(item) },
                             actions: callbacks.rowActions
                         )
@@ -3717,9 +3720,20 @@ private struct ChatMessageListSection: View {
                 .scrollContentBackground(.hidden)
                 .environment(\.defaultMinListRowHeight, 8)
                 .background(AgyTheme.canvas)
+                .refreshable {
+                    await state.refreshCurrentSession()
+                }
                 .simultaneousGesture(
-                    // minimumDistance=26 确保短点按（链接/工具卡片/复制/展开）绝不唤醒拖拽识别器，彻底消除点击粘滞
-                    DragGesture(minimumDistance: 26)
+                    // minimumDistance=18 避免短点按触发拖拽，并在手指开始上滑时立刻解除跟底，防止自动滚动跟手抢夺
+                    DragGesture(minimumDistance: 18)
+                        .onChanged { value in
+                            if value.translation.height > 20 && abs(value.translation.height) > abs(value.translation.width) * 1.3 {
+                                if stickBottom { stickBottom = false }
+                                if !showBackToBottom {
+                                    withAnimation(.easeOut(duration: 0.16)) { showBackToBottom = true }
+                                }
+                            }
+                        }
                         .onEnded { value in
                             if value.translation.height > 32 && abs(value.translation.height) > abs(value.translation.width) {
                                 if !showBackToBottom {
@@ -3731,8 +3745,16 @@ private struct ChatMessageListSection: View {
                             }
                         }
                 )
-                .id(state.currentSession?.id ?? "draft")
+                .id(state.listSessionKey)
                 .scrollDismissesKeyboard(.interactively)
+                .background {
+                    StreamingScrollObserver(
+                        liveStream: state.liveStream,
+                        isRunning: state.isCurrentTaskRunning
+                    ) {
+                        scheduleSmoothStreamScroll(proxy)
+                    }
+                }
                 .overlay {
                     if state.loadingSession != nil && state.items.isEmpty {
                         loadingState
@@ -3766,28 +3788,23 @@ private struct ChatMessageListSection: View {
                         }
                         turnCursor = -1
                     } else if stickBottom {
-                        forceScrollToBottom(proxy)
+                        // 等待 UITextView 切换与操作栏布局落稳后再温和贴底
+                        trailingScrollTask?.cancel()
+                        for delay in [0.04, 0.22] {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                                guard stickBottom else { return }
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    proxy.scrollTo("bottom-sentinel", anchor: .bottom)
+                                }
+                            }
+                        }
                     }
                 }
                 .onChange(of: state.streamTick) { _ in
                     guard stickBottom else { return }
-                    let now = Date()
-                    trailingScrollTask?.cancel()
-                    if now.timeIntervalSince(lastStreamScroll) > 0.12 {
-                        lastStreamScroll = now
-                        DispatchQueue.main.async {
-                            withAnimation(nil) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
-                        }
-                    } else {
-                        trailingScrollTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 140_000_000)
-                            guard !Task.isCancelled, stickBottom else { return }
-                            lastStreamScroll = Date()
-                            withAnimation(nil) { proxy.scrollTo("bottom-sentinel", anchor: .bottom) }
-                        }
-                    }
+                    scheduleSmoothStreamScroll(proxy)
                 }
-                .onChange(of: state.currentSession?.id) { _ in
+                .onChange(of: state.listSessionKey) { _ in
                     turnCursor = -1
                     chatSearchQuery = ""
                     chatSearchIndex = 0
@@ -3798,6 +3815,30 @@ private struct ChatMessageListSection: View {
                 }
                 .onAppear {
                     forceScrollToBottom(proxy)
+                }
+            }
+        }
+    }
+
+    private func scheduleSmoothStreamScroll(_ proxy: ScrollViewProxy) {
+        guard stickBottom else { return }
+        let now = Date()
+        trailingScrollTask?.cancel()
+        if now.timeIntervalSince(lastStreamScroll) > 0.085 {
+            lastStreamScroll = now
+            DispatchQueue.main.async {
+                guard stickBottom else { return }
+                withAnimation(.easeOut(duration: 0.09)) {
+                    proxy.scrollTo("bottom-sentinel", anchor: .bottom)
+                }
+            }
+        } else {
+            trailingScrollTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 95_000_000)
+                guard !Task.isCancelled, stickBottom else { return }
+                lastStreamScroll = Date()
+                withAnimation(.easeOut(duration: 0.09)) {
+                    proxy.scrollTo("bottom-sentinel", anchor: .bottom)
                 }
             }
         }

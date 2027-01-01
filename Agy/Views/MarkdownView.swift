@@ -3,6 +3,28 @@ import UIKit
 
 // MARK: - 富文本渲染（Stitch Obsidian Studio 排版 + 零订阅 O(1) 富文本缓存）
 
+/// 缓存已稳定段落块的 Equatable 视图：流式更新尾段时跳过已完成段落的 diff 与重绘
+private struct MarkdownSectionView: View, Equatable {
+    let source: String
+    let isLive: Bool
+    let appearance: AppearanceSnapshot
+
+    static func == (lhs: MarkdownSectionView, rhs: MarkdownSectionView) -> Bool {
+        lhs.source == rhs.source && lhs.isLive == rhs.isLive && lhs.appearance == rhs.appearance
+    }
+
+    var body: some View {
+        let shown = MarkdownParser.parse(source)
+        VStack(alignment: .leading, spacing: 11) {
+            ForEach(Array(shown.enumerated()), id: \.offset) { _, block in
+                MarkdownView(text: "", isLive: isLive, appearance: appearance)
+                    .blockView(block)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct MarkdownView: View {
     let text: String
     /// 正在流式输出：用 SwiftUI 渲染保证高度同步、贴底跟手；结束后再切 UIKit 提供选择
@@ -10,17 +32,38 @@ struct MarkdownView: View {
     var appearance: AppearanceSnapshot = .default
 
     var body: some View {
-        let shown = MarkdownParser.parse(text)
-        VStack(alignment: .leading, spacing: 11) {
-            ForEach(Array(shown.enumerated()), id: \.offset) { _, block in
-                blockView(block)
+        if isLive {
+            let split = MarkdownParser.splitStablePrefix(forStreaming: text)
+            let tailSource = MarkdownParser.stabilizeStreamingTail(split.tail)
+            VStack(alignment: .leading, spacing: split.stable.isEmpty ? 0 : 11) {
+                if !split.stable.isEmpty {
+                    MarkdownSectionView(source: split.stable, isLive: true, appearance: appearance)
+                        .equatable()
+                }
+                if !tailSource.isEmpty {
+                    let tailBlocks = MarkdownParser.parse(tailSource, useCache: false)
+                    VStack(alignment: .leading, spacing: 11) {
+                        ForEach(Array(tailBlocks.enumerated()), id: \.offset) { _, block in
+                            blockView(block)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            let shown = MarkdownParser.parse(text)
+            VStack(alignment: .leading, spacing: 11) {
+                ForEach(Array(shown.enumerated()), id: \.offset) { _, block in
+                    blockView(block)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
-    private func blockView(_ block: MDBlock) -> some View {
+    fileprivate func blockView(_ block: MDBlock) -> some View {
         switch block {
         case .heading(let level, let t):
             ParagraphView(

@@ -210,12 +210,29 @@ extension AppState {
 
     // MARK: - 打开 / 新建会话
 
+    func refreshCurrentSession() async {
+        let epoch = instanceEpoch
+        await syncRunning(forceCurrentRecovery: true)
+        guard epoch == instanceEpoch else { return }
+        if let target = replayTargetId(
+            forSessionKey: activeSessionKey,
+            taskId: lastActiveTaskId,
+            conversationId: conversationId
+        ) {
+            _ = await reconcile(sessionId: target, localKey: activeSessionKey)
+        }
+        guard epoch == instanceEpoch else { return }
+        await refreshSessions()
+    }
+
     func open(_ session: Session) async {
         let epoch = instanceEpoch
+        commitLiveStreamForActiveSession()
         if let cur = currentSession?.id, cur != session.id {
             sessionItems[cur] = items
         }
         draftSessionKey = "draft-\(UUID().uuidString)"
+        listSessionKey = session.id
         lastActiveTaskId = session.latestTaskId
         currentSession = session
         restoreModel(for: session)
@@ -237,6 +254,11 @@ extension AppState {
         if let rt = running.values.first(where: { $0.sessionId == session.id }),
            let buf = taskBuffers[rt.taskId], !buf.isEmpty {
             items = buf
+            if let lastIdx = items.indices.last, case .assistant = items[lastIdx].kind {
+                assistantIndex = lastIdx
+            } else {
+                assistantIndex = nil
+            }
             if let rtConv = rt.conversationId { conversationId = rtConv }
             // 若该后台任务流已超过 12 秒无心跳，切回时立即触发一次断流自愈
             let last = lastStreamActivity[rt.taskId] ?? .distantPast
@@ -267,10 +289,16 @@ extension AppState {
                 if hasTaskEnded(events, taskId: remote.taskId) {
                     serverRunning = serverRunning.filter { $0.value.taskId != remote.taskId }
                     reconciledTaskIds.insert(remote.taskId)
+                    syncWidgetSnapshot()
+                    Task { await refreshSessions() }
                 } else {
                     adoptRemoteTask(remote, sessionId: session.id,
                                     receivedCount: replayedEventCount(events, taskId: remote.taskId))
                 }
+            } else {
+                guard epoch == instanceEpoch, currentSession?.id == session.id else { return }
+                // 回放暂时失败时仍接回远端 SSE 流，避免页面长期空白
+                adoptRemoteTask(remote, sessionId: session.id, receivedCount: items.isEmpty ? 0 : (received[remote.taskId] ?? 0))
             }
             return
         }
@@ -332,8 +360,10 @@ extension AppState {
     }
 
     func newSession() {
+        commitLiveStreamForActiveSession()
         if let cur = currentSession?.id { sessionItems[cur] = items }
         draftSessionKey = "draft-\(UUID().uuidString)"
+        listSessionKey = draftSessionKey
         lastActiveTaskId = nil
         UserDefaults.standard.set("draft", forKey: lastSessionStorageKey)
         UserDefaults.standard.set("draft", forKey: "agy_last_session")

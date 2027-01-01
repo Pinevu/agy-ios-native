@@ -117,18 +117,28 @@ extension AppState {
         endBackgroundGraceTask()
         guard isLoggedIn else { return }
         let epoch = instanceEpoch
-        _ = await syncRunningInternal(forceCurrentRecovery: true)
+        let synced = await syncRunningInternal(forceCurrentRecovery: true)
         guard epoch == instanceEpoch else { return }
-        // 若当前会话任务已在后台完成（哪怕已超过 RECENT_DONE 窗口），切回前台无条件拉取权威回放并刷新会话列表
-        if currentServerTask == nil && currentRunningTask == nil,
-           let target = replayTargetId(
-               forSessionKey: activeSessionKey,
-               taskId: lastActiveTaskId,
-               conversationId: conversationId
-           ) {
-            await reconcileWithRetry(targetId: target, localKey: activeSessionKey)
+        // 若当前会话任务已在后台完成（或首包 /api/running 因唤醒网络抖动暂时失败），无条件拉取权威回放并清理陈旧运行态
+        if let target = replayTargetId(
+            forSessionKey: activeSessionKey,
+            taskId: lastActiveTaskId,
+            conversationId: conversationId
+        ) {
+            if !synced {
+                _ = await reconcile(sessionId: target, localKey: activeSessionKey)
+            } else if currentServerTask == nil && currentRunningTask == nil {
+                await reconcileWithRetry(targetId: target, localKey: activeSessionKey)
+            }
         }
         guard epoch == instanceEpoch else { return }
+        if !synced {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard let self, self.instanceEpoch == epoch, self.isLoggedIn else { return }
+                await self.syncRunning(forceCurrentRecovery: true)
+            }
+        }
         Task { await refreshSessions() }
         Task { await refreshAccounts(withQuota: false, force: false, forEpoch: epoch) }
         startRunningPoller()
@@ -627,6 +637,7 @@ extension AppState {
 
     /// 中途插话前平滑脱离旧任务流：保留已完成文本与工具记录，写入非报错提示并清理旧 Hook 避免重复播报
     func detachRunningTaskForSteer(taskId: String, notice: String) {
+        commitLiveStreamIfNeeded(taskId: taskId)
         if let rt = running[taskId] {
             let sid = rt.sessionId
             let convId = rt.conversationId
@@ -1214,12 +1225,13 @@ extension AppState {
         }
     }
 
-    func finish(taskId: String, needsImmediateReconcile: Bool = false) {
+    func finish(taskId: String, needsImmediateReconcile: Bool = false, skipReconcile: Bool = false) {
         guard let rt = running[taskId] else { return }
         let sid = rt.sessionId
         let convId = rt.conversationId
         let taskTitle = rt.title
         rt.stream?.cancel()
+        commitLiveStreamIfNeeded(taskId: taskId)
 
         let hasTrailingError: Bool = {
             let checkArr = taskBuffers[taskId] ?? (activeSessionKey == sid ? items : [])
@@ -1311,6 +1323,24 @@ extension AppState {
         let target = replayTargetId(forSessionKey: sid, taskId: taskId, conversationId: convId)
         let instEpoch = instanceEpoch
         let fallbackBuf = buf
+        // 立刻刷新会话列表与草稿绑定，不阻塞在 0.35s~4.5s 的回放核对后面
+        Task { @MainActor [weak self] in
+            guard let self, self.instanceEpoch == instEpoch else { return }
+            await self.refreshSessions()
+            guard self.instanceEpoch == instEpoch else { return }
+            self.bindDraftSessionIfAvailable(conversationId: convId)
+        }
+
+        if skipReconcile {
+            if deferLiveHookToReconcile && liveVoiceHooks[taskId] != nil {
+                let latest = sessionItems[sid]
+                    ?? (convId.flatMap { sessionItems[$0] })
+                    ?? (activeSessionKey == sid ? items : fallbackBuf)
+                resolveLiveVoiceHook(taskId: taskId, items: latest)
+            }
+            return
+        }
+
         Task { @MainActor [weak self] in
             defer {
                 if deferLiveHookToReconcile, let self, self.liveVoiceHooks[taskId] != nil {
@@ -1321,15 +1351,20 @@ extension AppState {
                 }
             }
             if !needsImmediateReconcile {
-                try? await Task.sleep(nanoseconds: 350_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000)
             }
             guard let self, self.instanceEpoch == instEpoch else { return }
             if let target, self.running[taskId] == nil {
-                await self.reconcileWithRetry(
-                    targetId: target,
-                    localKey: sid,
-                    expectedFinishedTaskId: taskId
-                )
+                if needsImmediateReconcile {
+                    await self.reconcileWithRetry(
+                        targetId: target,
+                        localKey: sid,
+                        expectedFinishedTaskId: taskId
+                    )
+                } else if let events = await self.reconcile(sessionId: target, localKey: sid),
+                          self.hasTaskEnded(events, taskId: taskId) {
+                    self.reconciledTaskIds.insert(taskId)
+                }
             }
             guard self.instanceEpoch == instEpoch else { return }
             if deferLiveHookToReconcile && self.liveVoiceHooks[taskId] != nil {
@@ -1421,6 +1456,11 @@ extension AppState {
         localKey: String? = nil,
         expectedFinishedTaskId: String? = nil
     ) async {
+        let dedupKey = expectedFinishedTaskId ?? targetId
+        guard !reconcileInFlight.contains(dedupKey) else { return }
+        reconcileInFlight.insert(dedupKey)
+        defer { reconcileInFlight.remove(dedupKey) }
+
         let instEpoch = instanceEpoch
         let backoffNs: [UInt64] = [0, 600_000_000, 1_400_000_000, 2_500_000_000]
         for delay in backoffNs {
@@ -1466,21 +1506,58 @@ extension AppState {
         if let curId = currentSession?.id, isActive {
             sessionItems[curId] = snapshot
         }
-        // 同步更新正在跑的匹配任务缓冲并清空未刷盘 pendingText，彻底杜绝回放后正文重复拼接或切回旧缓冲
+
+        // 同步更新正在跑的匹配任务缓冲并清空未刷盘 pendingText / liveStream，彻底杜绝回放后正文重复拼接或切回旧缓冲
+        var clearedActiveStream = false
+        var endedLocalTaskIds: [String] = []
         for (tid, rt) in running {
             if rt.sessionId == sid || rt.sessionId == localKey || rt.conversationId == sid || tid == sid {
                 pendingText[tid] = ""
+                if liveStream.activeTaskId == tid {
+                    liveStream.clearIfMatching(taskId: tid)
+                    clearedActiveStream = true
+                }
                 taskBuffers[tid] = snapshot
+                if hasTaskEnded(events, taskId: tid) {
+                    endedLocalTaskIds.append(tid)
+                }
             }
         }
-        if isActive {
-            items = snapshot
-            if let i = items.indices.last, case .assistant = items[i].kind {
-                assistantIndex = i
-            } else {
-                assistantIndex = nil
+
+        // 同步清除 serverRunning 中已在权威回放里包含 end 的陈旧任务，避免返回前台/切换会话时一直转圈
+        var endedServerTaskIds: [String] = []
+        for sr in serverRunning.values {
+            let matchesTarget = (sr.sessionId == sid || sr.conversationId == sid || sr.taskId == sid
+                || (localKey != nil && (sr.sessionId == localKey || sr.conversationId == localKey)))
+            if matchesTarget && hasTaskEnded(events, taskId: sr.taskId) {
+                endedServerTaskIds.append(sr.taskId)
             }
-            streamTick &+= 1
+        }
+        if !endedServerTaskIds.isEmpty {
+            let endedSet = Set(endedServerTaskIds)
+            serverRunning = serverRunning.filter { !endedSet.contains($0.value.taskId) }
+            reconciledTaskIds.formUnion(endedSet)
+            syncWidgetSnapshot()
+            Task { await refreshSessions() }
+        }
+
+        if isActive {
+            let contentChanged = clearedActiveStream || !sameChatItems(items, snapshot)
+            if contentChanged {
+                items = snapshot
+                if let i = items.indices.last, case .assistant = items[i].kind {
+                    assistantIndex = i
+                } else {
+                    assistantIndex = nil
+                }
+                streamTick &+= 1
+            } else if !endedServerTaskIds.isEmpty {
+                streamTick &+= 1
+            }
+        }
+
+        for tid in endedLocalTaskIds where running[tid] != nil {
+            finish(taskId: tid, needsImmediateReconcile: false, skipReconcile: true)
         }
         return events
     }
@@ -1514,6 +1591,8 @@ extension AppState {
             subagentCount: remote.subagentCount ?? 0
         )
         lastActiveTaskId = remote.taskId
+        pendingText[remote.taskId] = ""
+        liveStream.clearIfMatching(taskId: remote.taskId)
         taskBuffers[remote.taskId] = items
         received[remote.taskId] = receivedCount
         reconnects.removeValue(forKey: remote.taskId)
@@ -1696,11 +1775,35 @@ extension AppState {
         if let sid = running[taskId]?.sessionId { sessionItems[sid] = buf }
     }
 
+    /// 将隔离流式缓冲内已揭示与待揭示的正文原子写回 items / taskBuffers / sessionItems
+    func commitLiveStreamIfNeeded(taskId: String) {
+        guard let committed = liveStream.consumeAll(for: taskId) else { return }
+        if let idx = items.firstIndex(where: { $0.id == committed.itemId }) {
+            items[idx].kind = .assistant(text: committed.text)
+            assistantIndex = idx
+            taskBuffers[taskId] = items
+            if let sid = running[taskId]?.sessionId { sessionItems[sid] = items }
+            return
+        }
+        if var buf = taskBuffers[taskId],
+           let idx = buf.firstIndex(where: { $0.id == committed.itemId }) {
+            buf[idx].kind = .assistant(text: committed.text)
+            taskBuffers[taskId] = buf
+            if let sid = running[taskId]?.sessionId { sessionItems[sid] = buf }
+        }
+    }
+
+    func commitLiveStreamForActiveSession() {
+        guard let tid = liveStream.activeTaskId else { return }
+        commitLiveStreamIfNeeded(taskId: tid)
+    }
+
     private func handle(_ ev: ChatEvent, taskId: String) {
         guard running[taskId] != nil else { return }
 
         let isCurrent = activeSessionKey == running[taskId]?.sessionId
         if !isCurrent {
+            commitLiveStreamIfNeeded(taskId: taskId)
             applyToBuffer(ev, taskId: taskId)
             return
         }
@@ -1710,15 +1813,31 @@ extension AppState {
             running[taskId]?.conversationId = c
         }
 
-        if ev.type != "text", !(pendingText[taskId] ?? "").isEmpty {
-            flushText(taskId: taskId)
+        if ev.type != "text" {
+            commitLiveStreamIfNeeded(taskId: taskId)
+            if !(pendingText[taskId] ?? "").isEmpty {
+                flushText(taskId: taskId)
+            }
         }
 
         switch ev.type {
         case "text":
             guard let t = ev.text, !t.isEmpty else { return }
-            pendingText[taskId, default: ""] += t
-            scheduleFlush(taskId: taskId)
+            // 若刚从后台切回且仍有未刷盘文本，先同步并入 items 再交由 60fps 隔离流式控制器推进
+            if !(pendingText[taskId] ?? "").isEmpty {
+                flushText(taskId: taskId)
+            }
+            if let idx = assistantIndex, idx < items.count,
+               case .assistant(let old) = items[idx].kind {
+                liveStream.enqueue(t, taskId: taskId, itemId: items[idx].id, seedText: old)
+            } else {
+                let newItem = ChatItem(kind: .assistant(text: ""))
+                items.append(newItem)
+                assistantIndex = items.count - 1
+                taskBuffers[taskId] = items
+                streamTick &+= 1
+                liveStream.enqueue(t, taskId: taskId, itemId: newItem.id, seedText: "")
+            }
             return
 
         case "thought":
@@ -1726,7 +1845,6 @@ extension AppState {
             items.append(ChatItem(kind: .thought(text: t)))
 
         case "tool":
-            flushText(taskId: taskId)
             if let i = noteIndex(in: items), case .assistant(let t) = items[i].kind {
                 items[i].kind = .note(text: t.trimmingCharacters(in: .whitespacesAndNewlines))
             }
